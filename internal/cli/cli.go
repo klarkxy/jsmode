@@ -1354,6 +1354,10 @@ func (a *App) buildModulesWithApplyHook(ctx context.Context, common CommonFlags,
 			return nil, err
 		}
 		res.AddCleanup(bridge.Close)
+		if err := applyMCPHints(reg, common.MCPHints, scrubber); err != nil {
+			_ = res.Close()
+			return nil, err
+		}
 		res.RefreshModules()
 	}
 
