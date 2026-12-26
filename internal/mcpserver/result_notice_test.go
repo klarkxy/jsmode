@@ -90,6 +90,23 @@ func TestMCPResultHistoryEvictionAndDeletion(t *testing.T) {
 	}
 }
 
+func TestMCPOneShotHistoryHints(t *testing.T) {
+	c := openWindowClient(t, t.TempDir(), "", "readonly")
+	defer c.close()
+	for _, ref := range []string{"_0", "_01", "_9007199254740992", "_9007199254740991", "_1"} {
+		res, err := c.cs.CallTool(t.Context(), &mcp.CallToolParams{Name: RunCodeToolName, Arguments: map[string]any{"code": ref}})
+		if err != nil || !res.IsError {
+			t.Fatalf("%s: %v, %v", ref, res, err)
+		}
+		out := decodeRunCodeOutput(t, res)
+		valid := ref == "_1" || ref == "_9007199254740991"
+		if out.Error == nil || strings.Contains(out.Error.Message, "(hint:") != valid ||
+			strings.Contains(out.Notice, "One-shot windows") != valid || strings.Contains(out.Error.Message, "may still be in _") {
+			t.Errorf("%s: error=%v, notice=%q", ref, out.Error, out.Notice)
+		}
+	}
+}
+
 func TestMissingHistoryRefWithRuntimeHint(t *testing.T) {
 	for message, want := range map[string]bool{
 		"ReferenceError: _3 is not defined":                            true,
@@ -98,7 +115,7 @@ func TestMissingHistoryRefWithRuntimeHint(t *testing.T) {
 		"ReferenceError: otherName is not defined (hint: call help())": false,
 		"ReferenceError: _3 is not defined in some other object":       false,
 	} {
-		if missingHistoryRef.MatchString(message) != want {
+		if isMissingHistoryRef(message) != want {
 			t.Errorf("incorrect history recovery classification for %q", message)
 		}
 	}

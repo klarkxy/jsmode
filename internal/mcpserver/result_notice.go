@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/klarkxy/doro/internal/host"
@@ -11,7 +12,16 @@ import (
 
 // The VM can append a recovery hint to the same ReferenceError. Preserve the
 // MCP notice as well, since only the caller knows if the window was one-shot.
-var missingHistoryRef = regexp.MustCompile(`^ReferenceError: _[1-9][0-9]* is not defined( \(hint: [^\r\n]+\))?$`)
+var missingHistoryRef = regexp.MustCompile(`^ReferenceError: _([1-9][0-9]*) is not defined( \(hint: [^\r\n]+\))?$`)
+
+func isMissingHistoryRef(message string) bool {
+	match := missingHistoryRef.FindStringSubmatch(message)
+	if match == nil {
+		return false
+	}
+	n, err := strconv.ParseInt(match[1], 10, 64)
+	return err == nil && n <= mode.MaxSafeInteger
+}
 
 // Keep the existing MCP envelope. A reference describes the value returned
 // by the script, never the completeness of a file, search, or tool response.
@@ -26,7 +36,7 @@ func appendTruncationHint(notice string, sub host.SubmitResult) string {
 	}
 	// This is recovery advice for an error message, not evidence that a
 	// particular earlier turn existed or that any source was read.
-	if res.Status == mode.StatusRuntimeError && res.Error != nil && missingHistoryRef.MatchString(res.Error.Message) {
+	if res.Status == mode.StatusRuntimeError && res.Error != nil && isMissingHistoryRef(res.Error.Message) {
 		hint := "A numbered result may be absent after a turn without a result, deletion, or a VM change."
 		if sub.Ephemeral {
 			hint = "One-shot windows have no previous results. Use the original named session."

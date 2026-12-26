@@ -208,6 +208,7 @@ type Runtime struct {
 	listSlotsFn      goja.Callable
 	restoreSlotFn    goja.Callable
 	recordResultFn   goja.Callable
+	lastResultRef    string // loop-only, survives deletion of the latest _n
 	recordErrorFn    goja.Callable
 	listHistoryFn    goja.Callable
 	safeGetOwnDescFn goja.Callable
@@ -1226,6 +1227,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			// Record live untruncated JS value in _ and _<seq> only after committing completion.
 			if !opts.Internal && v != nil && (r.noResSym == nil || !v.SameAs(r.noResSym)) {
 				res.ResultRef = r.recordTurnResultOnLoop(vm, seq, v)
+				r.lastResultRef = res.ResultRef
 			}
 			sendOutcome(outcome{res: res})
 		}

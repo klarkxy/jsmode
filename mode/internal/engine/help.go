@@ -576,8 +576,20 @@ type globalSessionProvider interface {
 	GlobalSessionControls() (history, archiveRestore bool)
 }
 
-func (r *Runtime) historyHint() string {
-	hint := "This _n name is unavailable. The latest result may still be in _. Save it before checking help() for recent names."
+// Snapshot reservations also cover noncanonical names such as _0 and _01.
+func isResultReference(name string) bool {
+	if len(name) < 2 || name[0] != '_' || name[1] < '1' || name[1] > '9' {
+		return false
+	}
+	n, err := strconv.ParseInt(name[1:], 10, 64)
+	return err == nil && n <= MaxSafeInteger
+}
+
+func (r *Runtime) historyHint(name string) string {
+	hint := "This _n name is unavailable. Check help() for recent names."
+	if name == r.lastResultRef {
+		hint = "The latest result may still be in _. Save it before checking help() for recent names."
+	}
 	var history, restore bool
 	if window, ok := r.modLoader.reg.(globalSessionProvider); ok {
 		history, restore = window.GlobalSessionControls()
@@ -607,8 +619,8 @@ func (r *Runtime) runtimeHint(message string) string {
 		return r.requireHint("node:process")
 	}
 	if ref, ok := strings.CutPrefix(message, "ReferenceError: "); ok {
-		if name, ok := strings.CutSuffix(ref, " is not defined"); ok && name != "_error" && isReservedHistoryVarName(name) {
-			return r.historyHint()
+		if name, ok := strings.CutSuffix(ref, " is not defined"); ok && isResultReference(name) {
+			return r.historyHint(name)
 		}
 	}
 	member := extractMissingMember(message)
