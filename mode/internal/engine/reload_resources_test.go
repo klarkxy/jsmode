@@ -185,6 +185,64 @@ func TestReloadKeepsExternalRejectionLocation(t *testing.T) {
 	}
 }
 
+func TestReloadRootStackLocations(t *testing.T) {
+	files := reloadFiles{"/root.js": "exports.fail = () => {\n\n\nthrow Error('old')\n}"}
+	unhandled := make(chan *EvalError, 1)
+	timer := make(chan *EvalError, 1)
+	r, err := NewRuntime(RuntimeOptions{
+		Modules:              modules.NewStaticRegistry(files),
+		OnTimerError:         func(err *EvalError) { timer <- err },
+		OnUnhandledRejection: func(event PromiseRejectionEvent) { unhandled <- event.Err },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	mustEval(t, r, `const old = require("./root")`, nil)
+	files["/root.js"] = `exports.version = 2`
+	mustEval(t, r, `require.reload("./root")`, nil)
+	files["/root.js"] = `require("./discarded")`
+	files["/discarded.js"] = "\n\nthrow Error('candidate')"
+	for _, tc := range []struct {
+		code, filename string
+		line           int
+	}{
+		{`old.fail()`, "/root.js", 4},
+		{`await Promise.resolve().then(old.fail)`, "/root.js", 4},
+		{`await Promise.resolve().then(() => require.reload("./root"))`, "/discarded.js", 3},
+	} {
+		_, err := r.Eval(t.Context(), tc.code, nil)
+		var ev *EvalError
+		if !errors.As(err, &ev) || ev.Filename != tc.filename || ev.Line != tc.line || ev.Column != 12 {
+			t.Errorf("%s: wrong source position: %v", tc.code, err)
+		}
+	}
+	// Timer exceptions carry structured frames, promise rejections textual ones.
+	mustEval(t, r, `setImmediate(old.fail); Promise.resolve().then(old.fail); 1`, nil)
+	for kind, ch := range map[string]chan *EvalError{"timer": timer, "unhandled rejection": unhandled} {
+		select {
+		case ev := <-ch:
+			if ev == nil || ev.Filename != "/root.js" || ev.Line != 4 || ev.Column != 12 {
+				t.Errorf("%s: %v", kind, ev)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("missing %s", kind)
+		}
+	}
+}
+
+func TestReloadExternalStackWithLoadedPackageName(t *testing.T) {
+	r := reloadRuntime(t, modules.NewStaticRegistry(reloadFiles{"demo.js": "exports.n = 1"}), modules.Limits{})
+	_, err := r.Eval(t.Context(), `
+		require("demo")
+		await Promise.reject({stack: "Error: remote\n    at run (/node_modules/demo.js:42:7)"})
+	`, nil)
+	var ev *EvalError
+	if !errors.As(err, &ev) || ev.Filename != "/node_modules/demo.js" || ev.Line != 42 || ev.Column != 7 {
+		t.Fatalf("external frame sharing a module ID: %v", err)
+	}
+}
+
 func TestReloadStackLocationsAcrossVersions(t *testing.T) {
 	files := reloadFiles{"demo.js": "exports.fail = () => {\n\n\nthrow Error('old')\n}"}
 	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})

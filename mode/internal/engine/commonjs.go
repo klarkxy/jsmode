@@ -15,8 +15,11 @@ import (
 )
 
 const (
-	cjsWrapperHeader  = "(function(exports, require, module, __filename, __dirname) {\n"
-	cjsWrapperFooter  = "\n})"
+	cjsWrapperHeader = "(function(exports, require, module, __filename, __dirname) {\n"
+	cjsWrapperFooter = "\n})"
+	// The compiled program carries the marker through closures and rejected
+	// promises, even after a failed reload has discarded its module cache.
+	cjsSourcePrefix   = "doro-cjs:"
 	maxRecordedCycles = 32
 )
 
@@ -638,7 +641,7 @@ func compileCJSModule(filename, source string) (*goja.Program, error) {
 	lineCount := countUserLines(source)
 	wrapped := cjsWrapperHeader + source + cjsWrapperFooter
 
-	prg, err := parser.ParseFile(nil, filename, wrapped, 0, parser.WithDisableSourceMaps)
+	prg, err := parser.ParseFile(nil, cjsSourcePrefix+filename, wrapped, 0, parser.WithDisableSourceMaps)
 	if err != nil {
 		ev := mapParseError(filename, lineCount, err)
 		if looksLikeESM(source) {

@@ -1695,25 +1695,25 @@ func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *Eval
 	return ev
 }
 
-func (r *Runtime) sourceLine(filename string, line int) int {
-	// CommonJS files use absolute virtual IDs. Only subtract the wrapper
-	// header: old closures and failed candidates can share the same filename
-	// with differently sized sources. No per-revision line table is needed.
-	if strings.HasPrefix(filename, "/") {
-		return mapWrapperLine(line, 0)
+func (r *Runtime) sourceLocation(filename string, line int) (string, int) {
+	// External stacks may contain the same virtual paths. Only unwrap
+	// marked programs, without clamping old closures to a newer source.
+	if id, ok := strings.CutPrefix(filename, cjsSourcePrefix); ok {
+		return id, mapWrapperLine(line, 0)
 	}
 	if count, ok := r.turnLines.Load(filename); ok {
-		return mapWrapperLine(line, count.(int))
+		return filename, mapWrapperLine(line, count.(int))
 	}
-	return line
+	return filename, line
 }
 
 func (r *Runtime) mapOneStackFrame(f goja.StackFrame) StackFrame {
 	pos := f.Position()
+	filename, line := r.sourceLocation(pos.Filename, pos.Line)
 	return StackFrame{
 		FuncName: f.FuncName(),
-		Filename: pos.Filename,
-		Line:     r.sourceLine(pos.Filename, pos.Line),
+		Filename: filename,
+		Line:     line,
 		Column:   pos.Column,
 	}
 }
@@ -1777,13 +1777,7 @@ func (r *Runtime) parseJSStackString(stackStr string) []StackFrame {
 		if _, err := fmt.Sscanf(parts[len(parts)-1], "%d", &col); err != nil {
 			continue
 		}
-		fname := strings.Join(parts[:len(parts)-2], ":")
-		// Textual stacks can come from outside the VM. An absolute path
-		// alone is not evidence of the CommonJS wrapper. Only compensate
-		// the package namespace or a turn whose wrapper the runtime owns.
-		if !strings.HasPrefix(fname, "/") || strings.HasPrefix(fname, "/node_modules/") {
-			ln = r.sourceLine(fname, ln)
-		}
+		fname, ln := r.sourceLocation(strings.Join(parts[:len(parts)-2], ":"), ln)
 		frames = append(frames, StackFrame{
 			FuncName: funcName,
 			Filename: fname,
