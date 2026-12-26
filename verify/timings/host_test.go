@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -184,6 +185,117 @@ func TestHostHandlerBudget(t *testing.T) {
 	}
 }
 
+func compareReceipts(t *testing.T, r *Report, calls []hostCall) error {
+	t.Helper()
+	run := hostRun{Host: "test", Version: "1", OS: "test", Arch: "test", DoroVersion: "test", Rows: 1, Calls: calls}
+	data, err := json.Marshal(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r.CompareHost(bytes.NewReader(data))
+}
+
+func TestHostWindowMapping(t *testing.T) {
+	var samples []Sample
+	var calls []hostCall
+	add := func(task, phase string, trial, index, result int, turn int64) {
+		local := sessionName(trial, index, false)
+		id := callID(local, phase, 0)
+		m := &Call{ID: id, sessionID: local, Status: "completed", Generation: 1, TurnSeq: turn, expected: &result}
+		samples = append(samples, Sample{Task: task, Phase: phase, Trial: trial, Calls: []*Call{m}})
+		elapsed := int64(50)
+		calls = append(calls, hostCall{ID: id, Session: "private-" + local, Status: m.Status,
+			Generation: 1, TurnSeq: turn, Elapsed: &elapsed, Wait: &elapsed, Result: &result})
+	}
+	add("noop", "cold", 1, 0, 0, 1)
+	add("noop", "reuse", 1, 0, 0, 2)
+	add("small_read", "cold", 1, 1, 42, 1)
+	add("noop", "cold", 2, 0, 0, 1)
+
+	for _, tc := range []struct {
+		name    string
+		index   int
+		session string
+	}{
+		{"changed on reuse", 1, "private-changed"},
+		{"shared across tasks", 2, calls[0].Session},
+		{"shared across trials", 3, calls[0].Session},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &Report{Environment: map[string]any{"rows_per_shard": 1}, Samples: samples, Unavailable: []string{"external_host_wait"},
+				Summary: map[string]map[string]distribution{"stdio/false/noop/cold": {"rpc_calls": {2, 1, 1}}}}
+			bad := slices.Clone(calls)
+			bad[tc.index].Session = tc.session
+			if err := compareReceipts(t, r, bad); err == nil || strings.Contains(err.Error(), "private") {
+				t.Fatalf("expected redacted mismatch, got %v", err)
+			}
+			if r.Host != nil || len(r.Summary) != 1 || !slices.Equal(r.Unavailable, []string{"external_host_wait"}) {
+				t.Fatal("failed import changed the report")
+			}
+			if err := compareReceipts(t, r, calls); err != nil {
+				t.Fatalf("retry with distinct windows: %v", err)
+			}
+			if len(r.Unavailable) != 0 || r.Summary["host/noop/cold"]["rpc_calls"].N != 2 {
+				t.Fatal("lost valid trials or host wait")
+			}
+		})
+	}
+}
+
+func TestHostSparseMetrics(t *testing.T) {
+	r := &Report{Environment: map[string]any{"rows_per_shard": 1}}
+	var calls []hostCall
+	original := series{}
+	for trial := 1; trial <= 2; trial++ {
+		local := sessionName(trial, 0, false)
+		notice := &Call{ID: callID(local, "wake", -1), sessionID: local, Status: "session_archived", Generation: 2,
+			Sent: int64(10 * trial), Received: int64(100 * trial)}
+		zero := 0
+		exec := &Call{ID: callID(local, "wake", 0), sessionID: local, Status: "completed", Generation: 2,
+			TurnSeq: 3, expected: &zero, Sent: 1, Received: 2}
+		s := Sample{Task: "noop", Phase: "wake", Trial: trial, Calls: []*Call{notice, exec}}
+		r.Samples = append(r.Samples, s)
+		original.add("stdio/false/noop/wake", metrics(s))
+
+		elapsed, sent, received, wait, handler := int64(1200), int64(4), int64(5), int64(0), int64(1)
+		for _, m := range s.Calls {
+			h := hostCall{ID: m.ID, Session: "private-" + local, Status: m.Status, Generation: m.Generation,
+				TurnSeq: m.TurnSeq, Result: m.expected, Elapsed: &elapsed, Sent: &sent, Received: &received,
+				Wait: &wait, Handler: &handler}
+			// Opposite missing beats leave disjoint complete trials for each direction.
+			if trial == 1 && m == notice {
+				h.Received, h.Wait = nil, nil
+			}
+			if trial == 2 && m == exec {
+				h.Sent = nil
+			}
+			calls = append(calls, h)
+		}
+	}
+	r.Summary = original.summary()
+	slices.Reverse(calls)
+	bad := slices.Clone(calls)
+	bad[0].Session = "private-wrong-wake"
+	if err := compareReceipts(t, r, bad); err == nil {
+		t.Fatal("accepted window change during wake")
+	}
+	if err := compareReceipts(t, r, calls); err != nil {
+		t.Fatal(err)
+	}
+	host := r.Summary["host/noop/wake"]
+	paired := r.Summary["matched_stdio/noop/wake"]
+	base := r.Summary["stdio/false/noop/wake"]
+	if host["sent_bytes"] != (distribution{1, 8, 8}) || paired["sent_bytes"] != (distribution{1, 11, 11}) ||
+		host["received_bytes"] != (distribution{1, 10, 10}) || paired["received_bytes"] != (distribution{1, 202, 202}) {
+		t.Fatalf("wrong per-metric pairs: host=%v paired=%v", host, paired)
+	}
+	if host["host_wait_us"] != (distribution{1, 0, 0}) || host["handler_ms"].N != 2 ||
+		host["rpc_elapsed_us"].N != 2 || paired["rpc_elapsed_us"].N != 2 || paired["elapsed_us"].N != 2 ||
+		base["sent_bytes"] != (distribution{2, 11, 21}) || base["received_bytes"] != (distribution{2, 102, 202}) {
+		t.Fatalf("lost independent metrics: host=%v paired=%v base=%v", host, paired, base)
+	}
+}
+
 func TestHostValidation(t *testing.T) {
 	r := hostTestReport()
 	for _, pair := range [][2]string{
@@ -203,5 +315,10 @@ func TestHostValidation(t *testing.T) {
 	}
 	if len(r.Summary) != 2 || r.Summary["host/noop/cold"]["host_wait_us"].P50 != 5 || r.Summary["matched_stdio/noop/cold"]["rpc_calls"].N != 1 {
 		t.Fatalf("wrong paired subset: %v", r.Summary)
+	}
+	for _, name := range []string{"sent_bytes", "received_bytes"} {
+		if _, ok := r.Summary["matched_stdio/noop/cold"][name]; ok {
+			t.Fatalf("reported %s without a host measurement", name)
+		}
 	}
 }

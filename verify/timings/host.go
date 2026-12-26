@@ -205,7 +205,8 @@ func (r *Report) CompareHost(src io.Reader) error {
 		byID[h.ID] = h
 	}
 	all := series{}
-	sessions := map[string]string{}
+	hostByLocal := map[string]string{}
+	localByHost := map[string]string{}
 	hasWait := false
 	for _, s := range r.Samples {
 		if s.Profile || byID[s.Calls[0].ID] == nil {
@@ -215,10 +216,17 @@ func (r *Report) CompareHost(src io.Reader) error {
 		missing := map[string]bool{}
 		for _, m := range s.Calls {
 			h := byID[m.ID]
-			if h == nil || !h.matches(m) || (sessions[m.sessionID] != "" && sessions[m.sessionID] != h.Session) {
+			if h == nil || !h.matches(m) {
 				return fmt.Errorf("%s: incomplete host task, wrong result or window mismatch", m.ID)
 			}
-			sessions[m.sessionID] = h.Session
+			// A window spans phases and both wake beats, but never tasks or trials.
+			host, seenLocal := hostByLocal[m.sessionID]
+			local, seenHost := localByHost[h.Session]
+			if (seenLocal && host != h.Session) || (seenHost && local != m.sessionID) {
+				return fmt.Errorf("%s: host window mismatch", m.ID)
+			}
+			hostByLocal[m.sessionID] = h.Session
+			localByHost[h.Session] = m.sessionID
 			for key, n := range map[string]*int64{
 				"rpc_elapsed_us": h.Elapsed, "host_wait_us": h.Wait, "sent_bytes": h.Sent, "received_bytes": h.Received,
 				"handler_ms": h.Handler, "lookup_us": h.Lookup, "active_us": h.Active,
@@ -235,15 +243,19 @@ func (r *Report) CompareHost(src io.Reader) error {
 			h.Session, h.Result = "", nil
 			delete(byID, m.ID)
 		}
+		// Pair each shared metric on exactly the trials with every beat.
+		// Keep one-sided metrics and the original stdio summaries independent.
+		stdio := metrics(s)
 		for key := range missing {
 			delete(v, key)
+			delete(stdio, key)
 		}
 		if !missing["host_wait_us"] {
 			hasWait = true
 		}
 		key := s.Task + "/" + s.Phase
 		all.add("host/"+key, v)
-		all.add("matched_stdio/"+key, metrics(s))
+		all.add("matched_stdio/"+key, stdio)
 	}
 	if len(byID) != 0 {
 		return errors.New("unknown host ID or incomplete task; check -n and include both wake beats")
