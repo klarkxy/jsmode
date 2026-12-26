@@ -40,12 +40,16 @@ type moduleScanBudget struct {
 // A nested manifest can change without updating the root directory's mtime.
 // Sharing a result across builds would pin stale names in the next VM.
 func (l *dirSourceLoader) ListPackages() []string {
+	return l.ListPackagesMatching(nil)
+}
+
+func (l *dirSourceLoader) ListPackagesMatching(include func(string) bool) []string {
 	root, err := l.openRoot()
 	if err != nil {
 		return nil
 	}
 	defer root.Close()
-	return l.listPackages(root)
+	return l.listPackages(root, include)
 }
 
 func (m *ModuleMount) currentRoot() os.FileInfo {
@@ -93,7 +97,7 @@ func (l *dirSourceLoader) readModuleDir(root *os.Root, name string, budget *modu
 	return entries
 }
 
-func (l *dirSourceLoader) listPackages(root *os.Root) []string {
+func (l *dirSourceLoader) listPackages(root *os.Root, include func(string) bool) []string {
 	budget := &moduleScanBudget{entries: maxModuleEntries, probes: maxModuleProbes, manifestBytes: maxManifestBytes}
 	reg := l.probeRegistry(root, budget)
 	seen := make(map[string]struct{})
@@ -133,7 +137,7 @@ func (l *dirSourceLoader) listPackages(root *os.Root) []string {
 			return
 		}
 		seen[spec] = struct{}{}
-		if reg.CanResolvePackage(spec) {
+		if (include == nil || include(spec)) && reg.CanResolvePackage(spec) {
 			names = append(names, spec)
 		}
 	}

@@ -332,28 +332,34 @@ func (r *StaticRegistry) ListSourcePackages() []string {
 	if !ok {
 		return nil
 	}
-	var names []string
-	for _, raw := range pl.ListPackages() {
-		if name := strings.TrimSpace(raw); isValidPackageName(name) {
-			names = append(names, name)
-		}
-	}
-	// Never hold the registry lock over the loader's directory I/O.
-	if len(names) == 0 {
-		return nil
-	}
+	// Freeze ownership before directory I/O. A bounded loader can skip
+	// shadowed candidates before they consume a public listing slot.
 	r.mu.RLock()
-	owned := make(map[string]bool)
+	owned := make(map[string]bool, len(r.native))
+	for name := range r.native {
+		owned[name] = true
+	}
 	for path := range r.sources {
 		if name, ok := virtualPackageNameFromPath(path); ok {
 			owned[name] = true
 		}
 	}
-	names = slices.DeleteFunc(names, func(name string) bool {
-		_, native := r.native[name]
-		return native || owned[name]
-	})
 	r.mu.RUnlock()
+	include := func(name string) bool { return !owned[name] && isValidPackageName(name) }
+	var raw []string
+	if filtered, ok := pl.(interface {
+		ListPackagesMatching(func(string) bool) []string
+	}); ok {
+		raw = filtered.ListPackagesMatching(include)
+	} else {
+		raw = pl.ListPackages()
+	}
+	var names []string
+	for _, candidate := range raw {
+		if name := strings.TrimSpace(candidate); include(name) {
+			names = append(names, name)
+		}
+	}
 	slices.Sort(names)
 	return slices.Compact(names)
 }
@@ -436,7 +442,7 @@ func virtualPackageNameFromPath(vp string) (string, bool) {
 	if len(parts) == 1 {
 		// Support single-file virtual modules like /node_modules/foo.js or /node_modules/foo.json.
 		file := parts[0]
-		for _, ext := range []string{".js", ".json"} {
+		for _, ext := range []string{".js", ".cjs", ".json"} {
 			if strings.HasSuffix(file, ext) {
 				pkg := strings.TrimSuffix(file, ext)
 				return pkg, isValidPackageName(pkg)
@@ -447,7 +453,7 @@ func virtualPackageNameFromPath(vp string) (string, bool) {
 	if strings.HasPrefix(parts[0], "@") {
 		if len(parts) == 2 {
 			file := parts[1]
-			for _, ext := range []string{".js", ".json"} {
+			for _, ext := range []string{".js", ".cjs", ".json"} {
 				if strings.HasSuffix(file, ext) {
 					pkg := parts[0] + "/" + strings.TrimSuffix(file, ext)
 					return pkg, isValidPackageName(pkg)

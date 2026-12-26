@@ -90,6 +90,33 @@ func TestDirPackagesSingleFilesInBothLayouts(t *testing.T) {
 	}
 }
 
+func TestLocalListingCountsVisiblePackagesBeforeCapping(t *testing.T) {
+	dir := t.TempDir()
+	loader, err := NewDirSourceLoader(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loader.(*dirSourceLoader).Close()
+	reg := mode.NewStaticRegistry(loader)
+	for i := range maxScannedModuleNames {
+		name := fmt.Sprintf("a%03d", i)
+		writeLocalModule(t, dir, name+".js", "local")
+		if err := reg.RegisterNative(name, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"common", "@scope/common"} {
+		writeLocalModule(t, dir, name+".cjs", "local")
+		if err := reg.RegisterSource("/node_modules/"+name+".cjs", []byte("module.exports = 42")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeLocalModule(t, dir, "z.js", "local")
+	if got := reg.ListSourcePackages(); !slices.Equal(got, []string{"z"}) {
+		t.Fatalf("hidden names consumed listing slots: %v", got)
+	}
+}
+
 func TestLocalPackageListingHonorsRegistryPrecedence(t *testing.T) {
 	root := t.TempDir()
 	for _, path := range []string{"keep.js", "native.js", "node_modules/@scope/blocked.js", "extra.js"} {
@@ -392,7 +419,7 @@ func TestDirPackageScanRejectsReplacedRoot(t *testing.T) {
 	if src, _, err := l.load(root, "/node_modules/old.js", nil); err != nil || string(src) != "old" {
 		t.Fatalf("scan handle lost original source: %q, %v", src, err)
 	}
-	if names := l.listPackages(root); len(names) != 0 {
+	if names := l.listPackages(root, nil); len(names) != 0 {
 		t.Fatalf("stale scan returned %v", names)
 	}
 	if names := l.ListPackages(); len(names) != 0 {
