@@ -10,9 +10,11 @@ func execRunHelp() string {
 	return fmt.Sprintf(`Start a local subprocess directly, without shell expansion. Requires trusted coding access. Commands can modify files and other host state.
 cmd is a nonempty executable name or path. args defaults to [] and must contain strings. Pass [] before options. cwd defaults to the window directory. stdin defaults to empty text. quiet defaults to false and suppresses live streaming when true.
 timeoutMs defaults to 0 (no extra deadline, turn cancellation still applies). An explicit timeout returns timedOut: true and exitCode: -1. Nonzero exits resolve with exitCode. Launch errors reject.
-maxOutputBytes is a positive per-stream budget (default %d, clamped to %d). Check stdoutTruncated and stderrTruncated before parsing. Narrow the command output or raise the limit if safe to rerun. %s
+maxOutputBytes is a positive per-stream budget (default %d bytes, clamped to %d). Check stdoutTruncated and stderrTruncated before parsing a returned result.
+The host separately limits the estimated size of the whole return object, including both streams and metadata (mode.Session default %d MiB, configurable). Exceeding it rejects the call even after a successful exit. No result or flags reach JS. If safe to rerun, request less output or fetch it in batches.
+%s
 Example: await require("exec").run("git", ["--version"], {timeoutMs: 5000})`,
-		defaultExecMaxOutput, hardExecMaxOutput, resultBudgetHelp)
+		defaultExecMaxOutput, hardExecMaxOutput, mode.DefaultMaxInputBytes>>20, resultBudgetHelp)
 }
 
 func dollarHelp() *mode.PackageHelp {
