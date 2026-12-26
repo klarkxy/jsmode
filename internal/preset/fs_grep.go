@@ -407,12 +407,13 @@ func (p *grepPage) scanReader(ctx context.Context, buffers *grepBuffers, r io.Re
 		return nil
 	}
 	var source io.Reader = buffers.header
-	if p.secrets.HasMultilineSecret() {
-		// Preserve line numbers and cross-line masks before matching.
+	if p.secrets != nil {
+		// Start masking before matching as soon as a multiline value is
+		// registered, even when the registration occurs after the probe.
 		if buffers.multiline == nil {
 			buffers.multiline = new(multilineReader)
 		}
-		buffers.multiline.reset(ctx, source, p.secrets)
+		buffers.multiline.resetForGrep(ctx, source, p.secrets)
 		source = buffers.multiline
 	}
 	// A small file doesn't need a full scan buffer. Grow once on the

@@ -780,7 +780,11 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 	// logical session using a detached bounded context while holding this key's exclusive
 	// in-flight lock so a canceled caller ctx cannot skip cleanup and no concurrent caller
 	// can wake a fresh VM underneath CloseSession.
-	if subRes.Result.SessionClosed && subRes.State != host.StateClosed && !(subRes.State == host.StateHot && subRes.Result.Status == mode.StatusCompleted) {
+	if subRes.ResetAfterTurn {
+		if subRes.Result.Status == mode.StatusTimeout || subRes.Result.Status == mode.StatusInterrupted {
+			notice = strings.TrimSpace(notice + " The session was reset after this turn. Previous variables were cleared.")
+		}
+	} else if subRes.Result.SessionClosed && subRes.State != host.StateClosed && !(subRes.State == host.StateHot && subRes.Result.Status == mode.StatusCompleted) {
 		reason := "was destroyed"
 		switch subRes.Result.Status {
 		case mode.StatusTimeout:

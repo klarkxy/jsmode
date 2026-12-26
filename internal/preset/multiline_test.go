@@ -107,6 +107,8 @@ func TestLineScanRawByteLimit(t *testing.T) {
 		{"sample-first\nsamp", "le-second", "2: ***\n3: ***", scrub},
 		{"marker-sample", "-first", "2: ***", full},
 		{"marker-sample", "-first", "2: ***", NewSecretScrubber("marker-sample", "sample-first")},
+		{"private-prefix-fixture-inner", "-hidden", "2: ***", NewSecretScrubber("fixture-inner", "private-prefix-fixture-inner-hidden")},
+		{"private-prefix-\r\nfixture-inner", "-hidden", "2: ***\r\n3: ***", NewSecretScrubber("fixture-inner", "private-prefix-\r\nfixture-inner-hidden")},
 	} {
 		// Skip a long virtual first line. Do not allocate a full scan-sized fixture.
 		fill := testReaderFunc(func(p []byte) (int, error) { clear(p); return len(p), nil })

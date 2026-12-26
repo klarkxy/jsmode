@@ -1,12 +1,9 @@
 package preset
 
 import (
-	"bytes"
-	"io"
 	"slices"
 	"strings"
 	"sync"
-	"unicode/utf8"
 )
 
 const (
@@ -315,246 +312,31 @@ func maskPreservingLines(secret string) string {
 // RedactTrailingPrefix redacts a trailing partial prefix of any registered secret
 // (of length >= 4) that may have been split at the end of a hard-capped buffer.
 func (s *SecretScrubber) RedactTrailingPrefix(text string) string {
-	return s.redactTrailingPrefix(text, false)
-}
-
-func (s *SecretScrubber) redactTrailingPrefix(text string, preserveLines bool) string {
-	if s == nil || len(text) < 4 {
-		return text
-	}
-	s.mu.RLock()
-	vals := s.sorted
-	s.mu.RUnlock()
-	if len(vals) == 0 {
-		return text
-	}
-	longestPrefix := 0
-	for _, secret := range vals {
-		maxCheck := min(len(secret)-1, len(text))
-		for n := maxCheck; n >= 4; n-- {
-			if n <= longestPrefix {
-				break
-			}
-			if strings.HasSuffix(text, secret[:n]) {
-				longestPrefix = n
-				break
-			}
-		}
-	}
-	if longestPrefix >= 4 {
-		cut := len(text) - longestPrefix
-		if preserveLines {
-			return text[:cut] + maskPreservingLines(text[cut:])
-		}
+	vals, _ := s.snapshot()
+	if cut := trailingPrefixStart(text, vals); cut < len(text) {
 		return text[:cut] + SecretMask
 	}
 	return text
 }
 
-type redactPiece struct {
-	text     string
-	rawStart int
-	rawEnd   int
-	masked   bool
-}
-
-func alignUTF8WindowCut(raw []byte, minPos, limit int) int {
-	cut := limit
-	minSafe := max(minPos, cut-(utf8.UTFMax-1))
-	for cut > minSafe && !utf8.RuneStart(raw[cut]) {
-		cut--
+func (s *SecretScrubber) snapshot() ([]string, [][]byte) {
+	if s == nil {
+		return nil, nil
 	}
-	return cut
-}
-
-func replaceRedactPieces(pieces []redactPiece, cur, secret, mask string) ([]redactPiece, string) {
-	nextPieces := make([]redactPiece, 0, len(pieces)+4)
-	var nextCur strings.Builder
-	nextCur.Grow(len(cur))
-
-	pIdx := 0
-	pStartInCur := 0
-	pOff := 0
-	searchPos := 0
-
-	emitSlice := func(p redactPiece, from, to int) {
-		if from >= to {
-			return
-		}
-		if p.masked {
-			nextPieces = append(nextPieces, redactPiece{
-				text:     p.text[from:to],
-				rawStart: p.rawStart,
-				rawEnd:   p.rawEnd,
-				masked:   true,
-			})
-		} else {
-			nextPieces = append(nextPieces, redactPiece{
-				text:     p.text[from:to],
-				rawStart: p.rawStart + from,
-				rawEnd:   p.rawStart + to,
-				masked:   false,
-			})
-		}
-		nextCur.WriteString(p.text[from:to])
-	}
-
-	for {
-		rel := strings.Index(cur[searchPos:], secret)
-		if rel < 0 {
-			break
-		}
-		mStart := searchPos + rel
-		mEnd := mStart + len(secret)
-
-		for pIdx < len(pieces) && pStartInCur+len(pieces[pIdx].text) <= mStart {
-			emitSlice(pieces[pIdx], pOff, len(pieces[pIdx].text))
-			pStartInCur += len(pieces[pIdx].text)
-			pIdx++
-			pOff = 0
-		}
-
-		startP := pieces[pIdx]
-		startInP := mStart - pStartInCur
-		emitSlice(startP, pOff, startInP)
-
-		matchRawStart := startP.rawStart + startInP
-		if startP.masked {
-			matchRawStart = startP.rawStart
-		}
-
-		for pIdx < len(pieces) && pStartInCur+len(pieces[pIdx].text) < mEnd {
-			pStartInCur += len(pieces[pIdx].text)
-			pIdx++
-			pOff = 0
-		}
-
-		endP := pieces[pIdx]
-		endInP := mEnd - pStartInCur
-		matchRawEnd := endP.rawStart + endInP
-		if endP.masked {
-			matchRawEnd = endP.rawEnd
-		}
-		if endInP == len(endP.text) {
-			pStartInCur += len(endP.text)
-			pIdx++
-			pOff = 0
-		} else {
-			pOff = endInP
-		}
-
-		nextPieces = append(nextPieces, redactPiece{
-			text:     mask,
-			rawStart: matchRawStart,
-			rawEnd:   matchRawEnd,
-			masked:   true,
-		})
-		nextCur.WriteString(mask)
-		searchPos = mEnd
-	}
-
-	for pIdx < len(pieces) {
-		emitSlice(pieces[pIdx], pOff, len(pieces[pIdx].text))
-		pStartInCur += len(pieces[pIdx].text)
-		pIdx++
-		pOff = 0
-	}
-
-	return nextPieces, nextCur.String()
-}
-
-// writeRedactedWindowPrefix redacts a safe prefix of raw (which must hold
-// unredacted bytes) while keeping at least max(lookahead, MaxSecretLen) raw
-// bytes uncommitted so that cross-chunk overlapping/nested secrets are never
-// corrupted by shorter inner matches and emitted "***" masks are never re-fed
-// into Redact.
-//
-// The caller has observed a non-empty set of values. Registration only
-// adds entries. Return the number of raw bytes consumed from raw.
-func (s *SecretScrubber) writeRedactedWindowPrefix(dst *strings.Builder, raw []byte, lookahead int) int {
-	return s.writeWindow(dst, raw, lookahead, false)
-}
-
-type redactionWriter interface {
-	io.Writer
-	io.StringWriter
-}
-
-func (s *SecretScrubber) writeWindow(dst redactionWriter, raw []byte, lookahead int, preserveLines bool) int {
 	s.mu.RLock()
-	vals, valsBytes := s.sorted, s.sortedBytes
-	s.mu.RUnlock()
+	defer s.mu.RUnlock()
+	return s.sorted, s.sortedBytes
+}
 
-	holdback := max(lookahead, len(vals[0]))
-	if len(raw) <= holdback {
-		return 0
-	}
-	limit := len(raw) - holdback
-
-	matched := false
-	for _, sb := range valsBytes {
-		if bytes.Contains(raw, sb) {
-			matched = true
-			break
-		}
-	}
-	if !matched {
-		cut := alignUTF8WindowCut(raw, 0, limit)
-		dst.Write(raw[:cut])
-		return cut
-	}
-
-	rawStr := string(raw)
-	pieces := []redactPiece{{
-		text:     rawStr,
-		rawStart: 0,
-		rawEnd:   len(raw),
-		masked:   false,
-	}}
-	cur := rawStr
+func trailingPrefixStart(text string, vals []string) int {
+	longest := 0
 	for _, secret := range vals {
-		if !strings.Contains(cur, secret) {
-			continue
-		}
-		mask := SecretMask
-		if preserveLines {
-			mask = maskPreservingLines(secret)
-		}
-		pieces, cur = replaceRedactPieces(pieces, cur, secret, mask)
-	}
-
-	stopIdx := 0
-	for stopIdx < len(pieces) && pieces[stopIdx].rawEnd <= limit {
-		stopIdx++
-	}
-	if stopIdx == len(pieces) {
-		for _, p := range pieces {
-			dst.WriteString(p.text)
-		}
-		return len(raw)
-	}
-
-	stopP := pieces[stopIdx]
-	if !stopP.masked {
-		cut := alignUTF8WindowCut(raw, stopP.rawStart, limit)
-		for i := 0; i < stopIdx; i++ {
-			dst.WriteString(pieces[i].text)
-		}
-		if cut > stopP.rawStart {
-			dst.WriteString(stopP.text[:cut-stopP.rawStart])
-		}
-		return cut
-	}
-
-	cut := stopP.rawStart
-	for stopIdx > 0 && pieces[stopIdx-1].rawEnd > cut {
-		stopIdx--
-		if pieces[stopIdx].rawStart < cut {
-			cut = pieces[stopIdx].rawStart
+		for n := min(len(secret)-1, len(text)); n >= 4 && n > longest; n-- {
+			if strings.HasSuffix(text, secret[:n]) {
+				longest = n
+				break
+			}
 		}
 	}
-	for i := 0; i < stopIdx; i++ {
-		dst.WriteString(pieces[i].text)
-	}
-	return cut
+	return len(text) - longest
 }

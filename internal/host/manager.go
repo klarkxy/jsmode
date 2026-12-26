@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"runtime"
 	"slices"
 	"strings"
@@ -281,9 +282,6 @@ func (m *Manager) createManagedVM(ctx context.Context, spec VMSpec) (*managedVM,
 	factoryCtx, cancelFactory := m.deriveRunContext(ctx)
 	defer cancelFactory()
 
-	if !spec.Ephemeral {
-		spec.onWindowChange = m.windowObserver(spec.Key, spec.SessionID, spec.VMGeneration)
-	}
 	raw, err := m.vmFactory(factoryCtx, spec)
 	if err != nil {
 		return nil, err
@@ -448,6 +446,10 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 		// Number from the logical session, including turns that precede
 		// a reset or cold wake. Beat one and setup scripts do not run here.
 		if opts.LogicalTurnSeq {
+			if s.turnCount == math.MaxInt || req.MinTurnSeq > int64(math.MaxInt) {
+				preExecErr = fmt.Errorf("%w: turn sequence exceeds host history range", mode.ErrInvalidArgument)
+				return
+			}
 			req.MinTurnSeq = max(req.MinTurnSeq, int64(s.turnCount)+1)
 		}
 		startTime = m.now()
@@ -511,20 +513,28 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 		scheduledAct = s.postTurn
 		s.postTurn = postTurnNone
 
-		s.turnCount++
-		turnNum = s.turnCount
-		s.recordTurnLocked(TurnRecord{
-			Turn:          turnNum,
-			VMGeneration:  vmGen,
-			Participant:   participant,
-			Timestamp:     startTime,
-			Duration:      duration,
-			Code:          req.Code,
-			Status:        res.Status,
-			HasResult:     res.HasResult,
-			ResultSummary: summary,
-			ErrorMessage:  errMsg,
-		}, m.maxHistoryEntries)
+		// A caller floor or nested evaluation can skip public numbers.
+		// Do not create a logical turn if the VM rejected the request
+		// before allocating one. Per-generation runners still count calls.
+		if !opts.LogicalTurnSeq || res.TurnSeq > 0 {
+			s.turnCount++
+			if opts.LogicalTurnSeq && res.TurnSeq > int64(s.turnCount) {
+				s.turnCount = int(res.TurnSeq)
+			}
+			turnNum = s.turnCount
+			s.recordTurnLocked(TurnRecord{
+				Turn:          turnNum,
+				VMGeneration:  vmGen,
+				Participant:   participant,
+				Timestamp:     startTime,
+				Duration:      duration,
+				Code:          req.Code,
+				Status:        res.Status,
+				HasResult:     res.HasResult,
+				ResultSummary: summary,
+				ErrorMessage:  errMsg,
+			}, m.maxHistoryEntries)
+		}
 
 		if m.closed || s.closing || s.state == StateClosed {
 			scheduledAct = postTurnNone
@@ -557,7 +567,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 			s.vm = nil
 			s.state = StateArchived
 			s.startOpLocked(opResetting)
-			actResetSpec = s.vmSpecLocked(s.vmGen + 1)
+			actResetSpec = m.vmSpecLocked(s)
 			s.endBusyLocked()
 			busyReleased = true
 			finalState = StateArchived
@@ -892,7 +902,7 @@ func (m *Manager) Reset(ctx context.Context, key SessionKey) (SessionSnapshot, e
 			}
 
 			s.startOpLocked(opResetting)
-			spec = s.vmSpecLocked(s.vmGen + 1)
+			spec = m.vmSpecLocked(s)
 		})
 
 		if retErr != nil {
@@ -985,9 +995,7 @@ func (m *Manager) Reset(ctx context.Context, key SessionKey) (SessionSnapshot, e
 			}
 
 			now := m.now()
-			s.vm = newVM
-			s.vmGen++
-			s.state = StateHot
+			s.publishVMLocked(newVM)
 			s.lastArchive = nil
 			s.twoBeatPending = false
 			s.twoBeatPrevArchive = nil
@@ -1226,6 +1234,9 @@ func (m *Manager) UpdateEnvironment(key SessionKey, cwd *string, envSet map[stri
 		}
 		for _, k := range envUnset {
 			s.clearEnvOverrideLocked(k, runtime.GOOS == "windows")
+		}
+		if s.state == StateArchived && (cwd != nil || len(envSet)+len(envUnset) > 0) {
+			s.needsPersist = true
 		}
 		snap = s.snapshotLocked()
 	})
@@ -1655,7 +1666,7 @@ func (m *Manager) ensureHotSession(
 				if markBusy {
 					existing.beginBusyLocked()
 				}
-				wakeSpec = existing.vmSpecLocked(existing.vmGen + 1)
+				wakeSpec = m.vmSpecLocked(existing)
 				wakeExisting = existing
 				wakeVictim = victim
 				return
@@ -1851,7 +1862,7 @@ func (m *Manager) ensureHotSession(
 			}
 
 			loadPlaceholder.opKind = opCreatingVM
-			spec = loadPlaceholder.vmSpecLocked(loadPlaceholder.vmGen + 1)
+			spec = m.vmSpecLocked(loadPlaceholder)
 		})
 
 		if retErr != nil {
@@ -1987,9 +1998,7 @@ func (m *Manager) attachFreshVM(
 		}
 
 		now := m.now()
-		s.vm = createdVM
-		s.vmGen++
-		s.state = StateHot
+		s.publishVMLocked(createdVM)
 		s.lastActiveAt = now
 		s.lastActiveSeq = m.nextSeqLocked()
 		if !s.busy || (isWoke && m.observer != nil) {
@@ -2370,9 +2379,7 @@ func (m *Manager) completeScheduledReset(ctx context.Context, key SessionKey, s 
 		}
 
 		now := m.now()
-		s.vm = newVM
-		s.vmGen++
-		s.state = StateHot
+		s.publishVMLocked(newVM)
 		s.lastArchive = nil
 		s.twoBeatPending = false
 		s.twoBeatPrevArchive = nil

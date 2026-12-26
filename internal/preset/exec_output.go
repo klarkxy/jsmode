@@ -10,10 +10,8 @@ import (
 
 func finalizeExecStream(buf *limitedBuffer, maxOutput int, secrets *SecretScrubber, interrupted bool) (string, bool) {
 	decoded, captureTruncated := buf.decoded(interrupted)
-	redactedStr := secrets.Redact(decoded)
-	if captureTruncated || interrupted {
-		redactedStr = secrets.RedactTrailingPrefix(redactedStr)
-	}
+	var stream redactionStream
+	redactedStr := stream.finish(decoded, secrets, false, captureTruncated || interrupted)
 	if len(redactedStr) > maxOutput {
 		return truncateUTF8Bytes(redactedStr, maxOutput), true
 	}
@@ -27,6 +25,7 @@ type redactingStreamWriter struct {
 	emit     func(stream, chunk string)
 	rawBuf   []byte
 	pending  []byte
+	redactor redactionStream
 	maxBytes int
 	emitted  int
 	capped   bool
@@ -106,8 +105,7 @@ func (w *redactingStreamWriter) pushDecodedLocked(decoded []byte) {
 	if len(decoded) == 0 {
 		return
 	}
-	lookahead := w.secrets.MaxSecretLen()
-	if lookahead == 0 {
+	if w.secrets.MaxSecretLen() == 0 {
 		w.emitBoundedLocked(string(decoded))
 		return
 	}
@@ -117,7 +115,7 @@ func (w *redactingStreamWriter) pushDecodedLocked(decoded []byte) {
 	// registered value spanning a write boundary from matching.
 	w.pending = append(w.pending, decoded...)
 	var out strings.Builder
-	used := w.secrets.writeRedactedWindowPrefix(&out, w.pending, lookahead)
+	used := w.redactor.writeWindow(&out, w.pending, w.secrets, false)
 	w.pending = w.pending[:copy(w.pending, w.pending[used:])]
 	w.emitBoundedLocked(out.String())
 }
@@ -131,10 +129,7 @@ func (w *redactingStreamWriter) Flush(truncated bool) {
 
 	if !w.capped {
 		tail := string(w.pending) + decodeCapturedString(string(w.rawBuf), truncated)
-		tail = w.secrets.Redact(tail)
-		if truncated {
-			tail = w.secrets.RedactTrailingPrefix(tail)
-		}
+		tail = w.redactor.finish(tail, w.secrets, false, truncated)
 		w.emitBoundedLocked(tail)
 	}
 	w.rawBuf = nil

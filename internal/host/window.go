@@ -20,34 +20,67 @@ func (spec VMSpec) BindWindow(opts *mode.Options) {
 	}
 }
 
-// Changes follow the current physical VM only. A late timer from an old
-// generation or a closed and recreated session must not update its successor.
-func (m *Manager) windowObserver(key SessionKey, id string, gen int) func(preset.WindowChange) {
-	return func(change preset.WindowChange) {
+// Each creation attempt has its own identity. A failed wake can retry the
+// same generation number. Its callbacks must never reach the retry.
+type vmWindow struct {
+	observe func(preset.WindowChange)
+	pending []preset.WindowChange
+}
+
+func (m *Manager) newWindowLocked(key SessionKey) *vmWindow {
+	w := new(vmWindow)
+	w.observe = func(change preset.WindowChange) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		s := m.sessions[key]
-		if m.closed || s == nil || s.id != id || s.vmGen != gen ||
-			s.state != StateHot || s.closing || s.opKind != opNone {
+		if m.closed || s == nil || s.window != w || s.closing {
 			return
 		}
-		if change.CWD != "" {
-			s.cwd = change.CWD
-			return
+		if s.state == StateHot && s.vm != nil {
+			// OnWoken may still be running for the published VM.
+			s.applyWindowChangeLocked(change)
+		} else if s.opKind == opCreatingVM || s.opKind == opResetting {
+			w.pending = append(w.pending, change)
 		}
-		key := change.Key
-		if key == "" {
-			return
+	}
+	return w
+}
+
+// Commit bootstrap mutations in the same critical section as publishing
+// the new VM. finishOpLocked discards an unpublished window on failure.
+func (s *logicalSession) publishVMLocked(vm *managedVM) {
+	s.vm = vm
+	s.vmGen++
+	s.state = StateHot
+	for _, change := range s.window.pending {
+		s.applyWindowChangeLocked(change)
+	}
+	s.window.pending = nil
+}
+
+func (s *logicalSession) applyWindowChangeLocked(change preset.WindowChange) {
+	if change.InitialCWD != "" && s.initialCWD == "" {
+		s.initialCWD = change.InitialCWD
+		if s.cwd == "" {
+			s.cwd = change.InitialCWD
 		}
-		s.clearEnvOverrideLocked(key, change.CaseInsensitive)
-		if change.Deleted {
-			s.unsetEnv = append(s.unsetEnv, key)
-		} else {
-			if s.env == nil {
-				s.env = make(map[string]string)
-			}
-			s.env[key] = change.Value
+	}
+	if change.CWD != "" {
+		s.cwd = change.CWD
+		return
+	}
+	key := change.Key
+	if key == "" {
+		return
+	}
+	s.clearEnvOverrideLocked(key, change.CaseInsensitive)
+	if change.Deleted {
+		s.unsetEnv = append(s.unsetEnv, key)
+	} else {
+		if s.env == nil {
+			s.env = make(map[string]string)
 		}
+		s.env[key] = change.Value
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // An archived or reset VM has an empty heap, but its public turn numbers
@@ -62,4 +63,26 @@ func TestMCPWindowResetTruncationNotice(t *testing.T) {
 		t.Fatalf("stale truncation guidance after reset: %q", got.Notice)
 	}
 	c.want(t, "reset", "typeof _1", "undefined")
+}
+
+func TestMCPWindowResetSoftTimeout(t *testing.T) {
+	c := openWindowClient(t, t.TempDir(), "", "coding")
+	defer c.close()
+	seed := c.run(t, "reset-timeout", "const beforeReset = 123")
+	res, err := c.cs.CallTool(t.Context(), &mcp.CallToolParams{
+		Name: RunCodeToolName,
+		Arguments: map[string]any{
+			"session": "reset-timeout", "timeout_ms": 250,
+			"code": "await session.reset(); while (true) {}",
+		},
+	})
+	if err != nil || !res.IsError {
+		t.Fatalf("expected a soft timeout: %v, %v", res, err)
+	}
+	out := decodeRunCodeOutput(t, res)
+	if out.Status != "timeout" || !out.SessionRebuilt || out.SessionClosed || out.VMGeneration != seed.VMGeneration+1 ||
+		strings.Contains(out.Notice, "preserved") || !strings.Contains(out.Notice, "reset") {
+		t.Errorf("inconsistent reset receipt: %+v", out)
+	}
+	c.want(t, "reset-timeout", "typeof beforeReset", "undefined")
 }

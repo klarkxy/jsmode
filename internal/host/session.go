@@ -56,6 +56,7 @@ type logicalSession struct {
 	key           SessionKey
 	state         SessionState
 	vm            *managedVM
+	window        *vmWindow
 	vmGen         int
 	hasHotSlot    bool
 	turnCount     int
@@ -83,7 +84,7 @@ type logicalSession struct {
 	postTurn      postTurnAction
 	closing       bool
 	pendingDelete bool // true if ArchiveStore.Delete failed during CloseSession; blocks resurrection until retried
-	needsPersist  bool // true if ArchiveStore.Save failed during archiving; retried on Manager.Close
+	needsPersist  bool // failed save or archived metadata changed; flushed on Manager.Close
 	opKind        sessionOpKind
 	opDone        chan struct{}
 }
@@ -104,6 +105,9 @@ func (s *logicalSession) startOpLocked(kind sessionOpKind) chan struct{} {
 }
 
 func (s *logicalSession) finishOpLocked() {
+	if s.vm == nil {
+		s.window = nil
+	}
 	s.opKind = opNone
 	if s.opDone != nil {
 		close(s.opDone)
@@ -134,16 +138,18 @@ func (s *logicalSession) vmIDLocked() string {
 	return s.vm.id
 }
 
-func (s *logicalSession) vmSpecLocked(nextGen int) VMSpec {
+func (m *Manager) vmSpecLocked(s *logicalSession) VMSpec {
+	s.window = m.newWindowLocked(s.key)
 	return VMSpec{
-		SessionID:    s.id,
-		Key:          s.key,
-		VMGeneration: nextGen,
-		Ephemeral:    false,
-		InitialCWD:   s.initialCWD,
-		CWD:          s.cwd,
-		Env:          cloneStringMap(s.env),
-		UnsetEnv:     slices.Clone(s.unsetEnv),
+		SessionID:      s.id,
+		Key:            s.key,
+		VMGeneration:   s.vmGen + 1,
+		onWindowChange: s.window.observe,
+		Ephemeral:      false,
+		InitialCWD:     s.initialCWD,
+		CWD:            s.cwd,
+		Env:            cloneStringMap(s.env),
+		UnsetEnv:       slices.Clone(s.unsetEnv),
 	}
 }
 

@@ -294,8 +294,9 @@ type SubmitOptions struct {
 	Participant string
 
 	// LogicalTurnSeq aligns the VM's _n, filenames and receipts with
-	// persisted host history. Runner protocols using a per-generation
-	// VM index instead leave this disabled.
+	// persisted host history. TurnCount tracks the last public number,
+	// including gaps from MinTurnSeq. Requests rejected before allocation
+	// do not enter history. Per-generation runners leave this disabled.
 	LogicalTurnSeq bool
 
 	// OmitPreviousArchive skips the caller-owned snapshot copy when a

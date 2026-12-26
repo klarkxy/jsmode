@@ -75,7 +75,6 @@ type WindowState struct {
 	stdin           func() (string, error)
 	onExit          func(code int)
 	onConsoleOutput func(level, message string)
-	changed         func(WindowChange)
 }
 
 func newWindowState(guard *PathGuard, secrets *SecretScrubber, opts ApplyOptions) *WindowState {
@@ -179,9 +178,7 @@ func (s *WindowState) CD(ctx context.Context, rawDir string) (string, error) {
 	s.mu.Lock()
 	s.cwd = absPath
 	s.mu.Unlock()
-	if s.changed != nil {
-		s.changed(WindowChange{CWD: absPath})
-	}
+	notifyWindowChange(ctx, WindowChange{CWD: absPath})
 
 	return filepath.ToSlash(absPath), nil
 }
@@ -205,6 +202,10 @@ func (s *WindowState) EnvGet(key string) (string, bool) {
 // Reserved doro model API key variable names and registered secret literals are
 // rejected so process.env stays consistent with child-process secret scrubbing.
 func (s *WindowState) EnvSet(key, val string) error {
+	return s.envSet(nil, key, val)
+}
+
+func (s *WindowState) envSet(ctx context.Context, key, val string) error {
 	if key == "" || strings.ContainsRune(key, '=') || strings.ContainsRune(key, '\x00') {
 		return fmt.Errorf("%w: invalid environment variable name %q", mode.ErrInvalidArgument, key)
 	}
@@ -228,14 +229,16 @@ func (s *WindowState) EnvSet(key, val string) error {
 		s.env[ck] = envEntry{name: key, value: val}
 	}
 	s.mu.Unlock()
-	if s.changed != nil {
-		s.changed(WindowChange{Key: key, Value: val, CaseInsensitive: s.caseFold})
-	}
+	notifyWindowChange(ctx, WindowChange{Key: key, Value: val, CaseInsensitive: s.caseFold})
 	return nil
 }
 
 // EnvDelete removes an environment variable from the window's private env map.
 func (s *WindowState) EnvDelete(key string) {
+	s.envDelete(nil, key)
+}
+
+func (s *WindowState) envDelete(ctx context.Context, key string) {
 	if key == "" {
 		return
 	}
@@ -244,8 +247,8 @@ func (s *WindowState) EnvDelete(key string) {
 	entry, existed := s.env[ck]
 	delete(s.env, ck)
 	s.mu.Unlock()
-	if existed && s.changed != nil {
-		s.changed(WindowChange{Key: entry.name, Deleted: true, CaseInsensitive: s.caseFold})
+	if existed {
+		notifyWindowChange(ctx, WindowChange{Key: entry.name, Deleted: true, CaseInsensitive: s.caseFold})
 	}
 }
 
@@ -364,14 +367,14 @@ func (w *workspace) processHostExports() map[string]any {
 			if !ok {
 				return nil, fmt.Errorf("%w: env value must be a string", mode.ErrInvalidArgument)
 			}
-			return nil, w.activeState(ctx).EnvSet(k, v)
+			return nil, w.activeState(ctx).envSet(ctx, k, v)
 		}),
 		"envDelete": mode.NewSyncFunc("process.envDelete", func(ctx context.Context, args []any) (any, error) {
 			if len(args) < 1 {
 				return nil, nil
 			}
 			if k, ok := args[0].(string); ok {
-				w.activeState(ctx).EnvDelete(k)
+				w.activeState(ctx).envDelete(ctx, k)
 			}
 			return true, nil
 		}),

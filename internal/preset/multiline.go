@@ -22,13 +22,14 @@ func (r *lineScanReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// multilineReader masks before splitting into physical lines. Only pass
-// original bytes to the next window: a mask for a shorter value must not
-// hide a longer match that continues in the next chunk.
+// multilineReader masks before splitting into physical lines. It checks
+// for newly registered values after each source read.
 type multilineReader struct {
 	ctx      context.Context
 	src      io.Reader
 	secrets  *SecretScrubber
+	stream   redactionStream
+	grep     bool // allow ordinary single-line matches against original text
 	pending  []byte
 	ready    bytes.Buffer
 	terminal error
@@ -36,8 +37,10 @@ type multilineReader struct {
 
 // Reuse only storage, never unread bytes or terminal errors from a previous
 // file. A files-only search can stop in the middle of the first buffer.
-func (r *multilineReader) reset(ctx context.Context, src io.Reader, secrets *SecretScrubber) {
+func (r *multilineReader) resetForGrep(ctx context.Context, src io.Reader, secrets *SecretScrubber) {
 	r.ctx, r.src, r.secrets = ctx, src, secrets
+	r.stream = redactionStream{}
+	r.grep = true
 	r.pending = r.pending[:0]
 	r.ready.Reset()
 	r.terminal = nil
@@ -54,20 +57,28 @@ func (r *multilineReader) Read(p []byte) (int, error) {
 		if r.terminal != nil {
 			return 0, r.terminal
 		}
-		if cap(r.pending)-len(r.pending) < 4096 {
-			r.pending = slices.Grow(r.pending, min(64<<10, max(len(p), 8192)))
+		want := min(64<<10, max(len(p), 4096))
+		var n int
+		var err error
+		if len(r.pending) == 0 && !r.needsMask() {
+			n, err = r.src.Read(p)
+			if !r.needsMask() {
+				return n, err
+			}
+			r.pending = append(r.pending, p[:n]...)
+		} else {
+			r.pending = slices.Grow(r.pending, want)
+			n, err = r.src.Read(r.pending[len(r.pending) : len(r.pending)+want])
+			r.pending = r.pending[:len(r.pending)+n]
 		}
-		n, err := r.src.Read(r.pending[len(r.pending):cap(r.pending)])
-		r.pending = r.pending[:len(r.pending)+n]
 		if err != nil {
 			r.terminal = err
 			if errors.Is(err, io.EOF) || err == errLineScanLimit {
-				tail := r.secrets.RedactPreservingLines(string(r.pending))
+				tail := string(r.pending)
 				if err == errLineScanLimit {
 					tail = truncateUTF8Bytes(tail, len(tail))
-					tail = r.secrets.redactTrailingPrefix(tail, true)
 				}
-				r.ready.WriteString(tail)
+				r.ready.WriteString(r.stream.finish(tail, r.secrets, true, err == errLineScanLimit))
 			}
 			r.pending = r.pending[:0]
 			continue
@@ -75,8 +86,15 @@ func (r *multilineReader) Read(p []byte) (int, error) {
 		if n == 0 {
 			return 0, nil
 		}
-		used := r.secrets.writeWindow(&r.ready, r.pending, 0, true)
+		used := r.stream.writeWindow(&r.ready, r.pending, r.secrets, true)
 		r.pending = r.pending[:copy(r.pending, r.pending[used:])]
 	}
 	return r.ready.Read(p)
+}
+
+func (r *multilineReader) needsMask() bool {
+	if r.grep {
+		return r.secrets.HasMultilineSecret()
+	}
+	return r.secrets.MaxSecretLen() != 0
 }

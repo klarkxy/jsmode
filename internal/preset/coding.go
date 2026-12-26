@@ -171,12 +171,13 @@ func (CodingPreset) Apply(_ context.Context, opts ApplyOptions, reg *mode.Static
 }
 
 type workspace struct {
-	guard        *PathGuard
-	readDirs     singleflight.Group
-	state        *WindowState
-	childEnv     func([]string) []string
-	secrets      *SecretScrubber
-	onExecOutput func(stream, chunk string)
+	guard         *PathGuard
+	readDirs      singleflight.Group
+	state         *WindowState
+	externalState bool
+	childEnv      func([]string) []string
+	secrets       *SecretScrubber
+	onExecOutput  func(stream, chunk string)
 }
 
 func newWorkspace(opts ApplyOptions) (*workspace, error) {
@@ -204,18 +205,19 @@ func newWorkspace(opts ApplyOptions) (*workspace, error) {
 	}
 
 	return &workspace{
-		guard:        guard,
-		state:        state,
-		childEnv:     childEnv,
-		secrets:      secrets,
-		onExecOutput: opts.OnExecOutput,
+		guard:         guard,
+		state:         state,
+		externalState: opts.WindowState != nil,
+		childEnv:      childEnv,
+		secrets:       secrets,
+		onExecOutput:  opts.OnExecOutput,
 	}, nil
 }
 
 func (w *workspace) activeState(ctx context.Context) *WindowState {
 	if ctx != nil {
 		if b, ok := ctx.Value(windowStateCtxKey{}).(*windowBinding); ok {
-			return b.resolve(w.state)
+			return b.resolve(w.state, w.externalState)
 		}
 	}
 	if ws := WindowStateFromContext(ctx); ws != nil {

@@ -125,6 +125,16 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 	}, nil
 }
 
+func boundedReadLimit(maxBytes, lookahead int) int64 {
+	if lookahead == 0 {
+		return int64(maxBytes) + 1
+	}
+	// Masking can shorten the output. Permit extra input, still bounded
+	// independently of the compression ratio of the file.
+	limit := min(int64(hardReadMaxBytes)+1, int64(maxBytes)*4+4096)
+	return max(limit, int64(maxBytes)+1) + int64(lookahead)
+}
+
 // sizeHint is a preallocation hint from stat, never an input bound. The
 // file may have changed since stat or may report a size of zero despite data.
 func readRedactedBounded(ctx context.Context, r io.Reader, maxBytes int, secrets *SecretScrubber, sizeHint int64) (string, bool, error) {
@@ -132,13 +142,8 @@ func readRedactedBounded(ctx context.Context, r io.Reader, maxBytes int, secrets
 		return "", false, err
 	}
 	lookahead := secrets.MaxSecretLen()
-	rawCap := int64(maxBytes) + 1
-	if lookahead > 0 {
-		// Masking can shorten the output, so allow bounded extra input and
-		// retain enough uncommitted bytes to handle cross-chunk matches.
-		rawCap = min(int64(hardReadMaxBytes)+int64(lookahead)+1, int64(maxBytes)*4+int64(lookahead)+4096)
-		rawCap = max(rawCap, int64(maxBytes)+int64(lookahead)+1)
-	}
+	rawCap := boundedReadLimit(maxBytes, lookahead)
+	var stream redactionStream
 	chunkSize := min(int64(max(64*1024, lookahead*2)), rawCap)
 	var out strings.Builder
 	if sizeHint > 0 {
@@ -160,11 +165,17 @@ func readRedactedBounded(ctx context.Context, r io.Reader, maxBytes int, secrets
 		n, err := r.Read(chunk[:want])
 		if n > 0 {
 			totalRawRead += int64(n)
+			// A value can be registered while Read is blocked, including
+			// the first value on a previously empty scrubber.
+			if current := secrets.MaxSecretLen(); current > lookahead {
+				lookahead = current
+				rawCap = boundedReadLimit(maxBytes, lookahead)
+			}
 			if lookahead == 0 {
 				out.Write(chunk[:n])
 			} else {
 				pending = append(pending, chunk[:n]...)
-				consumed := secrets.writeRedactedWindowPrefix(&out, pending, lookahead)
+				consumed := stream.writeWindow(&out, pending, secrets, false)
 				pending = pending[:copy(pending, pending[consumed:])]
 			}
 		}
@@ -178,10 +189,7 @@ func readRedactedBounded(ctx context.Context, r io.Reader, maxBytes int, secrets
 	}
 
 	if out.Len() <= maxBytes && len(pending) > 0 {
-		tail := secrets.Redact(string(pending))
-		if !hitEOF && totalRawRead >= rawCap {
-			tail = secrets.RedactTrailingPrefix(tail)
-		}
+		tail := stream.finish(string(pending), secrets, false, !hitEOF && totalRawRead >= rawCap)
 		out.WriteString(tail)
 	}
 	if out.Len() > maxBytes {
@@ -192,9 +200,10 @@ func readRedactedBounded(ctx context.Context, r io.Reader, maxBytes int, secrets
 
 func readLineRange(ctx context.Context, r io.Reader, startLine, endLine, maxBytes int, numbered bool, secrets *SecretScrubber, sizeHint int64) (string, bool, error) {
 	var input io.Reader = &lineScanReader{io.LimitedReader{R: r, N: maxLineScanFileBytes + 1}}
-	if secrets.HasMultilineSecret() {
+	// Detect registrations after each read and always mask before
+	// splitting. A newly registered value may span physical lines.
+	if secrets != nil {
 		input = &multilineReader{ctx: ctx, src: input, secrets: secrets}
-		secrets = nil // already masked before the line split
 	}
 	br := bufio.NewReaderSize(input, int(min(64*1024, max(4096, sizeHint))))
 	var out strings.Builder
@@ -223,8 +232,6 @@ func readLineRange(ctx context.Context, r io.Reader, startLine, endLine, maxByte
 
 	// Stream the selected lines too. ReadString would materialize even a
 	// multi-megabyte line before honoring a small preview or cancellation.
-	lookahead := secrets.MaxSecretLen()
-	var pending []byte
 	var digits [20]byte
 	continuing := false
 	for {
@@ -243,27 +250,9 @@ func readLineRange(ctx context.Context, r io.Reader, startLine, endLine, maxByte
 			}
 		}
 		continuing = err == bufio.ErrBufferFull
-		switch {
-		case lookahead == 0:
-			// Keep one extra byte to distinguish an exact fit. Truncate the
-			// entire output so a UTF-8 rune may straddle the fragment boundary.
-			out.Write(fragment[:min(len(fragment), max(0, maxBytes+1-out.Len()))])
-		case continuing:
-			pending = append(pending, fragment...)
-			used := secrets.writeRedactedWindowPrefix(&out, pending, lookahead)
-			pending = pending[:copy(pending, pending[used:])]
-		default:
-			// With no multiline secrets, a completed line is safe to flush.
-			if len(pending) != 0 {
-				fragment = append(pending, fragment...)
-				pending = fragment[:0]
-			}
-			line := secrets.Redact(string(fragment))
-			if err == errLineScanLimit {
-				line = secrets.RedactTrailingPrefix(line)
-			}
-			out.WriteString(line)
-		}
+		// Keep one extra byte to distinguish an exact fit. Truncate the
+		// entire output so a UTF-8 rune may straddle the fragment boundary.
+		out.Write(fragment[:min(len(fragment), max(0, maxBytes+1-out.Len()))])
 		if out.Len() > maxBytes || err == errLineScanLimit {
 			return truncateUTF8Bytes(out.String(), maxBytes), true, nil
 		}

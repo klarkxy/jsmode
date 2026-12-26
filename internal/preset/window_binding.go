@@ -8,10 +8,10 @@ import (
 	"sync"
 )
 
-// WindowChange describes one successful window mutation. A non-empty CWD
-// denotes cd. Otherwise Key is the changed environment variable. Only explicit
-// changes are reported, never a snapshot of the host process environment.
+// WindowChange describes the resolved initial directory, a successful cd,
+// or one explicit environment change. Never report the host environment.
 type WindowChange struct {
+	InitialCWD      string
 	CWD             string
 	Key             string
 	Value           string
@@ -53,13 +53,32 @@ func (b *windowBinding) currentCWD() string {
 	return b.cwd
 }
 
-func (b *windowBinding) resolve(base *WindowState) *WindowState {
+func (b *windowBinding) resolve(base *WindowState, external bool) *WindowState {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.state != nil {
-		return b.state
+		state := b.state
+		b.mu.Unlock()
+		return state
 	}
 
+	// A caller-owned state is authoritative across generations. Reapplying
+	// an old logical snapshot would overwrite later host-side mutations.
+	if external {
+		b.state = base
+	} else {
+		b.state = b.fromTemplate(base)
+	}
+	state := b.state
+	initial := state.CWD()
+	b.env, b.unset = nil, nil
+	b.mu.Unlock()
+	if b.cwd == "" && b.changed != nil && initial != "" {
+		b.changed(WindowChange{InitialCWD: initial})
+	}
+	return state
+}
+
+func (b *windowBinding) fromTemplate(base *WindowState) *WindowState {
 	base.mu.RLock()
 	s := &WindowState{
 		guard: base.guard, secrets: base.secrets, caseFold: base.caseFold,
@@ -80,11 +99,17 @@ func (b *windowBinding) resolve(base *WindowState) *WindowState {
 		// (e.g. a reserved model key) must not enter the window or child env.
 		_ = s.EnvSet(key, b.env[key])
 	}
-	s.changed = b.changed
-	b.state = s
-	b.env = nil
-	b.unset = nil
 	return s
+}
+
+// Observe the calling VM, never install a generation-specific callback on
+// a WindowState owned by an embedder. WithWindowState still takes priority.
+func notifyWindowChange(ctx context.Context, change WindowChange) {
+	if ctx != nil {
+		if b, ok := ctx.Value(windowStateCtxKey{}).(*windowBinding); ok && b.changed != nil {
+			b.changed(change)
+		}
+	}
 }
 
 // captureChildContext freezes both command lookup (PATH/PATHEXT) and the

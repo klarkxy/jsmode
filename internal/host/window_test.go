@@ -12,10 +12,16 @@ import (
 	"github.com/klarkxy/doro/mode"
 )
 
+func currentWindowObserver(m *Manager, key SessionKey) func(preset.WindowChange) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.sessions[key].window.observe
+}
+
 func TestWindowObserverGenerationAndIdentity(t *testing.T) {
 	m, key := historyManager(t, 8)
 	initial, _ := m.Get(key)
-	old := m.windowObserver(key, initial.SessionID, initial.VMGeneration)
+	old := currentWindowObserver(m, key)
 	old(preset.WindowChange{CWD: "work"})
 	old(preset.WindowChange{Key: "Sample", Value: "initial"})
 	old(preset.WindowChange{Key: "SAMPLE", Deleted: true, CaseInsensitive: true})
@@ -30,7 +36,7 @@ func TestWindowObserverGenerationAndIdentity(t *testing.T) {
 	if current.CWD != "work" || len(current.Env) != 0 || !slices.Equal(current.UnsetEnv, []string{"SAMPLE"}) {
 		t.Fatalf("old generation changed current state: %+v", current)
 	}
-	active := m.windowObserver(key, current.SessionID, current.VMGeneration)
+	active := currentWindowObserver(m, key)
 	active(preset.WindowChange{Key: "Sample", Value: "active", CaseInsensitive: true})
 	current, _ = m.Get(key)
 	if current.Env["Sample"] != "active" || len(current.UnsetEnv) != 0 {
@@ -52,8 +58,7 @@ func TestWindowObserverGenerationAndIdentity(t *testing.T) {
 
 func TestWindowEnvironmentOverrideRemoval(t *testing.T) {
 	m, key := historyManager(t, 2)
-	snap, _ := m.Get(key)
-	observe := m.windowObserver(key, snap.SessionID, snap.VMGeneration)
+	observe := currentWindowObserver(m, key)
 	fold := runtime.GOOS == "windows"
 	observe(preset.WindowChange{Key: "Sample", Value: "active", CaseInsensitive: fold})
 	observe(preset.WindowChange{Key: "Other", Deleted: true, CaseInsensitive: fold})
