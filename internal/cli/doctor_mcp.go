@@ -90,8 +90,8 @@ func (r *doctorReport) probeMCP(ctx context.Context, cmd *exec.Cmd) {
 		return
 	}
 	r.pass("mcp tools", "Discovered only run_code.")
-	first, ok := doctorTurn(ctx, session, `let count = 41; require.available().every(n => n === "session") && count`, 41)
-	if !ok || first.TurnSeq != 1 {
+	first, ok := doctorTurn(ctx, session, `let count = 41; JSON.stringify(require.available()) === '["session"]' && count`, 41)
+	if !ok || first.TurnSeq != 1 || first.VMGeneration != 1 {
 		r.mcpFailure(ctx, "mcp run_code", "Check the default module set and structured run_code response.")
 		r.skip("mcp reuse", "Requires a successful first turn.")
 		return
@@ -126,5 +126,5 @@ func doctorTurn(ctx context.Context, session *mcp.ClientSession, code string, wa
 		return out, false
 	}
 	return out, out.Session == "doctor" && out.SessionID != "" && out.Status == string(mode.StatusCompleted) &&
-		out.Error == nil && out.HasResult && out.Result == want && !out.SessionRebuilt && !out.SessionClosed
+		out.Error == nil && out.HasResult && !out.IsNull && !out.IsUndefined && out.Result == want && !out.SessionRebuilt && !out.SessionClosed
 }
