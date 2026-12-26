@@ -121,11 +121,44 @@ func TestRealStdio(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(r.Checks) != 12 {
+		t.Fatal("incomplete execution checks")
+	}
+	for _, p := range r.Checks {
+		if p.Profile != (p.Call.Debug != nil) {
+			t.Fatalf("unexpected profile for %s", p.Name)
+		}
+		switch p.Name {
+		case "timeout", "cancel":
+			if p.Counts["writes_before"] != 1 || p.Counts["writes_after"] != 0 ||
+				(p.Name == "cancel" && (p.Call.MarkerWaitUS <= 0 || p.Call.Status != "interrupted")) {
+				t.Fatalf("invalid interrupt witness: %+v", p)
+			}
+		case "partial":
+			if p.Call.Status != "completed" || p.Counts["reads_failed"] != 1 {
+				t.Fatal("lost partial failure")
+			}
+			if p.Profile {
+				delete(p.Call.Debug.Operations, "fs.read")
+				if p.verifyOperations() == nil {
+					t.Fatal("accepted missing module counts")
+				}
+			}
+		case "caps":
+			if p.Counts["enumeration_cap_hits"] != 1 || p.Counts["read_truncations"] != 1 || p.Call.Truncated {
+				t.Fatal("confused module and outer truncation")
+			}
+		case "truncation":
+			if !p.Call.Truncated {
+				t.Fatal("missing result truncation")
+			}
+		}
+	}
 	if len(r.Samples) != 24 || len(r.Summary) != 24 {
 		t.Fatal("incomplete matrix")
 	}
 	wake := r.Summary["stdio/true/four_calls/wake"]
-	if wake["rpc_calls"].P50 != 5 || wake["executions"].P50 != 4 || wake["module_calls"].P50 != 4 ||
+	if wake["rpc_calls"].P50 != 5 || wake["executions"].P50 != 4 || wake["window_reuses"].P50 != 3 || wake["module_calls"].P50 != 4 ||
 		wake["sent_bytes"].P50 <= r.Summary["stdio/true/batch/wake"]["sent_bytes"].P50 {
 		t.Fatalf("wrong wake metrics: %v", wake)
 	}
