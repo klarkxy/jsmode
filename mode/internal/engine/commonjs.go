@@ -471,13 +471,20 @@ func (m *moduleLoader) wrapResolveError(vm *goja.Runtime, spec string, err error
 		return vm.NewGoError(fmt.Errorf("%w: use a virtual CommonJS name (hint: %s)", modules.ErrInvalidSpecifier, discoverHint))
 	case errors.Is(err, modules.ErrUnsupportedFormat):
 		return vm.NewGoError(fmt.Errorf("%w: CommonJS only (hint: %s)", modules.ErrUnsupportedFormat, discoverHint))
+	case errors.Is(err, modules.ErrSubpathNotExported):
+		return vm.NewGoError(fmt.Errorf("%w (hint: %s)", modules.ErrSubpathNotExported, discoverHint))
 	}
-	chainSuffix := ""
-	if len(m.loading) > 0 {
-		chainSuffix = fmt.Sprintf(" (required from %s)", strings.Join(m.loading, " -> "))
-	}
-	return vm.NewGoError(fmt.Errorf("cannot load module %q%s: %w", spec, chainSuffix, err))
+	return vm.NewGoError(&moduleResolutionError{cause: err})
 }
+
+// A malformed manifest or a host loader error can include private paths.
+// Retain its cause for errors.Is/As without printing resolver input.
+type moduleResolutionError struct{ cause error }
+
+func (e *moduleResolutionError) Error() string {
+	return "cannot load module (hint: " + discoverHint + ")"
+}
+func (e *moduleResolutionError) Unwrap() error { return e.cause }
 
 func newCJSModule(vm *goja.Runtime, resolved *modules.ResolvedModule, exports goja.Value, loaded bool) *cjsModule {
 	// Define own, mutable CommonJS metadata without invoking inherited setters.

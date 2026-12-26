@@ -61,16 +61,50 @@ func TestMisuseHintsOnlySuggestVisibleCapabilities(t *testing.T) {
 	}
 }
 
-func TestReloadResolveErrorsAreRedacted(t *testing.T) {
+func TestReloadRejectionsOmitRequestedNames(t *testing.T) {
 	reg := mode.NewStaticRegistry(nil)
+	if err := reg.RegisterSource("/node_modules/private-file.js", []byte("exports.n = 1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterNative("private-native", nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []string{
+		`require.reload("private-file")`,
+		`require("private-file"); require.reload("private-file")`,
+		`require.reload("private-native")`,
+		`require("private-native"); require.reload("private-native")`,
+	} {
+		res, err := mode.Run(t.Context(), mode.Options{Modules: reg}, mode.Request{Code: code})
+		if !errors.Is(err, mode.ErrRuntime) || res.Error == nil || strings.Contains(res.Error.Message, "private") || strings.Contains(err.Error(), "private") {
+			t.Errorf("%s: unexpected public error %+v (%v)", code, res.Error, err)
+		}
+	}
+}
+
+func TestReloadResolveErrorsAreRedacted(t *testing.T) {
+	loaderErr := errors.New("private loader detail")
+	reg := mode.NewStaticRegistry(mode.SourceLoaderFunc(func(path string) ([]byte, error) {
+		if path == "/node_modules/private-loader/package.json" {
+			return nil, loaderErr
+		}
+		return nil, mode.ErrModuleNotFound
+	}))
+	if err := reg.RegisterSource("/node_modules/private-pkg/package.json", []byte(`{"exports":{}}`)); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		code string
 		want error
 	}{
+		{`require.reload("private-loader")`, loaderErr},
 		{`require.reload("private-missing")`, mode.ErrModuleNotFound},
 		{`await Promise.resolve().then(() => require.reload("private-missing"))`, mode.ErrModuleNotFound},
 		{`require.reload("/private/path")`, mode.ErrInvalidSpecifier},
 		{`require.reload("private/sub.mjs")`, mode.ErrUnsupportedFormat},
+		{`require("private-pkg/private-sub")`, mode.ErrSubpathNotExported},
+		{`require.reload("private-pkg/private-sub")`, mode.ErrSubpathNotExported},
+		{`await Promise.resolve().then(() => require.reload("private-pkg"))`, mode.ErrSubpathNotExported},
 	} {
 		res, err := mode.Run(t.Context(), mode.Options{Modules: reg}, mode.Request{Code: tc.code})
 		if !errors.Is(err, tc.want) || res.Error == nil {

@@ -25,36 +25,36 @@ func (m *moduleLoader) reloadFrom(vm *goja.Runtime, key resolveKey) goja.Value {
 	}
 	old := m.boundModule(key)
 	if old != nil {
-		checkReloadable(vm, key.spec, old)
+		checkReloadable(vm, old)
 	}
 	resolved, err := modules.Resolve(m.reg, key.fromID, key.fromPkgRoot, key.spec)
 	if err != nil {
 		panic(m.wrapResolveError(vm, key.spec, err))
 	}
 	if resolved.Kind == modules.KindNative {
-		panic(vm.NewTypeError("require.reload() does not support native module %q", key.spec))
+		panic(vm.NewTypeError("require.reload() does not support native modules"))
 	}
 	if old == nil {
 		old = m.cache[resolved.ID]
 		if old == nil {
-			panic(vm.NewTypeError("require.reload() needs an already loaded module: call require(%q) first", key.spec))
+			panic(vm.NewTypeError("require.reload() needs an already loaded module: call require(name) first"))
 		}
-		checkReloadable(vm, key.spec, old)
+		checkReloadable(vm, old)
 	}
 	if old.id != resolved.ID || old.packageRoot != resolved.PackageRoot || old.origin != resolved.Origin {
-		panic(vm.NewTypeError("require.reload(%q): module source changed", key.spec))
+		panic(vm.NewTypeError("require.reload(): module source changed"))
 	}
 	return m.replaceModule(vm, key, resolved, old)
 }
 
-func checkReloadable(vm *goja.Runtime, spec string, entry *cjsModule) {
+func checkReloadable(vm *goja.Runtime, entry *cjsModule) {
 	switch {
 	case !entry.loaded:
-		panic(vm.NewTypeError("require.reload(%q): module is still initializing", spec))
+		panic(vm.NewTypeError("require.reload(): module is still initializing"))
 	case strings.HasPrefix(entry.id, "native:"):
-		panic(vm.NewTypeError("require.reload() does not support native module %q", spec))
+		panic(vm.NewTypeError("require.reload() does not support native modules"))
 	case entry.origin == "":
-		panic(vm.NewTypeError("require.reload(%q): source does not support reload (local modules only)", spec))
+		panic(vm.NewTypeError("require.reload(): source does not support reload (local modules only)"))
 	}
 }
 
