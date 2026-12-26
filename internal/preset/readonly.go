@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -119,9 +120,9 @@ func (ReadOnlyPreset) Apply(_ context.Context, opts ApplyOptions, reg *mode.Stat
 		"read-only workspace facade ({ fs, cd, pwd, glob, workdir })",
 		map[string]any{
 			"fs":      fsExports,
-			"cd":      mode.NewSyncFunc("cd", ws.codingCD),
-			"pwd":     mode.NewSyncFunc("pwd", ws.codingPWD),
-			"glob":    mode.NewFunc("glob", ws.fsGlob),
+			"cd":      ws.cdFunc(),
+			"pwd":     ws.pwdFunc(),
+			"glob":    ws.asyncFS("glob", fsGlobUsage, ws.fsGlob),
 			"workdir": ".",
 		},
 	); err != nil {
@@ -134,11 +135,11 @@ func (ReadOnlyPreset) Apply(_ context.Context, opts ApplyOptions, reg *mode.Stat
 // cloning and deleting from the mutable coding fs module).
 func (w *workspace) readOnlyFSModule() map[string]any {
 	return map[string]any{
-		"read": mode.NewFunc("fs.read", w.fsRead),
-		"list": mode.NewFunc("fs.list", w.fsList),
-		"grep": mode.NewFunc("fs.grep", w.fsGrep),
-		"glob": mode.NewFunc("fs.glob", w.fsGlob),
-		"stat": mode.NewFunc("fs.stat", w.fsStat),
+		"read": w.asyncFS("fs.read", fsReadUsage, w.fsRead),
+		"list": w.asyncFS("fs.list", fsListUsage, w.fsList),
+		"grep": w.asyncFS("fs.grep", fsGrepUsage, w.fsGrep),
+		"glob": w.asyncFS("fs.glob", fsGlobUsage, w.fsGlob),
+		"stat": w.asyncFS("fs.stat", fsStatUsage, w.fsStat),
 	}
 }
 
@@ -165,12 +166,39 @@ func formatWorkspaceScope(ctx PromptContext) string {
 	return fmt.Sprintf("primary workspace %q; cross-directory access allowed subject to sensitive-path guardrails", wd)
 }
 
+// Shared by dynamic help() and the built-in agent's prompt.
+const (
+	fsReadUsage   = "await fs.read(path, { startLine?, endLine?, numbered?, maxBytes? }?) -> { path, content, bytes, truncated }"
+	fsListUsage   = "await fs.list(dir?, { recursive?, includeHidden?, maxEntries? }?) -> [{ name, path, isDir, size }]"
+	fsGrepUsage   = "await fs.grep(pattern, { path?, regex?, caseInsensitive?, glob?, context?, mode?, offset?, maxMatches?, noIgnore? }?) -> { mode, matches, offset, truncated, truncatedReason? } (respects .gitignore by default; mode: \"content\"|\"files\"|\"count\"; context: 0-10 merged hunks)"
+	fsGlobUsage   = "await fs.glob(pattern, { cwd?, includeHidden?, maxEntries? }?) -> [path]"
+	fsStatUsage   = "await fs.stat(path) -> { exists, isDir, size }"
+	fsWriteUsage  = "await fs.write(path, content) -> { path, bytes }"
+	fsEditUsage   = "await fs.edit(path, target, replacement, { replaceAll? }?) -> { path, replacements }"
+	fsRemoveUsage = "await fs.remove(path) -> { path, removed }"
+	execRunUsage  = "await exec.run(cmd, args?, { cwd?, timeoutMs?, maxOutputBytes?, stdin?, quiet? }?) -> { exitCode, stdout, stderr, stdoutTruncated, stderrTruncated, timedOut, durationMs }"
+)
+
+func (w *workspace) asyncFS(name, usage string, handler mode.HostFuncHandler) *mode.HostFunc {
+	return mode.NewHostFunc(mode.HostFuncOptions{
+		Name: name, Description: usage, CaptureContext: w.withActiveCWD,
+	}, debuglog.Measure(name, handler))
+}
+
+func (w *workspace) cdFunc() *mode.HostFunc {
+	return mode.NewHostFunc(mode.HostFuncOptions{Name: "cd", Sync: true, Description: "cd(dir) -> new window directory"}, w.codingCD)
+}
+
+func (w *workspace) pwdFunc() *mode.HostFunc {
+	return mode.NewHostFunc(mode.HostFuncOptions{Name: "pwd", Sync: true, Description: "pwd() -> current window directory"}, w.codingPWD)
+}
+
 func writeReadOnlyFSGuidance(sb *strings.Builder) {
-	sb.WriteString("  - await fs.read(path, { startLine?, endLine?, numbered?, maxBytes? }?) -> { path, content, bytes, truncated }\n")
-	sb.WriteString("  - await fs.list(dir?, { recursive?, includeHidden?, maxEntries? }?) -> [{ name, path, isDir, size }]\n")
-	sb.WriteString("  - await fs.grep(pattern, { path?, regex?, caseInsensitive?, glob?, context?, mode?, offset?, maxMatches?, noIgnore? }?) -> { mode, matches, offset, truncated, truncatedReason? } (respects .gitignore by default; mode: \"content\"|\"files\"|\"count\"; context: 0-10 merged hunks)\n")
-	sb.WriteString("  - await fs.glob(pattern, { cwd?, includeHidden?, maxEntries? }?) -> [path]\n")
-	sb.WriteString("  - await fs.stat(path) -> { exists, isDir, size }\n")
+	sb.WriteString("  - " + fsReadUsage + "\n")
+	sb.WriteString("  - " + fsListUsage + "\n")
+	sb.WriteString("  - " + fsGrepUsage + "\n")
+	sb.WriteString("  - " + fsGlobUsage + "\n")
+	sb.WriteString("  - " + fsStatUsage + "\n")
 }
 
 func writeReportingDisciplineGuidance(sb *strings.Builder) {

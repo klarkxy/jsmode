@@ -6,9 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -42,8 +40,12 @@ type VMSpec struct {
 	Key          SessionKey
 	VMGeneration int
 	Ephemeral    bool
-	CWD          string
-	Env          map[string]string
+	// InitialCWD anchors workspace configuration even after cd changes CWD.
+	InitialCWD     string
+	CWD            string
+	Env            map[string]string
+	UnsetEnv       []string
+	onWindowChange func(preset.WindowChange)
 }
 
 // VMFactory constructs a fresh physical VM for a logical session or ephemeral run.
@@ -201,18 +203,19 @@ func isReservedRuntimeBinding(name string) bool {
 
 // ModeVMFactory returns a VMFactory backed by *ModeVM (*mode.Session) using static opts.
 //
-// Note: Because mode.Options itself carries no CWD/Env fields, ModeVMFactory does not
-// materialize VMSpec.CWD or VMSpec.Env into module registries. Callers that mount
-// presets (such as coding fs/exec) and need per-session CWD/Env materialized on every
-// new VM generation should use PresetVMFactory or ModeVMFactoryWithBuilder.
+// Shared presets use the logical window's cwd and environment on each generation.
 func ModeVMFactory(opts mode.Options) VMFactory {
-	return func(ctx context.Context, _ VMSpec) (VM, error) {
+	return func(ctx context.Context, spec VMSpec) (VM, error) {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
-		sess, err := mode.New(opts)
+		local := opts
+		if local.Modules != nil {
+			spec.BindWindow(&local)
+		}
+		sess, err := mode.New(local)
 		if err != nil {
 			return nil, err
 		}
@@ -242,6 +245,9 @@ func ModeVMFactoryWithBuilder(build func(ctx context.Context, spec VMSpec) (mode
 		if err != nil {
 			return nil, err
 		}
+		if opts.Modules != nil {
+			spec.BindWindow(&opts)
+		}
 		sess, err := mode.New(opts)
 		if err != nil {
 			if cleanup != nil {
@@ -258,7 +264,7 @@ func ModeVMFactoryWithBuilder(build func(ctx context.Context, spec VMSpec) (mode
 }
 
 // PresetVMConfig configures PresetVMFactory so each new VM generation materializes
-// VMSpec.CWD (as ApplyOptions.WorkDir) and VMSpec.Env (overlayed in ApplyOptions.ChildEnv)
+// VMSpec.CWD and VMSpec.Env (shared by process.env and child commands)
 // into a fresh per-generation preset.BuildResult whose cleanup runs when that VM closes.
 type PresetVMConfig struct {
 	// Registry holds the presets to build per VM generation.
@@ -270,8 +276,8 @@ type PresetVMConfig struct {
 	// TrustMode is forwarded to preset.ApplyOptions.TrustMode.
 	TrustMode bool
 
-	// BaseChildEnv optionally transforms subprocess environment slices before applying
-	// VMSpec.Env overrides (e.g. attaching recursion-guard markers).
+	// BaseChildEnv optionally transforms the window's current subprocess environment
+	// (e.g. attaching recursion-guard markers).
 	BaseChildEnv func(base []string) []string
 
 	// SourceLoader optionally provides virtual CommonJS modules for the built registry.
@@ -296,10 +302,14 @@ func PresetVMFactory(cfg PresetVMConfig) VMFactory {
 		var buildRes *preset.BuildResult
 
 		if cfg.Registry != nil && (len(presetNames) > 0 || cfg.SourceLoader != nil) {
+			root := spec.InitialCWD
+			if root == "" {
+				root = spec.CWD
+			}
 			applyOpts := preset.ApplyOptions{
-				WorkDir:   spec.CWD,
+				WorkDir:   root,
 				TrustMode: cfg.TrustMode,
-				ChildEnv:  composeChildEnv(cfg.BaseChildEnv, spec.Env),
+				ChildEnv:  cfg.BaseChildEnv,
 			}
 			var err error
 			buildRes, err = cfg.Registry.Build(ctx, presetNames, applyOpts, cfg.SourceLoader)
@@ -341,110 +351,6 @@ func PresetVMFactory(cfg PresetVMConfig) VMFactory {
 		}
 		return opts, cleanup, nil
 	})
-}
-
-func composeChildEnv(baseFn func([]string) []string, overrides map[string]string) func([]string) []string {
-	if baseFn == nil && len(overrides) == 0 {
-		return nil
-	}
-	envCopy := cloneStringMap(overrides)
-	return func(base []string) []string {
-		var env []string
-		if baseFn != nil {
-			env = baseFn(base)
-		} else {
-			// Preserve preset's default recursion-guard markers even when session Env overrides are present.
-			env = defaultNestedChildEnv(base)
-		}
-		if len(envCopy) == 0 {
-			return env
-		}
-		// Apply session overrides, then re-enforce recursion-guard markers if BaseChildEnv was nil.
-		env = applyEnvOverrides(env, envCopy)
-		if baseFn == nil {
-			env = ensureRecursionGuardMarkers(base, env)
-		}
-		return env
-	}
-}
-
-func defaultNestedChildEnv(base []string) []string {
-	return ensureRecursionGuardMarkers(base, base)
-}
-
-func ensureRecursionGuardMarkers(source, target []string) []string {
-	depth := 0
-	for _, entry := range source {
-		k, v, ok := strings.Cut(entry, "=")
-		if !ok {
-			continue
-		}
-		if strings.EqualFold(k, "DORO_NESTING_DEPTH") {
-			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
-				depth = max(depth, n)
-			} else if strings.TrimSpace(v) != "" {
-				depth = max(depth, 1)
-			}
-		} else if strings.EqualFold(k, "DORO_NESTED") && strings.TrimSpace(v) != "" && v != "0" && !strings.EqualFold(v, "false") {
-			depth = max(depth, 1)
-		}
-	}
-	out := make([]string, 0, len(target)+2)
-	for _, entry := range target {
-		k, _, ok := strings.Cut(entry, "=")
-		if ok && (strings.EqualFold(k, "DORO_NESTED") || strings.EqualFold(k, "DORO_NESTING_DEPTH")) {
-			continue
-		}
-		out = append(out, entry)
-	}
-	out = append(out, "DORO_NESTED=1", "DORO_NESTING_DEPTH="+strconv.Itoa(depth+1))
-	return out
-}
-
-func applyEnvOverrides(base []string, overrides map[string]string) []string {
-	caseInsensitive := runtime.GOOS == "windows"
-	normalizeKey := func(k string) string {
-		if caseInsensitive {
-			return strings.ToUpper(k)
-		}
-		return k
-	}
-
-	out := make([]string, 0, len(base)+len(overrides))
-	indexByKey := make(map[string]int, len(base)+len(overrides))
-
-	for _, entry := range base {
-		k, _, ok := strings.Cut(entry, "=")
-		if !ok {
-			out = append(out, entry)
-			continue
-		}
-		nk := normalizeKey(k)
-		if idx, exists := indexByKey[nk]; exists {
-			out[idx] = entry
-		} else {
-			indexByKey[nk] = len(out)
-			out = append(out, entry)
-		}
-	}
-
-	keys := make([]string, 0, len(overrides))
-	for k := range overrides {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-
-	for _, k := range keys {
-		entry := k + "=" + overrides[k]
-		nk := normalizeKey(k)
-		if idx, exists := indexByKey[nk]; exists {
-			out[idx] = entry
-		} else {
-			indexByKey[nk] = len(out)
-			out = append(out, entry)
-		}
-	}
-	return out
 }
 
 type cleanupVM struct {

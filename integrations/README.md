@@ -111,9 +111,16 @@ Configure `doro` as a stdio MCP server in your DSH MCP settings:
 ## Common CLI Flags (`doro mcp`)
 
 - `--config <path>`: load `presets`, `workdirs`, `confine_workdir`, `guardrails`, `modules_dir`, `mcp_servers`, hot VM pool, archive, and egress budget settings from JSON (explicit CLI flags override config values).
-- `--preset coding`: mount `fs`, `exec`, and `coding` modules (zero modules mounted by default).
+- `--preset readonly` mounts `fs` and `readonly` for file inspection, directory changes, and search. Use `help(require("fs").grep)` to check the search options.
+- `--preset coding` includes file mutation, `exec`, `$`, `process`, and the `coding` facade. No preset is mounted by default.
 - `--workdir <dir>` (repeatable) & `--confine-workdir`: configure one or more workspace directories.
 - `--max-hot-vms <n>`: max live Hot VMs (default `64`, `0` = unlimited).
 - `--idle-ttl <dur>`: idle demotion TTL (default `30m`, `0` = disabled).
 - `--archive-dir <dir>` / `--no-archive` / `--archive-retention <dur>`: cold session archive persistence (default `~/.doro/sessions`, 7-day retention).
 - `--timeout <dur>`: default per-call soft-interrupt timeout (default `120s`, `0` = unlimited; overridable per call via `timeout_ms`).
+
+## Working with named sessions
+
+Reuse the returned `session` or `session_id` to keep a window's directory and explicit environment changes. Use `session: "new"` for independent workers. A reset clears JS values and retains logical history. If a call returns `session_archived`, its code did not run. Check `await session.archive()`, restore selected JSON bindings if needed, then resubmit.
+
+Check `(await fs.read(path)).truncated` before parsing a whole file. A separate MCP response limit controls the preview sent to the caller. Keep large data in the live window and return small summaries. See [MCP diagnostics](../CLI.md#mcp-窗口与诊断) for timing fields and log privacy.

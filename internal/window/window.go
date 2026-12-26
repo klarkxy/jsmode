@@ -716,10 +716,11 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 
 	turnSeq := w.record.NextSeq()
 	res, runErr := sess.Submit(ctx, mode.Request{
-		Actor:   actor,
-		Code:    req.Code,
-		Inputs:  req.Inputs,
-		Timeout: req.Timeout,
+		MinTurnSeq: turnSeq,
+		Actor:      actor,
+		Code:       req.Code,
+		Inputs:     req.Inputs,
+		Timeout:    req.Timeout,
 	})
 
 	out := agent.ExecResult{
@@ -763,11 +764,11 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 
 	if len(res.BackgroundLogs) > 0 || res.BackgroundLogsTruncated {
 		w.record.Append(PublicTurn{
-			TurnSeq:       w.record.NextSeq(),
-			Actor:         actor,
-			Timestamp:     time.Now().UTC(),
-			Status:        mode.StatusCompleted,
-			Logs:          res.BackgroundLogs,
+			TurnSeq:        w.record.NextSeq(),
+			Actor:          actor,
+			Timestamp:      time.Now().UTC(),
+			Status:         mode.StatusCompleted,
+			Logs:           res.BackgroundLogs,
 			LogsTruncated:  res.BackgroundLogsTruncated,
 			LogsDropped:    res.BackgroundLogsDropped,
 			BackgroundLogs: true,
@@ -971,8 +972,9 @@ func (w *Window) executeHumanTurn(
 	// human turns always precede any nested doro/user turns in PublicRecord.
 	seq := w.record.NextSeq()
 	res, runErr := sess.Submit(ctx, mode.Request{
-		Actor: actor,
-		Code:  execCode,
+		MinTurnSeq: seq,
+		Actor:      actor,
+		Code:       execCode,
 	})
 	if res.ExitRequested {
 		w.recordExitRequest(res.ExitCode)
@@ -1281,8 +1283,9 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		// Map/Set/functions/circular objects, or >64 KiB strings that trigger Preview).
 		seq := w.record.NextSeq()
 		res, subErr := sess.Submit(floorCtx, mode.Request{
-			Actor: u.Name(),
-			Code:  reply.RawInput,
+			MinTurnSeq: seq,
+			Actor:      u.Name(),
+			Code:       reply.RawInput,
 		})
 		if res.ExitRequested {
 			w.recordExitRequest(res.ExitCode)

@@ -36,10 +36,11 @@ Host 不限制逻辑 Session 总数，通过内存中的**热 VM 池**调度活�
 
 ### 冷归档与两拍归档唤醒
 
-- **冷归档落盘**：默认保存在 `~/.doro/sessions/`（当前用户私有权限，如目录 `0700`、文件 `0600`，且解析后的归档根目录纳入默认 `fs` 读写保护；默认保留 **7 天**，支持配置目录、保留期或关闭落盘），按工作区集合或显式 `namespace` + 会话名隔离索引（会话创建时绑定作用域，不随 `cd()` 漂移），避免不同项目同名会话串台。归档必存元数据（`session_id`、名称、归档时间与原因、`vm_generation`）、`cwd` 与剔除敏感 key 后的 `env` 覆盖项、公共历史记录以及顶层绑定清单（变量名、`isConst`、类型/大小摘要）；对纯 JSON 可序列化且未超体积阈值（如单变量 `<= 1 MiB`、整会话 `<= 8 MiB`）的顶层绑定可附带轻量快照供 `session.restore()` 按需取回，闭包/Promise/宿主句柄/超大值明确标注未归档原因。进程优雅退出时自动归档活跃命名会话。
+- **冷归档落盘**：默认保存在 `~/.doro/sessions/`（当前用户私有权限，如目录 `0700`、文件 `0600`，且解析后的归档根目录纳入默认 `fs` 读写保护；默认保留 **7 天**，支持配置目录、保留期或关闭落盘），按工作区集合或显式 `namespace` + 会话名隔离索引（会话创建时绑定作用域，不随 `cd()` 漂移），避免不同项目同名会话串台。归档必存元数据（`session_id`、名称、归档时间与原因、`vm_generation`）、当前目录 `cwd`、与其不同时的初始目录 `initial_cwd`、过滤敏感键后的显式环境覆盖项 `env` 和显式删除的变量名 `unset_env`、公共历史记录以及顶层绑定清单（变量名、`isConst`、类型/大小摘要）；对纯 JSON 可序列化且未超体积阈值（如单变量 `<= 1 MiB`、整会话 `<= 8 MiB`）的顶层绑定可附带轻量快照供 `session.restore()` 按需取回，闭包/Promise/宿主句柄/超大值明确标注未归档原因。进程优雅退出时自动归档活跃命名会话。
+- 归档不复制宿主的完整环境。新 VM 在宿主提供的基础环境上重放删除和覆盖操作。新写入的 v1 归档采用紧凑 JSON 并以换行结尾，仍可读取旧的缩进格式。旧档缺少 `initial_cwd` 时以原 `cwd` 为初始目录。
 - **两拍唤醒（面向无时间感的模型 `run_code` 提交，如 `doro mcp`、ACP 或接入已归档命名会话的 Agent）**：模型没有墙钟时间概念，首次调用命中 `Archived` Session 时，Host **不执行本次提交的 `code`**（避免基于已失效变量产生半截副作用），而是在**同一个旧 Session 下**挂好新空 VM（`vm_generation + 1`，延续原 `session_id`、`cwd`/`env`、轮次序号与 `session.history()`），返回轻量 `status: "session_archived"` 提示，告知旧 VM 已归档、本次代码未执行、新 VM 已就绪以及旧绑定清单与历史入口。下一次调用无需额外参数，直接在新 VM 上续跑。宿主级 `close` 操作或管理通道关闭 `Archived` Session 时直接由 `Archived → Closed`（不分配新 VM，并清理/墓碑化对应归档索引以免后续同名提交误命中）。
 - **人类交互客户端（TUI）**：打开或 attach 到 `Archived` Session 时直接挂好新 VM 并展示归档横幅，不拦截第一行输入。
-- **防撞名**：对外暴露 `session` 参数的客户端（如 `doro mcp`）支持保留标记 `session: "new"`（禁止作为普通会话名），每次由 Host 分配全局唯一 `session_id`；后续提交须引用返回的 `session_id` 以防多 subagent 撞名。
+- 在 `doro mcp` 中传 `session: "new"` 会分配唯一名称，适合多个调用方并行工作。后续可传回收据中的 `session` 或 `session_id`，省略则创建一次性窗口。
 
 ## 2. 提交代码、执行期限与打断语义
 
@@ -105,9 +106,9 @@ bad.map(row => row.name)
 | 窗口内接口 | 语义 |
 | --- | --- |
 | `_` | 最近一次成功产生的结果（执行失败不覆盖；用户主动给 `_` 赋值后不再自动覆盖） |
-| `_n`（如 `_1`、`_2`） | 第 n 轮产生的结果（按引用保存于当前活 VM 中）。编号在 Session 生命周期内全局递增、不复用；前端预览/出口截断不改原值，在当前 `vm_generation` 内可随时读 `_n` 切片；VM 重建或冷归档唤醒后通过 `session.history()` / `session.show(n)` 查阅历史或用 `session.restore()` 恢复可序列化绑定 |
+| `_n`（如 `_1`、`_2`） | 第 n 轮产生的结果，按引用保存在当前活 VM。`doro mcp` 的 `turn_seq` 和交互窗口的公共轮次在重置、归档唤醒后继续递增。ACP 的执行回执沿用每代 VM 各自编号。出口预览或截断不改变原值，VM 重建会释放旧 `_n`。可用 `session.history()` 查看保留的历史摘要，用 `session.restore()` 取回可恢复的已归档绑定 |
 | `_error` | 最近一次执行抛出的错误对象 |
-| `help(x)`、`dir(x)` | 无参时列出当前窗口全部全局量与可用模块（未登记能力标明不可用及原因）；有参时输出宿主登记说明或普通对象自有成员。只读、有界，不触发 getter；遇到 `Proxy` 默认输出有限占位说明而不展开成员。常见误用（如 `fs.readFileSync`）在报错中直接给出正确写法 |
+| `help(x)`、`dir(x)` | 无参时列出当前窗口全部全局量与可用模块（未登记能力标明不可用及原因）；有参时输出宿主登记说明或普通对象自有成员。挂载 `fs` 后可用 `help("fs")` 查看方法，用 `help(require("fs").grep)` 检查参数和返回结构。只读、有界，不触发 getter；遇到 `Proxy` 默认输出有限占位说明而不展开成员。常见误用（如 `fs.readFileSync`）在报错中直接给出正确写法 |
 | `sleep(ms)` | 异步等待指定毫秒数，响应软中断 |
 | `exit(code?)` | 请求结束当前会话或脚本，具体退出行为由前端决定 |
 | `console.log(...)`、`console.error(...)` | 产生带序号和来源的日志或错误记录 |
@@ -136,11 +137,11 @@ bad.map(row => row.name)
 | --- | --- | --- |
 | `session.status()` | 跨客户端统一提供 | 只读返回当前工作目录、已挂模块、能力、信任状态、会话状态与 `vm_generation` |
 | `session.history()`、`session.show(n)` | 跨客户端统一提供 | 查看公共执行历史，或展开第 n 轮完整记录 |
-| `session.save(file)` | TUI / 交互宿主（须具备写文件能力并受工作区与敏感路径护栏约束） | 将整个会话导出为带注释的合法 JS 文件；零模块 `doro mcp` 不提供隐式宿主写盘 |
+| `session.save(file)` | TUI / 交互宿主（须具备写文件能力并受工作区与敏感路径护栏约束） | 按发起调用时的目录解析相对路径，将整个会话导出为带注释的合法 JS 文件；零模块 `doro mcp` 不提供隐式宿主写盘 |
 | `session.set({...})` | TUI / 交互宿主 | 调整显示折叠等非提权设置 |
 | `session.archive()` | 跨客户端统一提供 | 只读返回最近一次归档的元数据、顶层绑定清单与旧历史入口 |
 | `session.restore(names?)` | 跨客户端统一提供 | 按需从冷归档轻量快照恢复可序列化顶层变量，并报告不可恢复项 |
-| `session.reset()` | 跨客户端统一提供 | 销毁并重建当前活 VM（`vm_generation + 1`），保留逻辑 Session 身份与历史 |
+| `session.reset()` | 跨客户端统一提供 | 本轮结束后重建 VM（`vm_generation + 1`），保留逻辑 Session 身份、当前目录、环境变更与历史，清空旧 VM 中的变量和结果 |
 | `session.close()` | 跨客户端统一提供 | 显式关闭当前 `Hot` Session 并释放 VM（对已 `Archived` Session 的关闭通过宿主级 `close` 操作直接由 `Archived → Closed`，不唤醒新 VM） |
 | `doro.ask(msg)` | 接入内置 Agent 时 | 将发言权借给 `doro` 并等待答复（TUI 中纯注释 `// ...` / `/* ... */` 即其语法糖） |
 | `doro.set({ model })` | 接入内置 Agent 时 | 仅允许在已配置的模型列表中切换，不接受 `api_key`、`endpoint` 或信任提权 |
@@ -152,8 +153,8 @@ bad.map(row => row.name)
 当宿主启用文件与命令能力时，窗口内提供跨平台一致的 JS 语法糖，底层均为 Go 宿主函数：
 
 - `` $`...` ``：`exec.run` 之上的模板语法糖，**不经过 shell**（基于 `strings.raw` 保留反斜杠、按空白与单双引号拆分、数组插值展开为多参数、不做 glob/`$VAR`/`~` 展开，插值不注入，打断时终止整棵进程树），返回可链式调用的 thenable，结算结果为 `{stdout, stderr, exitCode}` 并提供 `.text()` / `.json()` / `.lines()` / `.nothrow()` / `.bytes()`；非零退出默认 reject，`.nothrow()` 关闭默认拒绝。
-- `cd(dir)` / `pwd()`：维护每窗口独立工作目录（不调用 `os.Chdir`），`fs.*` 与 `$` 的相对路径同步跟随。
-- `glob(pattern)` 与极简 `process`（`argv`、每窗口独立可写 `env`、`exit(code)`、`cwd()`）。
+- `cd(dir)` 同步改变当前窗口的目录，`pwd()` 查询当前位置。不会改变宿主进程的工作目录或工作区边界。`fs.*`、`glob` 与 `exec.run` 在派发时确定目录，之后的 `cd()` 不影响在途调用。
+- `coding` 提供 `glob(pattern)` 和极简 `process`（`argv`、每窗口独立可写的 `env`、`exit(code)`、`cwd()`）。`exec.run` 在发起时捕获该窗口的子进程环境。`readonly` 仅提供 `fs.read/list/grep/glob/stat` 与 `require("readonly")` 中的目录和文件查询能力。
 
 ## 5. 机制安全阀与客户端出口预算
 

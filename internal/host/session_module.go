@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klarkxy/doro/mode"
 )
@@ -118,17 +119,31 @@ func (m *Manager) ResolveSessionKey(namespace, rawName string) (key SessionKey, 
 	return SessionKey{Namespace: ns, Name: strings.Clone(name)}, false, nil
 }
 
+// metadata captures only the fields used by status and archive. Published
+// archive records are replaced as a whole and never mutated in place.
+func (c *SessionControl) metadata() (SessionSnapshot, int, error) {
+	c.mgr.mu.Lock()
+	defer c.mgr.mu.Unlock()
+	s := c.mgr.visibleSessionLocked(c.key)
+	if s == nil {
+		return SessionSnapshot{}, 0, ErrSessionNotFound
+	}
+	snap := s.identityLocked()
+	snap.LastArchive = s.lastArchive
+	return snap, len(s.history), nil
+}
+
 // ArchiveInfo returns a read-only view of the session's last archive manifest and history count.
 func (c *SessionControl) ArchiveInfo() (ArchiveView, error) {
-	snap, ok := c.mgr.Get(c.key)
-	if !ok {
-		return ArchiveView{}, ErrSessionNotFound
+	snap, count, err := c.metadata()
+	if err != nil {
+		return ArchiveView{}, err
 	}
 	view := ArchiveView{
 		SessionID:    snap.SessionID,
 		Namespace:    snap.Key.Namespace,
 		Name:         snap.Key.Name,
-		HistoryCount: len(snap.History),
+		HistoryCount: count,
 	}
 	if snap.LastArchive != nil {
 		view.HasArchive = true
@@ -175,24 +190,23 @@ func (c *SessionControl) Restore(ctx context.Context, names []string) (RestoreRe
 // When limit > 0, at most the most recent limit records are returned.
 // Always returns a non-nil slice so JS callers receive [] rather than null.
 func (c *SessionControl) History(limit int) ([]TurnRecord, error) {
-	snap, ok := c.mgr.Get(c.key)
-	if !ok {
+	c.mgr.mu.Lock()
+	defer c.mgr.mu.Unlock()
+	s := c.mgr.visibleSessionLocked(c.key)
+	if s == nil {
 		return nil, ErrSessionNotFound
 	}
-	if len(snap.History) == 0 {
+	if len(s.history) == 0 {
 		return []TurnRecord{}, nil
 	}
-	if limit > 0 && len(snap.History) > limit {
-		return append([]TurnRecord(nil), snap.History[len(snap.History)-limit:]...), nil
-	}
-	return snap.History, nil
+	return s.historyLocked(limit), nil
 }
 
 // Status returns read-only status metadata for the logical session.
 func (c *SessionControl) Status() (SessionStatusView, error) {
-	snap, ok := c.mgr.Get(c.key)
-	if !ok {
-		return SessionStatusView{}, ErrSessionNotFound
+	snap, _, err := c.metadata()
+	if err != nil {
+		return SessionStatusView{}, err
 	}
 	view := SessionStatusView{
 		SessionID:    snap.SessionID,
@@ -254,7 +268,7 @@ func (c *SessionControl) Close(ctx context.Context) (SessionActionResult, error)
 
 	var sessionID string
 	var vmGen int
-	if snap, ok := c.mgr.Get(c.key); ok {
+	if snap, _, err := c.metadata(); err == nil {
 		sessionID = snap.SessionID
 		vmGen = snap.VMGeneration
 	}
@@ -310,9 +324,9 @@ func SessionModuleExports(mgr *Manager, key SessionKey) map[string]any {
 			if err != nil {
 				return nil, err
 			}
-			views := make([]HistoryEntryView, len(hist))
+			views := make([]any, len(hist))
 			for i, rec := range hist {
-				views[i] = HistoryEntryView{
+				entry := HistoryEntryView{
 					TurnSeq:       rec.Turn,
 					Turn:          rec.Turn,
 					VMGeneration:  rec.VMGeneration,
@@ -326,8 +340,12 @@ func SessionModuleExports(mgr *Manager, key SessionKey) map[string]any {
 					ResultSummary: rec.ResultSummary,
 					ErrorMessage:  rec.ErrorMessage,
 				}
+				views[i], err = entry.plainValue()
+				if err != nil {
+					return nil, err
+				}
 			}
-			return structToPlainSlice(views)
+			return views, nil
 		}),
 		"status": mode.NewFunc("session.status", func(_ context.Context, _ []any) (any, error) {
 			st, err := ctrl.Status()
@@ -411,19 +429,47 @@ func structToPlainMap(v any) (map[string]any, error) {
 	return out, nil
 }
 
-func structToPlainSlice(v any) ([]any, error) {
-	raw, err := json.Marshal(v)
+// plainValue matches HistoryEntryView's JSON representation, including
+// omitted fields and RFC 3339 nanoseconds, without marshaling and reparsing
+// every row on the way to the JS runtime.
+func (v HistoryEntryView) plainValue() (map[string]any, error) {
+	var buf [40]byte
+	ts, err := v.Timestamp.AppendText(buf[:0])
 	if err != nil {
 		return nil, err
 	}
-	var out []any
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, err
+	row := make(map[string]any, 12)
+	row["turn_seq"] = v.TurnSeq
+	row["turn"] = v.Turn
+	row["vm_generation"] = v.VMGeneration
+	row["timestamp"] = string(ts)
+	row["duration"] = int64(v.Duration)
+	row["code"] = historyString(v.Code)
+	row["status"] = historyString(string(v.Status))
+	if v.Actor != "" {
+		row["actor"] = historyString(v.Actor)
 	}
-	if out == nil {
-		return []any{}, nil
+	if v.Participant != "" {
+		row["participant"] = historyString(v.Participant)
 	}
-	return out, nil
+	if v.HasResult {
+		row["has_result"] = true
+	}
+	if v.ResultSummary != "" {
+		row["result_summary"] = historyString(v.ResultSummary)
+	}
+	if v.ErrorMessage != "" {
+		row["error_message"] = historyString(v.ErrorMessage)
+	}
+	return row, nil
+}
+
+func historyString(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	// encoding/json previously replaced each malformed byte with U+FFFD.
+	return string([]rune(s))
 }
 
 func buildRestorePlan(rec *ArchiveRecord, requested []string) (toRestore map[string]json.RawMessage, skipped []SkippedBinding) {

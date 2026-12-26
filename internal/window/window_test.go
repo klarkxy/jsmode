@@ -127,8 +127,8 @@ func TestNestedUserAskTUIAndUnattendedAndCycle(t *testing.T) {
 		mock := llm.NewMockClient(
 			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 				tc := llm.ToolCall{
-					ID:   "tc-ask",
-					Name: agent.DefaultToolName,
+					ID:        "tc-ask",
+					Name:      agent.DefaultToolName,
 					Arguments: json.RawMessage(`{"code":"const a1 = await user.ask('保留旧行为吗？'); const a2 = await user.ask('阈值是多少？'); ({ a1, a2, t1: typeof a1, t2: typeof a2 })"}`),
 				}
 				_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
@@ -1081,8 +1081,8 @@ func TestMargoRegressionFixes(t *testing.T) {
 		mock := llm.NewMockClient(
 			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 				tc := llm.ToolCall{
-					ID:   "tc-live",
-					Name: agent.DefaultToolName,
+					ID:        "tc-live",
+					Name:      agent.DefaultToolName,
 					Arguments: json.RawMessage(`{"code":"const a1 = await user.ask('obj'); const a2 = await user.ask('map'); const a3 = await user.ask('undef'); const a4 = await user.ask('big'); ({ sameRef: a1 === sharedObj, mapVal: a2 instanceof Map && a2.get('k') === 7, isUndef: a3 === undefined, bigLen: a4.length })"}`),
 				}
 				_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
@@ -1638,7 +1638,7 @@ func TestWindowExecuteAgentTool_IndexAndVMGenerationAcrossReset(t *testing.T) {
 		t.Fatalf("turn 2 after reset unexpected metadata: %+v", r2)
 	}
 
-	// Turn 3: fresh VM gen 2 has a new positive Index and no SessionRebuilt.
+	// Turn 3: the new VM must not reuse _1 from before the reset.
 	r3, err := win.ExecuteAgentTool(context.Background(), agent.ExecRequest{
 		CallID:   "c3",
 		ToolName: agent.DefaultToolName,
@@ -1647,8 +1647,15 @@ func TestWindowExecuteAgentTool_IndexAndVMGenerationAcrossReset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("turn 3 failed: %v", err)
 	}
-	if r3.Index <= 0 || r3.VMGeneration != 2 || r3.SessionRebuilt {
+	if r3.Index != 3 || r3.VMGeneration != 2 || r3.SessionRebuilt {
 		t.Fatalf("turn 3 unexpected metadata: %+v", r3)
+	}
+	r4, err := win.ExecuteAgentTool(t.Context(), agent.ExecRequest{
+		CallID: "c4", ToolName: agent.DefaultToolName,
+		Code: `[typeof _1,typeof _2,_3].join("|")`,
+	})
+	if err != nil || r4.Value != "undefined|undefined|123" || r4.Index != 4 {
+		t.Fatalf("live bindings after reset: %+v, %v", r4, err)
 	}
 }
 

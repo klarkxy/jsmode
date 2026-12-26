@@ -72,12 +72,10 @@ type WindowState struct {
 	caseFold        bool
 	secrets         *SecretScrubber
 	argv            []string
-	stdin           io.Reader
-	stdinMu         sync.Mutex
-	stdinAll        *string
-	stdinErr        error
+	stdin           func() (string, error)
 	onExit          func(code int)
 	onConsoleOutput func(level, message string)
+	changed         func(WindowChange)
 }
 
 func newWindowState(guard *PathGuard, secrets *SecretScrubber, opts ApplyOptions) *WindowState {
@@ -121,7 +119,7 @@ func newWindowState(guard *PathGuard, secrets *SecretScrubber, opts ApplyOptions
 		caseFold:        caseFold,
 		secrets:         secrets,
 		argv:            slices.Clone(opts.Argv),
-		stdin:           opts.Stdin,
+		stdin:           cachedStdin(opts.Stdin, secrets),
 		onExit:          opts.OnExit,
 		onConsoleOutput: opts.OnConsoleOutput,
 	}
@@ -181,6 +179,9 @@ func (s *WindowState) CD(ctx context.Context, rawDir string) (string, error) {
 	s.mu.Lock()
 	s.cwd = absPath
 	s.mu.Unlock()
+	if s.changed != nil {
+		s.changed(WindowChange{CWD: absPath})
+	}
 
 	return filepath.ToSlash(absPath), nil
 }
@@ -222,10 +223,14 @@ func (s *WindowState) EnvSet(key, val string) error {
 		// Preserve existing canonical casing on Windows when updating value (e.g. Path -> Path).
 		existing.value = val
 		s.env[ck] = existing
+		key = existing.name
 	} else {
 		s.env[ck] = envEntry{name: key, value: val}
 	}
 	s.mu.Unlock()
+	if s.changed != nil {
+		s.changed(WindowChange{Key: key, Value: val, CaseInsensitive: s.caseFold})
+	}
 	return nil
 }
 
@@ -236,8 +241,12 @@ func (s *WindowState) EnvDelete(key string) {
 	}
 	ck := canonicalEnvKey(key, s.caseFold)
 	s.mu.Lock()
+	entry, existed := s.env[ck]
 	delete(s.env, ck)
 	s.mu.Unlock()
+	if existed && s.changed != nil {
+		s.changed(WindowChange{Key: entry.name, Deleted: true, CaseInsensitive: s.caseFold})
+	}
 }
 
 // EnvKeys returns all environment variable names currently in the window's env map (sorted).
@@ -264,41 +273,38 @@ func (s *WindowState) Environ() []string {
 	return out
 }
 
-// ReadStdin reads all available stdin text (up to hardReadMaxBytes) once and
-// caches it for the lifetime of the window. Exceeding hardReadMaxBytes returns
-// an explicit error rather than silently truncating.
+// cachedStdin ties the read-once cache to the configured stream. Windows
+// bound to the same registry share that stream, while a separately supplied
+// WindowState has its own input. Never read a shared io.Reader concurrently.
+func cachedStdin(r io.Reader, secrets *SecretScrubber) func() (string, error) {
+	if r == nil {
+		return nil
+	}
+	return sync.OnceValues(func() (string, error) {
+		data, err := io.ReadAll(io.LimitReader(r, hardReadMaxBytes+1))
+		if err != nil {
+			return "", fmt.Errorf("read stdin: %w", err)
+		}
+		if len(data) > hardReadMaxBytes {
+			return "", fmt.Errorf("read stdin: input exceeds maximum size (%d bytes)", hardReadMaxBytes)
+		}
+		text := decodeProcessOutput(data)
+		if secrets != nil {
+			text = secrets.Redact(text)
+		}
+		return text, nil
+	})
+}
+
+// ReadStdin returns the cached contents or read error of this window's input.
 func (s *WindowState) ReadStdin(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	s.stdinMu.Lock()
-	defer s.stdinMu.Unlock()
-	if s.stdinErr != nil {
-		return "", s.stdinErr
-	}
-	if s.stdinAll != nil {
-		return *s.stdinAll, nil
-	}
 	if s.stdin == nil {
-		empty := ""
-		s.stdinAll = &empty
 		return "", nil
 	}
-	data, err := io.ReadAll(io.LimitReader(s.stdin, hardReadMaxBytes+1))
-	if err != nil {
-		s.stdinErr = fmt.Errorf("read stdin: %w", err)
-		return "", s.stdinErr
-	}
-	if len(data) > hardReadMaxBytes {
-		s.stdinErr = fmt.Errorf("read stdin: input exceeds maximum size (%d bytes)", hardReadMaxBytes)
-		return "", s.stdinErr
-	}
-	text := decodeProcessOutput(data)
-	if s.secrets != nil {
-		text = s.secrets.Redact(text)
-	}
-	s.stdinAll = &text
-	return text, nil
+	return s.stdin()
 }
 
 func (w *workspace) processHostExports() map[string]any {

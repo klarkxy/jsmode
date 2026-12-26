@@ -50,34 +50,42 @@ type HostFuncOptions struct {
 	// nesting depth, payload size) and arity checks, and BEFORE the Go business handler
 	// is invoked. Returning a non-nil error rejects the call without entering the handler.
 	ValidateArgs func(args []any) error
+
+	// CaptureContext optionally snapshots per-call state for an async handler
+	// after validation, before starting its goroutine. It runs on the JS
+	// event loop, so it must not block. Return a derived context preserving
+	// the parent's cancellation. Synchronous handlers already run inline.
+	CaptureContext func(context.Context) context.Context
 }
 
 // HostFunc is an explicit host-constructed callable function that may be placed
 // in turn inputs or host-registered native module exports. Plain JSON values
 // (maps, slices, primitives) can never construct or forge a HostFunc.
 type HostFunc struct {
-	name         string
-	description  string
-	sync         bool
-	minArgs      int
-	maxArgs      int
-	noArgs       bool
-	validateArgs func(args []any) error
-	handler      HostFuncHandler
+	name           string
+	description    string
+	sync           bool
+	minArgs        int
+	maxArgs        int
+	noArgs         bool
+	validateArgs   func(args []any) error
+	captureContext func(context.Context) context.Context
+	handler        HostFuncHandler
 }
 
 // NewHostFunc constructs a controlled HostFunc using the given options and handler.
 // Unless opts.Sync is explicitly true, the function executes asynchronously and returns a Promise.
 func NewHostFunc(opts HostFuncOptions, handler HostFuncHandler) *HostFunc {
 	return &HostFunc{
-		name:         opts.Name,
-		description:  opts.Description,
-		sync:         opts.Sync,
-		minArgs:      opts.MinArgs,
-		maxArgs:      opts.MaxArgs,
-		noArgs:       opts.NoArgs,
-		validateArgs: opts.ValidateArgs,
-		handler:      handler,
+		name:           opts.Name,
+		description:    opts.Description,
+		sync:           opts.Sync,
+		minArgs:        opts.MinArgs,
+		maxArgs:        opts.MaxArgs,
+		noArgs:         opts.NoArgs,
+		validateArgs:   opts.ValidateArgs,
+		captureContext: opts.CaptureContext,
+		handler:        handler,
 	}
 }
 
@@ -276,20 +284,20 @@ func (r *Runtime) BindNativeExports(vm *goja.Runtime, moduleName string, exports
 	if err != nil {
 		return nil, err
 	}
-	return r.materializeObject(vm, prepared.entries, fmt.Sprintf("module %q", moduleName), true), nil
+	return r.materializeObject(vm, prepared.entries, rootValuePath(fmt.Sprintf("module %q", moduleName)), true), nil
 }
 
 func (r *Runtime) materializeInputs(vm *goja.Runtime, prepared *preparedObject) *goja.Object {
 	if prepared == nil {
 		return vm.NewObject()
 	}
-	return r.materializeObject(vm, prepared.entries, "inputs", false)
+	return r.materializeObject(vm, prepared.entries, rootValuePath("inputs"), false)
 }
 
-func (r *Runtime) materializeObject(vm *goja.Runtime, entries []preparedEntry, path string, isNative bool) *goja.Object {
+func (r *Runtime) materializeObject(vm *goja.Runtime, entries []preparedEntry, path valuePath, isNative bool) *goja.Object {
 	obj := vm.NewObject()
 	for _, entry := range entries {
-		childPath := path + "." + entry.key
+		childPath := path.field(entry.key)
 		jsVal := r.materializeValue(vm, entry.val, childPath, isNative)
 		// DefineDataProperty installs an own data property even for keys like "__proto__",
 		// preventing prototype-chain mutation.
@@ -298,7 +306,7 @@ func (r *Runtime) materializeObject(vm *goja.Runtime, entries []preparedEntry, p
 	return obj
 }
 
-func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path string, isNative bool) goja.Value {
+func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path valuePath, isNative bool) goja.Value {
 	switch pv.kind {
 	case kindNull:
 		return goja.Null()
@@ -313,13 +321,13 @@ func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path stri
 	case kindArray:
 		elems := make([]any, len(pv.arrVal))
 		for i, item := range pv.arrVal {
-			elems[i] = r.materializeValue(vm, item, fmt.Sprintf("%s[%d]", path, i), isNative)
+			elems[i] = r.materializeValue(vm, item, path.index(i), isNative)
 		}
 		return vm.NewArray(elems...)
 	case kindObject:
 		return r.materializeObject(vm, pv.objVal, path, isNative)
 	case kindHostFunc:
-		return r.wrapHostFunc(vm, pv.fnVal, path, isNative)
+		return r.wrapHostFunc(vm, pv.fnVal, string(path), isNative)
 	default:
 		return goja.Undefined()
 	}
@@ -362,7 +370,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			if retErr != nil {
 				panic(newJSHostError(vm, name, retErr))
 			}
-			return r.materializeValue(vm, retNode, name+" return", false)
+			return r.materializeValue(vm, retNode, nil, false)
 		}
 
 		// Default async path: create Promise on the event loop, run business handler
@@ -370,6 +378,15 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		// (skipping settlement if the owning turn was soft-interrupted).
 		promise, resolve, reject := vm.NewPromise()
 		callCtx, ownerScope, cleanup := r.deriveCallContext()
+		if hf.captureContext != nil {
+			captured, err := decorateHostContext(callCtx, hf.captureContext)
+			if err != nil {
+				cleanup()
+				_ = reject(newJSHostError(vm, name, err))
+				return vm.ToValue(promise)
+			}
+			callCtx = captured
+		}
 		var ownerSeq int64
 		if ownerScope != nil {
 			ownerSeq = ownerScope.scopeID
@@ -410,7 +427,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			}
 
 			scheduleSettle(func(vm *goja.Runtime) {
-				_ = resolve(r.materializeValue(vm, retNode, name+" return", false))
+				_ = resolve(r.materializeValue(vm, retNode, nil, false))
 			})
 		}()
 
@@ -425,6 +442,22 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		})
 	}
 	return fnVal
+}
+
+func decorateHostContext(ctx context.Context, decorate func(context.Context) context.Context) (captured context.Context, err error) {
+	if decorate == nil {
+		return ctx, nil
+	}
+	defer func() {
+		if rec := recover(); rec != nil {
+			err = fmt.Errorf("host context capture panicked: %v", rec)
+		}
+	}()
+	captured = decorate(ctx)
+	if captured == nil {
+		return nil, fmt.Errorf("host context capture returned nil")
+	}
+	return captured, nil
 }
 
 func invokeHostHandler(ctx context.Context, hf *HostFunc, args []any) (res any, err error) {

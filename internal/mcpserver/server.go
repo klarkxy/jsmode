@@ -67,8 +67,8 @@ type Config struct {
 	// BootstrapScripts optionally specifies JS bootstrap snippets (such as preset
 	// convenience globals like `$`, `cd`, `pwd`, `glob`, `process`) to execute on
 	// every newly created VM (named, ephemeral, and after archive wake / reset).
-	// When empty and Presets includes "coding" with coding modules mounted,
-	// preset.CodingGlobalsBootstrapJS is automatically applied.
+	// When empty, the coding and readonly presets install their convenience
+	// globals if the corresponding modules are mounted.
 	BootstrapScripts []string
 
 	// MCPServerNames lists mounted downstream MCP server names for dynamic tools/list introspection.
@@ -644,9 +644,9 @@ func (s *Server) Close() error {
 }
 
 func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in RunCodeInput) (*mcp.CallToolResult, RunCodeOutput, error) {
-	var start time.Time
+	var start *debuglog.Timer
 	if debuglog.Enabled && s.debugRec != nil {
-		start = time.Now()
+		ctx, start = debuglog.Start(ctx)
 	}
 
 	rawSession := strings.TrimSpace(in.Session)
@@ -690,7 +690,7 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 			}
 			return buildToolResult(out, true)
 		}
-		notice := appendTruncationHint("", subRes.Result, false)
+		notice := appendTruncationHint("", subRes)
 		out := buildRunCodeOutput("", subRes.SessionID, subRes.VMGeneration, subRes.Result, false, notice)
 		out.SessionClosed = true
 		if debuglog.Enabled && s.debugRec != nil {
@@ -702,6 +702,9 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 	// Named session (supports `session: "new"` for collision-free swarm allocation,
 	// explicit session names, and resuming existing logical sessions by session_id).
 	key, keyErr := s.resolveSessionInput(ctx, rawSession)
+	if debuglog.Enabled && start != nil {
+		start.Resolved()
+	}
 	if keyErr != nil {
 		out := s.buildHostErrorOutput(rawSession, keyErr)
 		if debuglog.Enabled && s.debugRec != nil {
@@ -725,8 +728,10 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 	priorDestroyed := s.peekDestroyedReason(key)
 
 	subRes, err := s.hostMgr.Submit(ctx, key, req, host.SubmitOptions{
-		WakePolicy:  host.WakeTwoBeat,
-		Participant: "mcp",
+		WakePolicy:          host.WakeTwoBeat,
+		Participant:         "mcp",
+		LogicalTurnSeq:      true,
+		OmitPreviousArchive: true,
 	})
 
 	// Host-level error before JS ran (e.g. ErrPoolBusy, ErrSessionBusy, ErrHostClosed).
@@ -758,7 +763,7 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 	}
 
 	notice := subRes.Notice
-	rebuilt := subRes.WokeFromArchive
+	rebuilt := subRes.WokeFromArchive || subRes.ResetAfterTurn
 	if priorDestroyed != "" {
 		s.clearDestroyedReason(key)
 		rebuilt = true
@@ -793,7 +798,7 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 		notice = fmt.Sprintf("Execution stopped mid-turn (%s); partial state may have changed, and named session %q and its variables were preserved.", subRes.Result.Status, key.Name)
 	}
 
-	notice = appendTruncationHint(notice, subRes.Result, subRes.State == host.StateHot && !subRes.Result.SessionClosed)
+	notice = appendTruncationHint(notice, subRes)
 
 	out := buildRunCodeOutput(key.Name, subRes.SessionID, subRes.VMGeneration, subRes.Result, rebuilt, notice)
 	if subRes.State == host.StateClosed {
@@ -828,19 +833,21 @@ func (s *Server) resolveSessionInput(ctx context.Context, rawSession string) (ho
 		key, _, err := s.hostMgr.ResolveSessionKey(s.namespace, rawSession)
 		return key, err
 	}
-	// If an active or archived session already exists with this exact Name, use it.
-	directKey := host.SessionKey{Namespace: s.namespace, Name: rawSession}.Normalize()
-	if _, ok := s.hostMgr.Get(directKey); ok {
-		return directKey, nil
-	}
-	// Otherwise check whether rawSession matches an existing logical SessionID in memory.
-	for _, snap := range s.hostMgr.List() {
-		if snap.Key.Namespace == s.namespace && snap.SessionID == rawSession {
-			return snap.Key, nil
-		}
+	if key, ok := s.hostMgr.LookupSession(s.namespace, rawSession); ok {
+		return key, nil
 	}
 	// Also check cold archives on disk so callers resuming by session_id after restart succeed.
-	if lister, ok := s.archiveStore.(interface {
+	if finder, ok := s.archiveStore.(interface {
+		LookupSessionID(context.Context, string, string) (host.SessionKey, bool, error)
+	}); ok {
+		key, found, err := finder.LookupSessionID(ctx, s.namespace, rawSession)
+		if err != nil {
+			return host.SessionKey{}, err
+		}
+		if found {
+			return key, nil
+		}
+	} else if lister, ok := s.archiveStore.(interface {
 		List(ctx context.Context, namespace string) ([]host.PersistedSession, error)
 	}); ok {
 		if ctx == nil {
@@ -880,13 +887,18 @@ func (s *Server) releaseKey(key host.SessionKey) {
 	s.mu.Unlock()
 }
 
-func appendTruncationHint(notice string, res mode.Result, named bool) string {
+func appendTruncationHint(notice string, sub host.SubmitResult) string {
+	res := sub.Result
 	if !res.Truncated && !res.LogsTruncated {
 		return notice
 	}
 	var hint string
 	switch {
-	case res.Truncated && named && res.HasResult:
+	case res.Truncated && sub.ResetAfterTurn:
+		hint = "Output was truncated and the session was reset after this turn. The old value is no longer available."
+	case res.Truncated && !sub.Ephemeral && (sub.State != host.StateHot || res.SessionClosed):
+		hint = "Output was truncated and the old VM is no longer available. Return a smaller result when rerunning."
+	case res.Truncated && !sub.Ephemeral && res.HasResult:
 		if res.TurnSeq > 0 {
 			hint = fmt.Sprintf("Output was truncated to fit the MCP response budget; the full untruncated value remains available in _ (and _%d) or in named-session variables for slicing.", res.TurnSeq)
 		} else {
@@ -976,7 +988,8 @@ func (s *Server) clearDestroyedReason(key host.SessionKey) {
 	s.mu.Unlock()
 }
 
-func (s *Server) recordRunCode(start time.Time, in RunCodeInput, out RunCodeOutput, isError bool) {
+func (s *Server) recordRunCode(start *debuglog.Timer, in RunCodeInput, out RunCodeOutput, isError bool) {
+	duration, profile := start.Snapshot()
 	ev := debuglog.Execution{
 		Session:                 out.Session,
 		SessionID:               out.SessionID,
@@ -984,7 +997,8 @@ func (s *Server) recordRunCode(start time.Time, in RunCodeInput, out RunCodeOutp
 		SessionClosed:           out.SessionClosed,
 		Code:                    in.Code,
 		Inputs:                  in.Inputs,
-		Duration:                time.Since(start),
+		Duration:                duration,
+		Profile:                 profile,
 		Status:                  out.Status,
 		IsError:                 isError,
 		HasResult:               out.HasResult,

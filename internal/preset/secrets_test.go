@@ -147,7 +147,7 @@ func TestFsReadAndExecTruncateAfterSecretRedaction(t *testing.T) {
 	scrubber := NewSecretScrubber(secret)
 	buf := &limitedBuffer{limit: 100}
 	_, _ = buf.Write([]byte(secret + strings.Repeat("A", 55) + secret))
-	out, trunc := finalizeExecStream(buf, 80, scrubber)
+	out, trunc := finalizeExecStream(buf, 80, scrubber, false)
 	if !trunc || strings.Contains(out, secret[:8]) {
 		t.Fatalf("finalizeExecStream leaked partial secret prefix: trunc=%v out=%q", trunc, out)
 	}
@@ -163,7 +163,7 @@ func TestReadRedactedBoundedSlidingWindow(t *testing.T) {
 		suffix := strings.Repeat("B", 1024)
 		input := prefix + secret + suffix
 
-		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 128*1024, scrubber)
+		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 128*1024, scrubber, 0)
 		if err != nil {
 			t.Fatalf("readRedactedBounded error: %v", err)
 		}
@@ -181,7 +181,7 @@ func TestReadRedactedBoundedSlidingWindow(t *testing.T) {
 		scrubber := NewSecretScrubber(secret)
 		// Many secrets shrink from 38 bytes to 3 bytes each, pulling later secrets into maxBytes.
 		input := strings.Repeat(secret+"X", 20) + secret + "TAIL"
-		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 80, scrubber)
+		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 80, scrubber, 0)
 		if err != nil {
 			t.Fatalf("readRedactedBounded error: %v", err)
 		}
@@ -208,7 +208,7 @@ func TestReadRedactedBoundedSlidingWindow(t *testing.T) {
 		// rawCap = 500*4 + 2000 + 4096 = 8096 bytes -> 4 full secrets (8000 bytes) + 96-byte prefix.
 		input := strings.Repeat(secret, 5)
 
-		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), maxBytes, scrubber)
+		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), maxBytes, scrubber, 0)
 		if err != nil {
 			t.Fatalf("readRedactedBounded error: %v", err)
 		}
@@ -230,7 +230,7 @@ func TestReadRedactedBoundedSlidingWindow(t *testing.T) {
 
 		// With secrets: redacted output length equals maxBytes exactly at EOF.
 		input := strings.Repeat("A", 17) + secret // 17 + 3 = 20 bytes after redaction
-		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 20, scrubber)
+		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 20, scrubber, 0)
 		if err != nil {
 			t.Fatalf("readRedactedBounded error: %v", err)
 		}
@@ -242,7 +242,7 @@ func TestReadRedactedBoundedSlidingWindow(t *testing.T) {
 		}
 
 		// One byte over maxBytes at EOF must truncate.
-		gotOver, truncOver, err := readRedactedBounded(ctx, strings.NewReader(input+"!"), 20, scrubber)
+		gotOver, truncOver, err := readRedactedBounded(ctx, strings.NewReader(input+"!"), 20, scrubber, 0)
 		if err != nil {
 			t.Fatalf("readRedactedBounded error: %v", err)
 		}
@@ -257,7 +257,7 @@ func TestReadRedactedBoundedSlidingWindow(t *testing.T) {
 	t.Run("zero-secret fast path", func(t *testing.T) {
 		for _, scrubber := range []*SecretScrubber{nil, NewSecretScrubber()} {
 			exact := strings.Repeat("x", 100)
-			got, truncated, err := readRedactedBounded(ctx, strings.NewReader(exact), 100, scrubber)
+			got, truncated, err := readRedactedBounded(ctx, strings.NewReader(exact), 100, scrubber, 0)
 			if err != nil {
 				t.Fatalf("exact zero-secret error: %v", err)
 			}
@@ -266,7 +266,7 @@ func TestReadRedactedBoundedSlidingWindow(t *testing.T) {
 			}
 
 			over := strings.Repeat("x", 100) + "y"
-			got, truncated, err = readRedactedBounded(ctx, strings.NewReader(over), 100, scrubber)
+			got, truncated, err = readRedactedBounded(ctx, strings.NewReader(over), 100, scrubber, 0)
 			if err != nil {
 				t.Fatalf("over zero-secret error: %v", err)
 			}
@@ -276,7 +276,7 @@ func TestReadRedactedBoundedSlidingWindow(t *testing.T) {
 
 			// UTF-8 boundary truncation.
 			utf8Str := "abc" + "éé" // 3 + 2 + 2 = 7 bytes
-			got, truncated, err = readRedactedBounded(ctx, strings.NewReader(utf8Str), 4, scrubber)
+			got, truncated, err = readRedactedBounded(ctx, strings.NewReader(utf8Str), 4, scrubber, 0)
 			if err != nil {
 				t.Fatalf("utf8 zero-secret error: %v", err)
 			}
@@ -287,7 +287,7 @@ func TestReadRedactedBoundedSlidingWindow(t *testing.T) {
 			// Cancelled context returns error.
 			cctx, cancel := context.WithCancel(ctx)
 			cancel()
-			if _, _, err := readRedactedBounded(cctx, strings.NewReader(exact), 100, scrubber); err == nil {
+			if _, _, err := readRedactedBounded(cctx, strings.NewReader(exact), 100, scrubber, 0); err == nil {
 				t.Fatalf("expected context cancellation error")
 			}
 		}
@@ -299,7 +299,7 @@ func TestReadRedactedBoundedSlidingWindow(t *testing.T) {
 		// 128 KiB of invalid UTF-8 continuation bytes with a secret across the 64 KiB boundary.
 		half := strings.Repeat("\x80", 64*1024-8)
 		input := half + secret + half
-		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 256*1024, scrubber)
+		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 256*1024, scrubber, 0)
 		if err != nil {
 			t.Fatalf("readRedactedBounded error: %v", err)
 		}
@@ -322,7 +322,7 @@ func TestReadRedactedBoundedSlidingWindow(t *testing.T) {
 		// sLong starts at 65510; sShort sits at [65526, 65536) right at the 64 KiB chunk boundary,
 		// while q begins in the second chunk at 65536.
 		input := strings.Repeat("A", 65510) + sLong + "TAIL"
-		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 128*1024, scrubber)
+		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 128*1024, scrubber, 0)
 		if err != nil {
 			t.Fatalf("readRedactedBounded error: %v", err)
 		}
@@ -344,7 +344,7 @@ func TestReadRedactedBoundedSlidingWindow(t *testing.T) {
 		// Place sShort at [65434, 65446) straddling limit=65436, and sLong at [65441, 65541)
 		// extending past the 64 KiB chunk boundary.
 		input := strings.Repeat("A", 65434) + "OVERLAP" + sLong + "TAIL"
-		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 128*1024, scrubber)
+		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 128*1024, scrubber, 0)
 		if err != nil {
 			t.Fatalf("readRedactedBounded error: %v", err)
 		}
@@ -364,7 +364,7 @@ func TestReadRedactedBoundedSlidingWindow(t *testing.T) {
 		// "abc" + s + "def" ends exactly at byte 65536; single-pass Redact produces "abc***def"
 		// which must not be re-redacted on the next chunk.
 		input := strings.Repeat("A", 65521) + "abc" + s + "def" + strings.Repeat("B", 100)
-		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 128*1024, scrubber)
+		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 128*1024, scrubber, 0)
 		if err != nil {
 			t.Fatalf("readRedactedBounded error: %v", err)
 		}
@@ -381,7 +381,7 @@ func TestReadRedactedBoundedSlidingWindow(t *testing.T) {
 		const secret = "AAAAAAAA"
 		scrubber := NewSecretScrubber(secret)
 		input := strings.Repeat("A", 128*1024+5)
-		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 256*1024, scrubber)
+		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 256*1024, scrubber, 0)
 		if err != nil {
 			t.Fatalf("readRedactedBounded error: %v", err)
 		}
@@ -412,7 +412,7 @@ func TestReadRedactedBoundedSlidingWindow(t *testing.T) {
 					}
 					return 0, boom
 				})
-				_, _, err := readRedactedBounded(ctx, r, 128*1024, tc.scrubber)
+				_, _, err := readRedactedBounded(ctx, r, 128*1024, tc.scrubber, 0)
 				if !errors.Is(err, boom) {
 					t.Fatalf("expected error %v, got %v", boom, err)
 				}
@@ -437,7 +437,7 @@ func TestReadRedactedBoundedSlidingWindow(t *testing.T) {
 			return len(p), nil
 		})
 
-		_, _, err := readRedactedBounded(cctx, r, 256*1024, scrubber)
+		_, _, err := readRedactedBounded(cctx, r, 256*1024, scrubber, 0)
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got %v", err)
 		}
@@ -463,7 +463,7 @@ func TestReadRedactedBoundedSlidingWindow(t *testing.T) {
 			strings.Repeat(sLong, 9) +
 			sLong + "TRAILING"
 
-		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), maxBytes, scrubber)
+		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), maxBytes, scrubber, 0)
 		if err != nil {
 			t.Fatalf("readRedactedBounded error: %v", err)
 		}
@@ -513,7 +513,7 @@ func TestReadRedactedBoundedSlidingWindow(t *testing.T) {
 			}
 		}()
 
-		got, truncated, err := readRedactedBounded(ctx, r, 256*1024, scrubber)
+		got, truncated, err := readRedactedBounded(ctx, r, 256*1024, scrubber, 0)
 		wg.Wait()
 		if err != nil {
 			t.Fatalf("readRedactedBounded error: %v", err)

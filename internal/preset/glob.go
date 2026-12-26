@@ -58,10 +58,9 @@ func (w *workspace) fsGlob(ctx context.Context, args []any) (any, error) {
 		}
 	}
 
-	curCtx := w.withActiveCWD(ctx)
-	activeCWD := w.activeState(ctx).EffectiveCWD(ctx)
+	activeCWD := w.readCWD(w.withActiveCWD(ctx))
 	if strings.TrimSpace(baseDirRaw) != "" {
-		resolvedBase, displayBase, hops, err := w.guard.ResolvePathWithHopsCtx(curCtx, baseDirRaw, true)
+		resolvedBase, displayBase, hops, err := w.guard.resolvePathFrom(activeCWD, baseDirRaw, true)
 		if err != nil {
 			return nil, err
 		}
@@ -73,7 +72,6 @@ func (w *workspace) fsGlob(ctx context.Context, args []any) (any, error) {
 			return nil, fmt.Errorf("glob cwd %q is not an existing directory", displayBase)
 		}
 		activeCWD = resolvedBase
-		curCtx = WithCWD(ctx, activeCWD)
 	}
 
 	expandedPatterns := expandBraces(strings.TrimSpace(rawPattern))
@@ -84,7 +82,7 @@ func (w *workspace) fsGlob(ctx context.Context, args []any) (any, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		matched, err := w.globSinglePattern(curCtx, activeCWD, pat, includeHidden, maxEntries)
+		matched, err := w.globSinglePattern(ctx, activeCWD, pat, includeHidden, maxEntries)
 		if err != nil {
 			return nil, err
 		}
@@ -138,13 +136,13 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 		}
 		var disp string
 		var hops []string
-		walkRoot, disp, hops, err = w.guard.ResolvePathWithHopsCtx(ctx, basePrefix, true)
+		walkRoot, disp, hops, err = w.guard.resolvePathFrom(activeCWD, basePrefix, true)
 		if err != nil {
 			return nil, err
 		}
 		if err := w.guard.CheckOperationWithHops(PathOpList, basePrefix, walkRoot, disp, hops); err != nil {
 			// Skip sensitive-path guardrail matches silently (consistent with traversal filtering);
-			// confinement escapes already returned an error from ResolvePathWithHopsCtx above.
+			// Confinement failures already returned an error from resolvePathFrom.
 			if errors.Is(err, ErrPathGuardDenied) {
 				return nil, nil
 			}

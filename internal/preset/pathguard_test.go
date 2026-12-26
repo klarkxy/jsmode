@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -347,6 +348,64 @@ func TestDefaultUnconfinedAllowsCrossDirWhileStillEnforcingGuardrails(t *testing
 	}
 }
 
+func makeDirLink(link, target string) error {
+	if runtime.GOOS == "windows" {
+		cmd := exec.Command("cmd", "/C", "mklink", "/J", link, target)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("%v: %s", err, string(out))
+		}
+		return nil
+	}
+	return os.Symlink(target, link)
+}
+
+func TestReadCWDConcurrentAndRetarget(t *testing.T) {
+	root := t.TempDir()
+	first, second := filepath.Join(root, "alpha"), filepath.Join(root, "beta")
+	link := filepath.Join(root, "current")
+	for _, dir := range []string{first, second} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "tag"), []byte(filepath.Base(dir)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := newWorkspace(ApplyOptions{WorkDir: root, ConfineWorkDir: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(t *testing.T, dir, want string) {
+		t.Helper()
+		got, err := w.fsRead(WithCWD(t.Context(), dir), []any{"tag"})
+		if err != nil || got.(map[string]any)["content"] != want {
+			t.Errorf("dir=%s: %v, %v, want %q", dir, got, err, want)
+		}
+	}
+	t.Run("concurrent", func(t *testing.T) {
+		var wg sync.WaitGroup
+		for range 16 {
+			for _, dir := range []string{first, second} {
+				wg.Go(func() { check(t, dir, filepath.Base(dir)) })
+			}
+		}
+		wg.Wait()
+	})
+	t.Run("retarget", func(t *testing.T) {
+		if err := makeDirLink(link, first); err != nil {
+			t.Skipf("cannot create a directory link: %v", err)
+		}
+		check(t, link, "alpha")
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+		if err := makeDirLink(link, second); err != nil {
+			t.Fatal(err)
+		}
+		check(t, link, "beta")
+	})
+}
+
 func TestMultiWorkspaceConfineWorkDirWithSymlinksAndJunctions(t *testing.T) {
 	parent := t.TempDir()
 	wsA := filepath.Join(parent, "ws-a")
@@ -371,16 +430,6 @@ func TestMultiWorkspaceConfineWorkDirWithSymlinksAndJunctions(t *testing.T) {
 	linkToB := filepath.Join(wsA, "link-to-b")
 	linkToOutside := filepath.Join(wsA, "link-to-outside")
 	linksReady := true
-	makeDirLink := func(link, target string) error {
-		if runtime.GOOS == "windows" {
-			cmd := exec.Command("cmd", "/C", "mklink", "/J", link, target)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				return fmt.Errorf("%v: %s", err, string(out))
-			}
-			return nil
-		}
-		return os.Symlink(target, link)
-	}
 	if err := makeDirLink(linkToB, wsB); err != nil {
 		linksReady = false
 	}

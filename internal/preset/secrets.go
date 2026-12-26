@@ -2,6 +2,7 @@ package preset
 
 import (
 	"bytes"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -202,6 +203,8 @@ func (s *SecretScrubber) rebuildSortedLocked() {
 	for i, v := range out {
 		outBytes[i] = []byte(v)
 	}
+	// Publish fresh immutable slices. Readers may keep a snapshot after
+	// releasing the lock without cloning it for each line or chunk.
 	s.sorted = out
 	s.sortedBytes = outBytes
 }
@@ -250,7 +253,7 @@ func (s *SecretScrubber) Redact(text string) string {
 		return text
 	}
 	s.mu.RLock()
-	vals := slices.Clone(s.sorted)
+	vals := s.sorted
 	s.mu.RUnlock()
 	if len(vals) == 0 {
 		return text
@@ -272,7 +275,7 @@ func (s *SecretScrubber) RedactPreservingLines(text string) string {
 		return text
 	}
 	s.mu.RLock()
-	vals := slices.Clone(s.sorted)
+	vals := s.sorted
 	s.mu.RUnlock()
 	if len(vals) == 0 {
 		return text
@@ -312,11 +315,15 @@ func maskPreservingLines(secret string) string {
 // RedactTrailingPrefix redacts a trailing partial prefix of any registered secret
 // (of length >= 4) that may have been split at the end of a hard-capped buffer.
 func (s *SecretScrubber) RedactTrailingPrefix(text string) string {
+	return s.redactTrailingPrefix(text, false)
+}
+
+func (s *SecretScrubber) redactTrailingPrefix(text string, preserveLines bool) string {
 	if s == nil || len(text) < 4 {
 		return text
 	}
 	s.mu.RLock()
-	vals := slices.Clone(s.sorted)
+	vals := s.sorted
 	s.mu.RUnlock()
 	if len(vals) == 0 {
 		return text
@@ -335,7 +342,11 @@ func (s *SecretScrubber) RedactTrailingPrefix(text string) string {
 		}
 	}
 	if longestPrefix >= 4 {
-		return text[:len(text)-longestPrefix] + SecretMask
+		cut := len(text) - longestPrefix
+		if preserveLines {
+			return text[:cut] + maskPreservingLines(text[cut:])
+		}
+		return text[:cut] + SecretMask
 	}
 	return text
 }
@@ -356,7 +367,7 @@ func alignUTF8WindowCut(raw []byte, minPos, limit int) int {
 	return cut
 }
 
-func replaceRedactPieces(pieces []redactPiece, cur, secret string) ([]redactPiece, string) {
+func replaceRedactPieces(pieces []redactPiece, cur, secret, mask string) ([]redactPiece, string) {
 	nextPieces := make([]redactPiece, 0, len(pieces)+4)
 	var nextCur strings.Builder
 	nextCur.Grow(len(cur))
@@ -433,12 +444,12 @@ func replaceRedactPieces(pieces []redactPiece, cur, secret string) ([]redactPiec
 		}
 
 		nextPieces = append(nextPieces, redactPiece{
-			text:     SecretMask,
+			text:     mask,
 			rawStart: matchRawStart,
 			rawEnd:   matchRawEnd,
 			masked:   true,
 		})
-		nextCur.WriteString(SecretMask)
+		nextCur.WriteString(mask)
 		searchPos = mEnd
 	}
 
@@ -452,39 +463,31 @@ func replaceRedactPieces(pieces []redactPiece, cur, secret string) ([]redactPiec
 	return nextPieces, nextCur.String()
 }
 
-// appendRedactedWindowPrefix redacts a safe prefix of raw (which must hold
+// writeRedactedWindowPrefix redacts a safe prefix of raw (which must hold
 // unredacted bytes) while keeping at least max(lookahead, MaxSecretLen) raw
 // bytes uncommitted so that cross-chunk overlapping/nested secrets are never
 // corrupted by shorter inner matches and emitted "***" masks are never re-fed
 // into Redact.
 //
-// It appends the redacted prefix to dst and returns the updated slice along
-// with the number of raw bytes consumed from raw.
-func (s *SecretScrubber) appendRedactedWindowPrefix(dst, raw []byte, lookahead int) ([]byte, int) {
-	if s == nil {
-		if len(raw) <= lookahead {
-			return dst, 0
-		}
-		cut := alignUTF8WindowCut(raw, 0, len(raw)-lookahead)
-		return append(dst, raw[:cut]...), cut
-	}
+// The caller has observed a non-empty set of values. Registration only
+// adds entries. Return the number of raw bytes consumed from raw.
+func (s *SecretScrubber) writeRedactedWindowPrefix(dst *strings.Builder, raw []byte, lookahead int) int {
+	return s.writeWindow(dst, raw, lookahead, false)
+}
 
+type redactionWriter interface {
+	io.Writer
+	io.StringWriter
+}
+
+func (s *SecretScrubber) writeWindow(dst redactionWriter, raw []byte, lookahead int, preserveLines bool) int {
 	s.mu.RLock()
-	vals := slices.Clone(s.sorted)
-	valsBytes := slices.Clone(s.sortedBytes)
+	vals, valsBytes := s.sorted, s.sortedBytes
 	s.mu.RUnlock()
-
-	if len(vals) == 0 {
-		if len(raw) <= lookahead {
-			return dst, 0
-		}
-		cut := alignUTF8WindowCut(raw, 0, len(raw)-lookahead)
-		return append(dst, raw[:cut]...), cut
-	}
 
 	holdback := max(lookahead, len(vals[0]))
 	if len(raw) <= holdback {
-		return dst, 0
+		return 0
 	}
 	limit := len(raw) - holdback
 
@@ -497,7 +500,8 @@ func (s *SecretScrubber) appendRedactedWindowPrefix(dst, raw []byte, lookahead i
 	}
 	if !matched {
 		cut := alignUTF8WindowCut(raw, 0, limit)
-		return append(dst, raw[:cut]...), cut
+		dst.Write(raw[:cut])
+		return cut
 	}
 
 	rawStr := string(raw)
@@ -512,7 +516,11 @@ func (s *SecretScrubber) appendRedactedWindowPrefix(dst, raw []byte, lookahead i
 		if !strings.Contains(cur, secret) {
 			continue
 		}
-		pieces, cur = replaceRedactPieces(pieces, cur, secret)
+		mask := SecretMask
+		if preserveLines {
+			mask = maskPreservingLines(secret)
+		}
+		pieces, cur = replaceRedactPieces(pieces, cur, secret, mask)
 	}
 
 	stopIdx := 0
@@ -521,21 +529,21 @@ func (s *SecretScrubber) appendRedactedWindowPrefix(dst, raw []byte, lookahead i
 	}
 	if stopIdx == len(pieces) {
 		for _, p := range pieces {
-			dst = append(dst, p.text...)
+			dst.WriteString(p.text)
 		}
-		return dst, len(raw)
+		return len(raw)
 	}
 
 	stopP := pieces[stopIdx]
 	if !stopP.masked {
 		cut := alignUTF8WindowCut(raw, stopP.rawStart, limit)
 		for i := 0; i < stopIdx; i++ {
-			dst = append(dst, pieces[i].text...)
+			dst.WriteString(pieces[i].text)
 		}
 		if cut > stopP.rawStart {
-			dst = append(dst, stopP.text[:cut-stopP.rawStart]...)
+			dst.WriteString(stopP.text[:cut-stopP.rawStart])
 		}
-		return dst, cut
+		return cut
 	}
 
 	cut := stopP.rawStart
@@ -546,7 +554,7 @@ func (s *SecretScrubber) appendRedactedWindowPrefix(dst, raw []byte, lookahead i
 		}
 	}
 	for i := 0; i < stopIdx; i++ {
-		dst = append(dst, pieces[i].text...)
+		dst.WriteString(pieces[i].text)
 	}
-	return dst, cut
+	return cut
 }

@@ -147,8 +147,8 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		HumanActor: "user",
 		BuildModeOptions: func(vmCtx context.Context, spec host.VMSpec) (mode.Options, func() error, error) {
 			genCommon := opts.Common
-			if strings.TrimSpace(spec.CWD) != "" && len(genCommon.WorkDirs) == 0 && strings.TrimSpace(genCommon.WorkDir) == "" {
-				genCommon.WorkDir = spec.CWD
+			if strings.TrimSpace(spec.InitialCWD) != "" && len(genCommon.WorkDirs) == 0 && strings.TrimSpace(genCommon.WorkDir) == "" {
+				genCommon.WorkDir = spec.InitialCWD
 			}
 			initialBuildMu.Lock()
 			buildRes := initialBuild

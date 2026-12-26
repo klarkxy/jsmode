@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -36,6 +37,36 @@ func BenchmarkBootstrapCodingSession(b *testing.B) {
 		}
 		_ = sess.Close()
 	}
+}
+
+// Concurrent relative reads share only in-flight cwd resolution. Each file
+// still goes through its own link checks, stat, open and redaction.
+func BenchmarkParallelWindowReads(b *testing.B) {
+	root := b.TempDir()
+	for i := range 32 {
+		if err := os.WriteFile(filepath.Join(root, fmt.Sprintf("file-%d.txt", i)), []byte("ok"), 0600); err != nil {
+			b.Fatal(err)
+		}
+	}
+	w, err := newWorkspace(ApplyOptions{WorkDir: root, ConfineWorkDir: true})
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx := WithCWD(b.Context(), root)
+	b.ReportAllocs()
+	b.SetParallelism(4)
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			result, err := w.fsRead(ctx, []any{fmt.Sprintf("file-%d.txt", i%32)})
+			if err != nil || result.(map[string]any)["content"] != "ok" {
+				b.Errorf("read %v, %v", result, err)
+				return
+			}
+			i++
+		}
+	})
 }
 
 func BenchmarkPathGuardIsSensitive(b *testing.B) {
@@ -76,6 +107,79 @@ func BenchmarkPathGuardCheckOperation(b *testing.B) {
 	}
 }
 
+// Exercise the same per-window cwd and guard as a coding MCP call. Resolving
+// the cwd per directory entry adds filesystem work proportional to entry count.
+func BenchmarkListWindow(b *testing.B) {
+	dir := b.TempDir()
+	for i := range 128 {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("item-%03d", i)), []byte("fixture"), 0600); err != nil {
+			b.Fatal(err)
+		}
+	}
+	w, err := newWorkspace(ApplyOptions{WorkDir: dir, ConfineWorkDir: true})
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx := WithCWD(b.Context(), dir)
+	for _, recursive := range []bool{false, true} {
+		b.Run(fmt.Sprintf("recursive=%t", recursive), func(b *testing.B) {
+			args := []any{".", map[string]any{"recursive": recursive}}
+			b.ReportAllocs()
+			for b.Loop() {
+				items, err := w.fsList(ctx, args)
+				if err != nil || len(items.([]any)) != 128 {
+					b.Fatalf("list returned %v, %v", items, err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkGrepFile covers large log searches, including the two cases
+// that should be able to stop reading after the first buffer.
+func BenchmarkGrepFile(b *testing.B) {
+	dir := b.TempDir()
+	const line = "step done 14:05:10 sample 测试行 xyz 0123456789abcdef\r\n"
+	data := bytes.Repeat([]byte(line), (4<<20)/len(line))
+	for _, name := range []string{"log.txt", "binary"} {
+		copy(data, "match")
+		if name == "binary" {
+			data[1] = 0
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+			b.Fatal(err)
+		}
+	}
+	w, err := newWorkspace(ApplyOptions{WorkDir: dir, ConfineWorkDir: true})
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, path, mode string
+		lines, want      int
+	}{
+		{"FirstFile", "log.txt", "files", 0, 1},
+		{"Count", "log.txt", "count", 0, 1},
+		{"Content", "log.txt", "content", 0, 1},
+		{"Context", "log.txt", "content", 3, 1},
+		{"Binary", "binary", "files", 0, 0},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			args := []any{"match", map[string]any{"path": tc.path, "mode": tc.mode, "context": int64(tc.lines)}}
+			b.ReportAllocs()
+			for b.Loop() {
+				got, err := w.fsGrep(b.Context(), args)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if n := len(got.(map[string]any)["matches"].([]any)); n != tc.want {
+					b.Fatalf("got %d matches, want %d", n, tc.want)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkReadRedactedBounded(b *testing.B) {
 	ctx := context.Background()
 	sizes := []struct {
@@ -101,7 +205,7 @@ func BenchmarkReadRedactedBounded(b *testing.B) {
 				b.ReportAllocs()
 				b.ResetTimer()
 				for b.Loop() {
-					out, truncated, err := readRedactedBounded(ctx, bytes.NewReader(data), len(data), scrubber)
+					out, truncated, err := readRedactedBounded(ctx, bytes.NewReader(data), len(data), scrubber, int64(len(data)))
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -126,7 +230,7 @@ func BenchmarkReadRedactedBounded(b *testing.B) {
 					b.ReportAllocs()
 					b.ResetTimer()
 					for b.Loop() {
-						out, truncated, err := readRedactedBounded(ctx, bytes.NewReader(hitData), len(hitData), scrubber)
+						out, truncated, err := readRedactedBounded(ctx, bytes.NewReader(hitData), len(hitData), scrubber, int64(len(hitData)))
 						if err != nil {
 							b.Fatal(err)
 						}

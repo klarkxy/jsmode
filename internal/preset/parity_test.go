@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -72,6 +73,19 @@ func runParityHelper(args []string) int {
 		} else {
 			fmt.Print("<UNSET>")
 		}
+		return 0
+	case "stream-utf8":
+		const emoji = "😀"
+		_, _ = os.Stdout.WriteString(strings.Repeat("中", 1500) + emoji[:2])
+		time.Sleep(20 * time.Millisecond)
+		_, _ = os.Stdout.WriteString(emoji[2:] + "\n")
+		return 0
+	case "partial-output":
+		if len(args) < 2 {
+			return 2
+		}
+		_, _ = os.Stdout.WriteString("done:" + args[1])
+		time.Sleep(60 * time.Second)
 		return 0
 	case "stream-chunks":
 		// Emit a secret split across two stdout writes to test cross-chunk redaction.
@@ -215,13 +229,13 @@ func TestCrossPlatformJSParitySuite(t *testing.T) {
 	t.Run("02_cd_pwd_glob_fs", func(t *testing.T) {
 		wsDir := t.TempDir()
 		for rel, content := range map[string]string{
-			"root.txt":       "root",
-			"sub/note.txt":   "hello-sub\n",
-			"src/a.go":       "package a",
-			"src/b.js":       "console.log(1)",
-			"src/c.md":       "# md",
-			".env":           "SECRET=1",
-			".git/HEAD":      "ref: refs/heads/main",
+			"root.txt":     "root",
+			"sub/note.txt": "hello-sub\n",
+			"src/a.go":     "package a",
+			"src/b.js":     "console.log(1)",
+			"src/c.md":     "# md",
+			".env":         "SECRET=1",
+			".git/HEAD":    "ref: refs/heads/main",
 		} {
 			full := filepath.Join(wsDir, filepath.FromSlash(rel))
 			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {

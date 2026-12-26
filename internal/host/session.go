@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -25,9 +26,9 @@ const (
 )
 
 const (
-	maxTurnSummaryBytes     = 256
-	maxNoticeBindingNames   = 16
-	maxNoticeBindingsBytes  = 1024
+	maxTurnSummaryBytes    = 256
+	maxNoticeBindingNames  = 16
+	maxNoticeBindingsBytes = 1024
 )
 
 var logicalIDCounter atomic.Uint64
@@ -58,9 +59,12 @@ type logicalSession struct {
 	vmGen         int
 	hasHotSlot    bool
 	turnCount     int
+	initialCWD    string
 	cwd           string
 	env           map[string]string
+	unsetEnv      []string
 	history       []TurnRecord
+	historyStart  int // oldest entry once MaxHistoryEntries is full
 	createdAt     time.Time
 	lastActiveAt  time.Time
 	lastActiveSeq uint64
@@ -73,15 +77,15 @@ type logicalSession struct {
 	twoBeatTurn        int
 	twoBeatPrevArchive *ArchiveRecord
 
-	busy           bool
-	busyDone       chan struct{}
-	submitCancel   func()
-	postTurn       postTurnAction
-	closing        bool
-	pendingDelete  bool // true if ArchiveStore.Delete failed during CloseSession; blocks resurrection until retried
-	needsPersist   bool // true if ArchiveStore.Save failed during archiving; retried on Manager.Close
-	opKind         sessionOpKind
-	opDone         chan struct{}
+	busy          bool
+	busyDone      chan struct{}
+	submitCancel  func()
+	postTurn      postTurnAction
+	closing       bool
+	pendingDelete bool // true if ArchiveStore.Delete failed during CloseSession; blocks resurrection until retried
+	needsPersist  bool // true if ArchiveStore.Save failed during archiving; retried on Manager.Close
+	opKind        sessionOpKind
+	opDone        chan struct{}
 }
 
 func (s *logicalSession) isInitializedLocked() bool {
@@ -136,12 +140,15 @@ func (s *logicalSession) vmSpecLocked(nextGen int) VMSpec {
 		Key:          s.key,
 		VMGeneration: nextGen,
 		Ephemeral:    false,
+		InitialCWD:   s.initialCWD,
 		CWD:          s.cwd,
 		Env:          cloneStringMap(s.env),
+		UnsetEnv:     slices.Clone(s.unsetEnv),
 	}
 }
 
-func (s *logicalSession) snapshotLocked() SessionSnapshot {
+// identityLocked omits the potentially large history, environment and archive.
+func (s *logicalSession) identityLocked() SessionSnapshot {
 	return SessionSnapshot{
 		SessionID:    s.id,
 		Key:          s.key,
@@ -151,23 +158,35 @@ func (s *logicalSession) snapshotLocked() SessionSnapshot {
 		TurnCount:    s.turnCount,
 		Busy:         s.busy,
 		CWD:          s.cwd,
-		Env:          cloneStringMap(s.env),
-		History:      cloneHistory(s.history),
 		CreatedAt:    s.createdAt,
 		LastActiveAt: s.lastActiveAt,
-		LastArchive:  cloneArchiveMetadata(s.lastArchive),
 	}
 }
 
+func (s *logicalSession) snapshotLocked() SessionSnapshot {
+	snap := s.identityLocked()
+	snap.Env = cloneStringMap(s.env)
+	snap.UnsetEnv = slices.Clone(s.unsetEnv)
+	snap.History = s.historyLocked(0)
+	snap.LastArchive = cloneArchiveMetadata(s.lastArchive)
+	return snap
+}
+
 func (s *logicalSession) persistedLocked(rec ArchiveRecord) PersistedSession {
+	initial := s.initialCWD
+	if initial == s.cwd {
+		initial = ""
+	}
 	return PersistedSession{
 		SessionID:    s.id,
 		Key:          s.key,
 		VMGeneration: s.vmGen,
 		TurnCount:    s.turnCount,
+		InitialCWD:   initial,
 		CWD:          s.cwd,
 		Env:          cloneStringMap(s.env),
-		History:      cloneHistory(s.history),
+		UnsetEnv:     slices.Clone(s.unsetEnv),
+		History:      s.historyLocked(0),
 		CreatedAt:    s.createdAt,
 		LastActiveAt: s.lastActiveAt,
 		Archive:      *cloneArchiveRecord(&rec),
@@ -175,21 +194,31 @@ func (s *logicalSession) persistedLocked(rec ArchiveRecord) PersistedSession {
 }
 
 func (s *logicalSession) recordTurnLocked(rec TurnRecord, maxHistory int) {
-	if maxHistory > 0 && len(s.history) >= maxHistory {
-		// Shift in-place when at capacity to avoid O(maxHistory) reallocation every turn.
-		if len(s.history) > maxHistory {
-			trim := len(s.history) - maxHistory + 1
-			copy(s.history, s.history[trim:])
-			clear(s.history[len(s.history)-trim:])
-			s.history = s.history[:maxHistory-1]
-			s.history = append(s.history, rec)
-			return
-		}
-		copy(s.history, s.history[1:])
-		s.history[len(s.history)-1] = rec
+	// The cap is fixed for the manager lifetime. Disk hydration trims to
+	// that cap before the first append, so only a full ring wraps.
+	if maxHistory > 0 && len(s.history) == maxHistory {
+		s.history[s.historyStart] = rec
+		s.historyStart = (s.historyStart + 1) % maxHistory
 		return
 	}
 	s.history = append(s.history, rec)
+}
+
+// historyLocked copies only the requested tail, in chronological order.
+// Neither snapshots nor archives may alias the ring overwritten by Submit.
+func (s *logicalSession) historyLocked(limit int) []TurnRecord {
+	n := len(s.history)
+	if n == 0 {
+		return nil
+	}
+	if limit <= 0 || limit > n {
+		limit = n
+	}
+	start := (s.historyStart + n - limit) % n
+	out := make([]TurnRecord, limit)
+	copied := copy(out, s.history[start:])
+	copy(out[copied:], s.history)
+	return out
 }
 
 func summarizeModeResult(res mode.Result) (summary string, errMsg string) {
@@ -205,13 +234,23 @@ func summarizeModeResult(res mode.Result) (summary string, errMsg string) {
 	case res.IsNull:
 		return "null", errMsg
 	}
-	if s, ok := res.Value.(string); ok && res.Preview {
-		return truncateUTF8(s, maxTurnSummaryBytes), errMsg
+	value := res.Value
+	if s, ok := value.(string); ok {
+		if res.Preview {
+			return truncateUTF8(s, maxTurnSummaryBytes), errMsg
+		}
+		// JSON escaping never shortens the prefix of a string. Keep enough
+		// extra bytes to finish a UTF-8 rune spanning the summary boundary.
+		if len(s) > maxTurnSummaryBytes+utf8.UTFMax {
+			value = s[:maxTurnSummaryBytes+utf8.UTFMax]
+		}
 	}
-	raw, err := json.Marshal(res.Value)
+	raw, err := json.Marshal(value)
 	if err != nil {
 		return truncateUTF8(fmt.Sprint(res.Value), maxTurnSummaryBytes), errMsg
 	}
+	// One extra byte is sufficient to distinguish a clipped result.
+	raw = raw[:min(len(raw), maxTurnSummaryBytes+1)]
 	return truncateUTF8(string(raw), maxTurnSummaryBytes), errMsg
 }
 

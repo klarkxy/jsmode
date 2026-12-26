@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -108,6 +109,9 @@ type ExecResult struct {
 
 // EvalOptions configures optional per-turn hooks for Runtime.EvalWithOptions.
 type EvalOptions struct {
+	// MinTurnSeq is the logical host's lower bound for a public turn.
+	MinTurnSeq int64
+
 	// Internal executes setup/bootstrap code in the live VM without allocating
 	// or incrementing TurnSeq and without mutating _ / _<n> or _error history.
 	// Cancellation, timeouts, timers, and per-call console routing still operate
@@ -136,6 +140,9 @@ type RuntimeOptions struct {
 	// Modules provides an optional controlled module registry for require(name).
 	// When nil, require(name) rejects all module requests without touching the OS filesystem.
 	Modules modules.Registry
+
+	// WithHostContext decorates both foreground and background host calls.
+	WithHostContext func(context.Context) context.Context
 
 	// InputLimits bounds nesting depth and estimated byte size for turn inputs,
 	// native module exports, host function arguments, and host function return values.
@@ -185,31 +192,31 @@ type RuntimeOptions struct {
 
 // Runtime hosts a single JS execution environment backed by a dedicated EventLoop.
 type Runtime struct {
-	loop              *EventLoop
-	defFn             goja.Value
-	varFn             goja.Value
-	noResSym          goja.Value
-	wrapAsyncIterFn   goja.Callable
-	listSlotsFn       goja.Callable
-	restoreSlotFn     goja.Callable
-	recordResultFn    goja.Callable
-	recordErrorFn     goja.Callable
-	listHistoryFn     goja.Callable
-	safeGetOwnDescFn  goja.Callable
-	safeOwnNamesFn    goja.Callable
-	objectCtor        *goja.Object
-	objectProto       *goja.Object
-	mapProto          *goja.Object
-	setProto          *goja.Object
-	mapForEach        goja.Callable
-	setForEach        goja.Callable
-	dateToISO          goja.Callable
-	jsonParseFn        goja.Callable
-	hasLoneSurrogateFn goja.Callable
-	promiseCtor        *goja.Object
-	promiseResolve    goja.Callable
-	promiseThen       goja.Callable
-	modLoader         *moduleLoader
+	loop             *EventLoop
+	defFn            goja.Value
+	varFn            goja.Value
+	noResSym         goja.Value
+	wrapAsyncIterFn  goja.Callable
+	listSlotsFn      goja.Callable
+	restoreSlotFn    goja.Callable
+	recordResultFn   goja.Callable
+	recordErrorFn    goja.Callable
+	listHistoryFn    goja.Callable
+	safeGetOwnDescFn goja.Callable
+	safeOwnNamesFn   goja.Callable
+	objectCtor       *goja.Object
+	objectProto      *goja.Object
+	hostStringType   reflect.Type
+	mapProto         *goja.Object
+	setProto         *goja.Object
+	mapForEach       goja.Callable
+	setForEach       goja.Callable
+	dateToISO        goja.Callable
+	jsonParseFn      goja.Callable
+	promiseCtor      *goja.Object
+	promiseResolve   goja.Callable
+	promiseThen      goja.Callable
+	modLoader        *moduleLoader
 
 	// Loop-goroutine-only metadata maps for help() and snapshot classification.
 	// nativeHostDocs holds permanent builtins and native module exports;
@@ -239,13 +246,14 @@ type Runtime struct {
 	onUnhandledRejection func(PromiseRejectionEvent)
 	redact               func(string) string
 
-	inputLimits    InputLimits
-	maxResultBytes int
-	interruptGrace time.Duration
-	baseCtx        context.Context
-	baseCancel     context.CancelFunc
-	scopeMu        sync.RWMutex
-	scopes         map[int64]*evalScope
+	inputLimits     InputLimits
+	maxResultBytes  int
+	interruptGrace  time.Duration
+	baseCtx         context.Context
+	baseCancel      context.CancelFunc
+	withHostContext func(context.Context) context.Context
+	scopeMu         sync.RWMutex
+	scopes          map[int64]*evalScope
 
 	logMu  sync.Mutex
 	logs   []ConsoleEntry
@@ -273,7 +281,6 @@ const slotBootstrapJS = `(function(takePendingErr) {
   const uncurryThis = Function.prototype.bind.bind(Function.prototype.call);
   const hasOwn = uncurryThis(Object.prototype.hasOwnProperty);
   const propIsEnum = uncurryThis(Object.prototype.propertyIsEnumerable);
-  const strCharCodeAt = uncurryThis(String.prototype.charCodeAt);
   const createObj = Object.create;
 
   let underscoreVal = undefined;
@@ -487,23 +494,6 @@ const slotBootstrapJS = `(function(takePendingErr) {
     out.value = (!out.isAccessor && hasVal) ? d.value : undefined;
     return out;
   }
-  function hasLoneSurrogate(s) {
-    const len = s.length;
-    for (let i = 0; i < len; i++) {
-      const c = strCharCodeAt(s, i);
-      if (c >= 0xd800 && c <= 0xdbff) {
-        const next = i + 1 < len ? strCharCodeAt(s, i + 1) : 0;
-        if (next >= 0xdc00 && next <= 0xdfff) {
-          i++;
-        } else {
-          return true;
-        }
-      } else if (c >= 0xdc00 && c <= 0xdfff) {
-        return true;
-      }
-    }
-    return false;
-  }
   function safeOwnNames(obj, limit) {
     const raw = getOwnNames(obj);
     const total = raw.length;
@@ -512,11 +502,7 @@ const slotBootstrapJS = `(function(takePendingErr) {
     out.total = total;
     out.len = n;
     for (let i = 0; i < n; i++) {
-      const k = raw[i];
-      out[i] = k;
-      if (propIsEnum(obj, k) && hasLoneSurrogate(k)) {
-        out["lone_" + i] = true;
-      }
+      out[i] = raw[i];
     }
     return out;
   }
@@ -553,14 +539,17 @@ const slotBootstrapJS = `(function(takePendingErr) {
     recordError: recordError,
     listHistory: listHistory,
     safeGetOwnDesc: safeGetOwnDesc,
-    safeOwnNames: safeOwnNames,
-    hasLoneSurrogate: hasLoneSurrogate
+    safeOwnNames: safeOwnNames
   };
 })`
 
 // NewRuntime creates and initializes a new JS Runtime and its single-goroutine EventLoop.
 func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
-	baseCtx, baseCancel := context.WithCancel(context.Background())
+	parent, err := decorateHostContext(context.Background(), opts.WithHostContext)
+	if err != nil {
+		return nil, fmt.Errorf("%w: WithHostContext: %v", ErrInvalidInput, err)
+	}
+	baseCtx, baseCancel := context.WithCancel(parent)
 	grace := opts.InterruptGrace
 	if grace <= 0 {
 		grace = DefaultInterruptGrace
@@ -606,6 +595,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		interruptGrace:       grace,
 		baseCtx:              baseCtx,
 		baseCancel:           baseCancel,
+		withHostContext:      opts.WithHostContext,
 		scopes:               make(map[int64]*evalScope),
 		nativeHostDocs:       make(map[*goja.Object]hostDoc),
 		inputHostDocs:        make(map[*goja.Object]hostDoc),
@@ -808,11 +798,6 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 				r.safeOwnNamesFn = fn
 			}
 		}
-		if fnVal := obj.Get("hasLoneSurrogate"); fnVal != nil {
-			if fn, ok := goja.AssertFunction(fnVal); ok {
-				r.hasLoneSurrogateFn = fn
-			}
-		}
 		r.installBuiltins(vm)
 		initErr <- nil
 	})
@@ -875,6 +860,22 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 	return r.EvalWithOptions(ctx, code, inputs, EvalOptions{})
 }
 
+// reserveTurn keeps JS _n bindings, filenames and receipts in sync with a
+// logical host that already has history from a previous VM. A nested turn
+// may have advanced the local counter beyond the host's lower bound.
+func (r *Runtime) reserveTurn(minSeq int64) (int64, error) {
+	for {
+		prev := r.turnSeq.Load()
+		next := max(prev+1, minSeq)
+		if minSeq < 0 || next > MaxSafeInteger {
+			return 0, fmt.Errorf("%w: turn sequence out of range", ErrInvalidInput)
+		}
+		if r.turnSeq.CompareAndSwap(prev, next) {
+			return next, nil
+		}
+	}
+}
+
 // EvalWithOptions compiles and evaluates one turn of JS code with optional per-turn hooks.
 // Supports reentrant/nested evaluations on the same Runtime while an outer turn is suspended
 // on an async await (with empty JS call stack).
@@ -891,6 +892,15 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		return ExecResult{}, err
 	}
 
+	hostCtx := opts.HostBaseCtx
+	if hostCtx == nil {
+		hostCtx = ctx
+	}
+	hostCtx, err = decorateHostContext(hostCtx, r.withHostContext)
+	if err != nil {
+		return ExecResult{}, fmt.Errorf("%w: WithHostContext: %v", ErrInvalidInput, err)
+	}
+
 	var (
 		seq      int64
 		filename string
@@ -899,7 +909,10 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		bootSeq := r.bootstrapSeq.Add(1)
 		filename = fmt.Sprintf("<bootstrap-%d>", bootSeq)
 	} else {
-		seq = r.turnSeq.Add(1)
+		seq, err = r.reserveTurn(opts.MinTurnSeq)
+		if err != nil {
+			return ExecResult{}, err
+		}
 		filename = fmt.Sprintf("turn-%d.js", seq)
 	}
 	scopeID := r.scopeSeq.Add(1)
@@ -939,10 +952,6 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		return ExecResult{TurnSeq: seq}, ev
 	}
 
-	hostCtx := opts.HostBaseCtx
-	if hostCtx == nil {
-		hostCtx = ctx
-	}
 	scope := &evalScope{
 		scopeID: scopeID,
 		ctx:     ctx,

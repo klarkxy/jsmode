@@ -82,6 +82,9 @@ type Config struct {
 	BootstrapScripts []string
 	// WorkDir is the fallback working directory when NewSession omits cwd.
 	WorkDir string
+	// PinWorkDir makes a configured CLI workspace take precedence over a
+	// client-supplied cwd, including when directory confinement is off.
+	PinWorkDir bool
 	// MaxHotVMs overrides host.DefaultMaxHotVMs when NewServer creates HostManager (0 -> default).
 	MaxHotVMs int
 	// IdleTTL overrides host.DefaultIdleTTL when NewServer creates HostManager (0 -> default; <0 disables).
@@ -430,7 +433,7 @@ func (s *Server) NewSession(ctx context.Context, params acpsdk.NewSessionRequest
 	}
 
 	cwd := strings.TrimSpace(params.Cwd)
-	if cwd == "" {
+	if cwd == "" || s.cfg.PinWorkDir {
 		cwd = strings.TrimSpace(s.cfg.WorkDir)
 	}
 	if cwd == "" {

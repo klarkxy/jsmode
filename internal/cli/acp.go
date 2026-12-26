@@ -330,7 +330,8 @@ func (a *App) runACP(args []string) int {
 		baseSecrets := slices.Clone(secretValues)
 		sharedRegistry := buildRes.Registry
 		sessionBuilder = func(buildCtx context.Context, spec host.VMSpec) (mode.Options, func() error, error) {
-			wd := strings.TrimSpace(spec.CWD)
+			// The workspace config follows session/new, never a later cd().
+			wd := strings.TrimSpace(spec.InitialCWD)
 			if wd == "" {
 				wd = effectiveWD
 			}
@@ -427,6 +428,7 @@ func (a *App) runACP(args []string) int {
 		ModeOptions:           modeOpts,
 		BootstrapScripts:      bootstrapScripts,
 		WorkDir:               effectiveWD,
+		PinWorkDir:            common.PrimaryWorkDir("") != "",
 		Stderr:                a.stderr(),
 		DebugRecorder:         debugRec,
 	})

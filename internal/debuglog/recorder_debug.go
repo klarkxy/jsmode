@@ -33,12 +33,12 @@ const (
 // diagnostics. It is safe for concurrent use and degrades silently to errOut
 // on I/O errors so it never disrupts tool execution or MCP stdio framing.
 type Recorder struct {
-	target   string
-	dirMode  bool
-	meta     Meta
-	errOut   io.Writer
-	now      func() time.Time
-	pid      int
+	target  string
+	dirMode bool
+	meta    Meta
+	errOut  io.Writer
+	now     func() time.Time
+	pid     int
 
 	mu         sync.Mutex
 	file       *os.File
@@ -232,6 +232,7 @@ func (r *Recorder) buildRecord(now time.Time, ev Execution) Record {
 		InputsBytes:             inputsBytes,
 		InputsPreview:           inputsPreview,
 		DurationMS:              durationMS,
+		Profile:                 ev.Profile,
 		Status:                  ev.Status,
 		IsError:                 ev.IsError,
 		ErrorStatus:             ev.ErrorStatus,

@@ -99,7 +99,7 @@ func (r *vmOverlayRegistry) ListAvailable() []mode.ModuleInfo {
 }
 
 // mcpSessionVM adapts *host.ModeVM (*mode.Session) for MCP execution:
-//   - Injects VMSpec.CWD via preset.WithCWD on every Submit so fs/exec honor per-session CWD.
+//   - Binds one private, mutable preset window for all turns and timers of this VM.
 //   - Delegates SlotInspector and SlotRestorer directly to native *host.ModeVM (#76
 //     mode.Session.InspectBindings & RestoreBindingWithContext).
 //   - Installs a lightweight non-enumerable global `session` facade in named sessions
@@ -109,7 +109,6 @@ func (r *vmOverlayRegistry) ListAvailable() []mode.ModuleInfo {
 type mcpSessionVM struct {
 	inner   *host.ModeVM
 	cleanup func() error
-	cwd     string
 
 	closeMu     sync.Mutex
 	innerClosed bool
@@ -146,6 +145,9 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 
 	opts := cfg.ModeOpts
 	opts.Modules = overlay
+	if cfg.BaseRegistry != nil {
+		cfg.Spec.BindWindow(&opts)
+	}
 	// Reserve 1 loaded-module slot for the built-in `session` control module so user code
 	// reaching MaxModules cannot block session.archive()/restore()/reset()/close().
 	if isNamed && opts.ModuleLimits.MaxModules > 0 {
@@ -163,7 +165,6 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 	vm := &mcpSessionVM{
 		inner:   host.NewModeVM(sess),
 		cleanup: cfg.Cleanup,
-		cwd:     strings.TrimSpace(cfg.Spec.CWD),
 	}
 
 	bootstrapScripts := resolveVMBootstrapScripts(cfg.BootstrapScripts, cfg.Presets, cfg.BaseRegistry)
@@ -211,9 +212,6 @@ func (v *mcpSessionVM) Close() error {
 func (v *mcpSessionVM) Submit(ctx context.Context, req mode.Request) (mode.Result, error) {
 	if ctx == nil {
 		ctx = context.Background()
-	}
-	if v.cwd != "" {
-		ctx = preset.WithCWD(ctx, v.cwd)
 	}
 	return v.inner.Submit(ctx, req)
 }
@@ -272,12 +270,29 @@ func resolveVMBootstrapScripts(explicit, presets []string, reg mode.ModuleRegist
 		return nil
 	}
 	var out []string
-	seenCoding := false
+	seenCoding, seenReadOnly := false, false
 	for _, p := range presets {
-		if strings.TrimSpace(p) == preset.CodingPresetName && !seenCoding {
+		switch strings.TrimSpace(p) {
+		case preset.CodingPresetName:
+			if seenCoding {
+				continue
+			}
 			seenCoding = true
 			if hasCodingBootstrapModules(reg) {
 				out = append(out, preset.CodingGlobalsBootstrapJS)
+			}
+		case preset.ReadOnlyPresetName:
+			if seenReadOnly {
+				continue
+			}
+			seenReadOnly = true
+			ro, ok := reg.LookupNative(preset.ReadOnlyPresetName)
+			if !ok || ro == nil || ro.Exports["fs"] == nil || ro.Exports["cd"] == nil ||
+				ro.Exports["pwd"] == nil || ro.Exports["glob"] == nil {
+				continue
+			}
+			if _, ok := reg.LookupNative("fs"); ok {
+				out = append(out, preset.ReadOnlyGlobalsBootstrapJS)
 			}
 		}
 	}

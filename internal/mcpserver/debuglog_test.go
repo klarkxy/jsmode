@@ -9,8 +9,74 @@ import (
 	"testing"
 
 	"github.com/klarkxy/doro/internal/debuglog"
+	"github.com/klarkxy/doro/internal/preset"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+func TestMCPHostCallProfile(t *testing.T) {
+	dir := t.TempDir()
+	if err := writeFileForTest(dir, "input.txt", "synthetic text"); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "usage.jsonl")
+	rec := debuglog.Open(path, debuglog.Meta{Mode: "mcp"}, nil)
+	defer rec.Close()
+	reg := preset.DefaultRegistry()
+	presets := []string{"readonly"}
+	build, err := reg.Build(t.Context(), presets, preset.ApplyOptions{WorkDir: dir, ConfineWorkDir: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer build.Close()
+	srv, err := New(Config{
+		TrustMode: true, DebugRecorder: rec, Modules: build.Registry, Presets: presets, WorkDirs: []string{dir},
+		BootstrapScripts: reg.BootstrapScripts(presets), DisableArchive: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	for _, code := range []string{
+		"await Promise.all([fs.read('input.txt'),fs.read('input.txt'),fs.read('absent.txt').catch(()=>false)]); 42",
+		"6*7",
+	} {
+		_, out, err := srv.handleRunCode(t.Context(), nil, RunCodeInput{Session: "test", Code: code})
+		if err != nil || out.Status != "completed" {
+			t.Fatalf("run: %+v, %v", out, err)
+		}
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !debuglog.Enabled {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("release must not write debug data: %v", err)
+		}
+		return
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	dec := json.NewDecoder(f)
+	var first, second debuglog.Record
+	for _, r := range []*debuglog.Record{&first, &second} {
+		if err := dec.Decode(r); err != nil {
+			t.Fatal(err)
+		}
+		if r.Profile == nil || r.Profile.ActiveUS < 0 || r.Profile.ActiveUS/1000 > r.DurationMS {
+			t.Fatalf("invalid timing: %+v", r.Profile)
+		}
+	}
+	calls := first.Profile.Operations["fs.read"]
+	if len(first.Profile.Operations) != 1 || calls.Calls != 3 || calls.Errors != 1 || calls.Pending != 0 || calls.MaxUS > calls.TotalUS {
+		t.Fatalf("first turn: %+v", first.Profile)
+	}
+	if len(second.Profile.Operations) != 0 || second.Profile.ActiveUS != 0 {
+		t.Fatalf("leaked to next turn: %+v", second.Profile)
+	}
+}
 
 func TestMCPDebugRecorderFollowsBuildTag(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "mcp-usage.jsonl")

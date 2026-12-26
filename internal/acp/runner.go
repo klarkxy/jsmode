@@ -55,11 +55,11 @@ func (r *hostSessionRunner) Closed() bool {
 	if closed || r.mgr == nil {
 		return true
 	}
-	_, ok := r.mgr.Get(r.key)
-	return !ok
+	_, err := r.mgr.SessionControl(r.key).Status()
+	return err != nil
 }
 
-// Execute submits JS code to the logical session in host.Manager under WakeDirect
+// Execute submits JS code to the logical session in host.Manager under WakeTwoBeat
 // with actor attribution ("doro"). Interruptions preserve the VM & variables
 // unless execution exceeds InterruptGrace (SessionClosed: true).
 func (r *hostSessionRunner) Execute(ctx context.Context, req agent.ExecRequest) (agent.ExecResult, error) {
@@ -93,7 +93,6 @@ func (r *hostSessionRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		r.mu.Unlock()
 	}()
 
-	prevSnap, hasPrev := r.mgr.Get(r.key)
 	subRes, err := r.mgr.Submit(ctx, r.key, mode.Request{
 		Code:    req.Code,
 		Inputs:  req.Inputs,
@@ -131,21 +130,18 @@ func (r *hostSessionRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	}
 
 	res := subRes.Result
-	// Only infer post-turn VM rebuild when Submit actually ran and returned a
-	// populated state (zero-value SubmitResult on pre-exec cancel/busy/closed
-	// errors must never be misreported as a VM rebuild).
-	postTurnRebuilt := subRes.CodeExecuted && subRes.State != "" && !subRes.WokeFromArchive &&
-		((hasPrev && prevSnap.State == host.StateHot &&
-			((prevSnap.VMID != "" && subRes.VMID != "" && subRes.VMID != prevSnap.VMID) ||
-				(prevSnap.VMGeneration > 0 && subRes.VMGeneration > prevSnap.VMGeneration))) ||
-			(!hasPrev && subRes.VMGeneration > 1))
+	// The manager knows whether the VM was replaced after this turn. Avoid
+	// copying the entire history before every call just to infer that change.
+	postTurnRebuilt := subRes.ResetAfterTurn
 	sessArchived := subRes.State == host.StateArchived
 	sessRebuilt := subRes.WokeFromArchive || postTurnRebuilt
 	sessClosed := res.SessionClosed || subRes.State == host.StateClosed ||
 		errors.Is(err, host.ErrSessionClosed) || errors.Is(err, host.ErrHostClosed)
 	vmGen := subRes.VMGeneration
-	if vmGen == 0 && hasPrev && prevSnap.State == host.StateHot && !sessClosed && !sessArchived {
-		vmGen = prevSnap.VMGeneration
+	if vmGen == 0 && !sessClosed && !sessArchived {
+		if status, statusErr := r.mgr.SessionControl(r.key).Status(); statusErr == nil && status.State == host.StateHot {
+			vmGen = status.VMGeneration
+		}
 	}
 	turnIndex := res.TurnSeq
 	if sessRebuilt || sessClosed || sessArchived {
