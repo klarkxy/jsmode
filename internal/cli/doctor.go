@@ -92,6 +92,7 @@ func (a *App) runDoctor(args []string) int {
 	pool.NoArchiveSet = visited["no-archive"]
 	a.doctorMCPConfig(r, common, pool, visited)
 	r.runtime()
+	r.stdio()
 	r.skip("external host", "Check in your client whether it loaded doro and selected run_code.")
 	return r.finish(a.stderr())
 }

@@ -1363,6 +1363,10 @@ func (a *App) buildModulesAndMount(ctx context.Context, common CommonFlags, hook
 			return nil, nil, err
 		}
 		res.AddCleanup(bridge.Close)
+		if err := applyMCPHints(reg, common.MCPHints, scrubber); err != nil {
+			_ = res.Close()
+			return nil, err
+		}
 		res.RefreshModules()
 	}
 
