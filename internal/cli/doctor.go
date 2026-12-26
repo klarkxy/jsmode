@@ -158,12 +158,14 @@ func (a *App) doctorMCPConfig(r *doctorReport, common CommonFlags, pool MCPPoolF
 	if err := a.applyWorkspaceConfig(ModeMCP, &common); err != nil {
 		r.fail("mcp workdir", "Check workspace JSON and user-level workdir settings.")
 		r.skip("storage", "Resolve workspace settings to select the session namespace.")
+		r.skip("capabilities", "Resolve workspace settings before inspecting module visibility.")
+		r.skip("summary", "Resolve workspace settings first.")
 	} else {
 		dirs := common.EffectiveWorkDirs(a.workDir())
 		r.workdirs("mcp workdir", dirs)
 		r.storage(pool, dirs)
+		r.capabilities(a.readDoctorCapabilities(common))
 	}
-	r.capabilities(a.readDoctorCapabilities(common))
 	if CheckTrustMode(ModeMCP, common.TrustMode, nil) != nil {
 		r.pass("trust", "Disabled. doro mcp will refuse to start. Enable only for trusted callers.")
 	} else {
