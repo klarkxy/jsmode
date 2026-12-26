@@ -2,6 +2,7 @@ package engine
 
 import (
 	"math"
+	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -56,9 +57,12 @@ func takeJSONText(s string, budget int, tail bool) string {
 	return s[:len(s)-len(rest)]
 }
 
-// The existing preview contract is a string, even at a one-byte budget
-// where the empty JSON string's two quotes are unavoidable.
 func fitPreview(s string, maxBytes int) (string, bool) {
+	// Even an empty JSON string needs two quotes. MCP omits a cut empty
+	// preview while keeping the result flags and live reference.
+	if maxBytes < 2 {
+		return "", true
+	}
 	room := maxBytes - 2
 	if len(takeJSONText(s, room, false)) == len(s) {
 		return s, false
@@ -107,6 +111,30 @@ func (r *Runtime) stringEdges(js goja.String, limit int) (first, last string, to
 	return js.Substring(0, end).String(), js.Substring(start, n).String(), int64(n)
 }
 
+// Go replaces unpaired UTF-16 surrogates with U+FFFD. Keep only the part
+// of each displayed edge that a JS slice can reproduce, including genuine
+// U+FFFD characters. Call this only on native UTF-16 values.
+func reproducibleEdge(js goja.String, text string, tail bool) string {
+	if !strings.ContainsRune(text, utf8.RuneError) {
+		return text
+	}
+	offset := 0
+	if tail {
+		offset = js.Length() - int(utf16Units(text))
+	}
+	start := 0
+	for i, ch := range text {
+		if ch == utf8.RuneError && utf16.IsSurrogate(rune(js.CharAt(offset))) {
+			if !tail {
+				return text[:i]
+			}
+			start = i + utf8.RuneLen(ch)
+		}
+		offset += utf16.RuneLen(ch)
+	}
+	return text[start:]
+}
+
 func (r *Runtime) textPreview(js goja.String, maxBytes int) ExecResult {
 	lookahead := min(maxBytes, math.MaxInt-previewRedactSlackBytes) + previewRedactSlackBytes
 	first, last, total := r.stringEdges(js, lookahead)
@@ -115,17 +143,20 @@ func (r *Runtime) textPreview(js goja.String, maxBytes int) ExecResult {
 	}
 	c := PreviewCoverage{Kind: "string", Total: total}
 	if r.redact != nil {
-		a := r.redact(first)
-		if a != first && total == utf16Units(first) {
-			// A replacement can shrink the whole value below budget. Do
-			// not duplicate overlapping samples or split the mask in two.
-			c.Redacted = true
-			text, _ := fitPreview(a, maxBytes)
-			return ExecResult{HasResult: true, Preview: true, Truncated: true, Value: text, Coverage: c}
+		if total-utf16Units(first) <= utf16Units(last) {
+			// Together the windows cover the entire string. Redact it once
+			// so shrinking replacements cannot expose the same sample twice.
+			whole := js.String()
+			if masked := r.redact(whole); masked != whole {
+				c.Redacted = true
+				text, _ := fitPreview(masked, maxBytes)
+				return ExecResult{HasResult: true, Preview: true, Truncated: true, Value: text, Coverage: c}
+			}
+		} else {
+			a, b := r.redact(first), r.redact(last)
+			c.Redacted = a != first || b != last
+			first, last = a, b
 		}
-		b := r.redact(last)
-		c.Redacted = a != first || b != last
-		first, last = a, b
 	}
 	room := maxBytes - 2
 	marker := truncatedResultSuffix
@@ -138,6 +169,10 @@ func (r *Runtime) textPreview(js goja.String, maxBytes int) ExecResult {
 	room -= len(marker)
 	first = takeJSONText(first, (room+1)/2, false)
 	last = takeJSONText(last, room/2, true)
+	if !c.Redacted && !hasDirectString(js, r.hostStringType) {
+		first = reproducibleEdge(js, first, false)
+		last = reproducibleEdge(js, last, true)
+	}
 	c.Head, c.Tail = utf16Units(first), utf16Units(last)
 	return ExecResult{
 		HasResult: true, Preview: true, Truncated: true,

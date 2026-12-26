@@ -79,3 +79,72 @@ func TestTextPreviewMaskedEdges(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestTextPreviewReproducibleUTF16Edges(t *testing.T) {
+	vm := goja.New()
+	r := Runtime{samplePreviews: true, maxResultBytes: 64}
+	for _, tc := range []struct {
+		name, source, head, tail string
+	}{
+		{"both", `"😀\ufffd\ud800BAD" + "x".repeat(10000) + "BAD\udfff\ufffd😀"`, "😀\ufffd", "\ufffd😀"},
+		{"outermost", `"\udc00" + "x".repeat(10000) + "\ud800"`, "", ""},
+		{"multiple", `"a\ud800b\ud800c" + "x".repeat(10000) + "c\udfffb\udfffa"`, "a", "a"},
+		{"outside", `"\ufffd😀" + "x".repeat(40) + "\ud800" + "y".repeat(40) + "😀\ufffd"`, "\ufffd😀" + strings.Repeat("x", 17), strings.Repeat("y", 16) + "😀\ufffd"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, err := vm.RunString(tc.source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := r.buildResult(vm, v)
+			c := got.Coverage
+			if !got.Preview || !got.Truncated || c.Redacted || c.Kind != "string" ||
+				got.Value != tc.head+truncatedResultSuffix+tc.tail || c.Total != int64(v.(goja.String).Length()) ||
+				c.Head != utf16Units(tc.head) || c.Tail != utf16Units(tc.tail) {
+				t.Fatalf("unexpected sample: %+v", got)
+			}
+			// Compare inside JS. Converting the slices to Go would mask the same loss.
+			for name, value := range map[string]any{"source": v, "head": tc.head, "tail": tc.tail, "n": c.Head, "start": c.Total - c.Tail} {
+				if err := vm.Set(name, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			match, err := vm.RunString(`source.slice(0,n) === head && source.slice(start) === tail`)
+			if err != nil || !match.ToBoolean() {
+				t.Fatalf("samples differ from JS slices: %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestTextPreviewRedactsOverlappingWindowsOnce(t *testing.T) {
+	vm := goja.New()
+	const budget = 64
+	for _, pad := range []string{"x", "界", "😀"} {
+		for _, imported := range []bool{false, true} {
+			// Native windows count UTF-16 units, imported windows count bytes.
+			width := int(utf16Units(pad))
+			if imported {
+				width = len(pad)
+			}
+			edge := strings.Repeat(pad, 3000/width)
+			source := edge + "ONLY-ONCE" + edge
+			var js goja.String
+			if imported {
+				js = vm.ToValue(source).(goja.String)
+			} else {
+				js = goja.StringFromUTF16(utf16.Encode([]rune(source)))
+			}
+			var calls int
+			r := Runtime{samplePreviews: true, maxResultBytes: budget, redact: func(s string) string {
+				calls++
+				return strings.Trim(s, pad)
+			}}
+			got := r.buildResult(vm, js)
+			if calls != 1 || got.Value != "ONLY-ONCE" || !got.Truncated || !got.Preview ||
+				!got.Coverage.Redacted || got.Coverage.Total != utf16Units(source) {
+				t.Fatalf("pad=%q imported=%v calls=%d: %+v", pad, imported, calls, got)
+			}
+		}
+	}
+}

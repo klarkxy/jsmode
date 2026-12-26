@@ -51,3 +51,33 @@ func TestMCPTextPreviewMaskedOffsets(t *testing.T) {
 		t.Fatal(out, err)
 	}
 }
+
+func TestMCPEmptyPreviewBudget(t *testing.T) {
+	for _, budget := range []int{1, 2} {
+		srv, err := New(Config{TrustMode: true, DisableArchive: true, MaxResultBytes: budget,
+			Redact: func(s string) string { return strings.ReplaceAll(s, "undefined", "") }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { srv.Close() })
+		for _, code := range []string{"undefined", `""`, "42"} {
+			_, out, err := srv.handleRunCode(t.Context(), nil, RunCodeInput{Session: "tiny", Code: code})
+			if err != nil || !out.HasResult || out.IsUndefined != (code == "undefined") {
+				t.Fatalf("budget=%d code=%s: %+v, %v", budget, code, out, err)
+			}
+			raw, err := json.Marshal(out)
+			var wire map[string]json.RawMessage
+			if err != nil || json.Unmarshal(raw, &wire) != nil {
+				t.Fatalf("invalid MCP output: %s (%v)", raw, err)
+			}
+			result, present := wire["result"]
+			if budget == 1 {
+				if present || !out.Preview || !out.Truncated {
+					t.Fatalf("budget=%d code=%s: %s", budget, code, raw)
+				}
+			} else if !present || len(result) > budget || out.Truncated || out.Preview != out.IsUndefined {
+				t.Fatalf("budget=%d code=%s: %s", budget, code, raw)
+			}
+		}
+	}
+}
