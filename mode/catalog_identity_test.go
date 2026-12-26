@@ -25,6 +25,7 @@ func TestCatalogHelpResolvesExactNames(t *testing.T) {
 		Discover: func() []mode.Operation {
 			return []mode.Operation{
 				{Name: "op", Source: "custom", Detail: "first"},
+				{Name: ".help", Source: "custom"},
 				{Name: "op ", Source: "custom", Detail: "second"},
 				{Name: "other", Source: "custom", Keywords: []string{"example.op"}},
 				{Name: strings.Repeat("long", 2000), Source: "custom"},
@@ -63,6 +64,8 @@ func TestCatalogHelpResolvesExactNames(t *testing.T) {
 		t.Fatalf("got %d functions", count)
 	}
 	check(`help.search("example.op").matches[0].name`, "op")
+	check(`help.search("op ").matches[0].name`, "op ")
+	check(`help.search(".help").matches[0].name`, ".help")
 	check(`help("custom:example:op ").includes("second")`, true)
 	check(`help("custom:example:op").includes("example")`, true)
 	check(`help.search("").partial`, true)

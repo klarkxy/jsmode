@@ -47,11 +47,17 @@ func (r *Runtime) installSearch(vm *goja.Runtime, help *goja.Object) {
 
 // Every term must match. Prefer names and explicit aliases to incidental
 // mentions in prose. The catalog's ID order breaks ties across sources.
-func matchRank(c modules.Capability, q string, terms []string) int {
+func matchRank(c modules.Capability, raw, q string, terms []string) int {
+	if raw != "" && (c.ID == raw || c.Module != "" && c.Module+"."+c.Name == raw) {
+		return 7
+	}
+	if raw != "" && c.Name == raw {
+		return 6
+	}
 	if q == "" {
 		return 1
 	}
-	if strings.EqualFold(c.ID, q) || strings.EqualFold(c.Module+"."+c.Name, q) {
+	if strings.EqualFold(c.ID, q) || c.Module != "" && strings.EqualFold(c.Module+"."+c.Name, q) {
 		return 5
 	}
 	if strings.EqualFold(c.Name, q) {
@@ -62,7 +68,10 @@ func matchRank(c modules.Capability, q string, terms []string) int {
 			return 3
 		}
 	}
-	label := strings.ToLower(c.Module + "." + c.Name)
+	label := strings.ToLower(c.Name)
+	if c.Module != "" {
+		label = strings.ToLower(c.Module) + "." + label
+	}
 	if strings.Contains(label, q) {
 		return 2
 	}
@@ -85,7 +94,7 @@ func searchPage(vm *goja.Runtime, catalog []modules.Capability, query string, of
 		if c.Status == "incomplete" || c.Status == "offline" {
 			partial = true
 		}
-		if rank := matchRank(c, q, terms); rank > 0 {
+		if rank := matchRank(c, query, q, terms); rank > 0 {
 			matches = append(matches, match{i, rank})
 		}
 	}

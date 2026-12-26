@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
@@ -39,18 +40,24 @@ func catalog(reg modules.Registry, visible []modules.ModuleInfo, scope *evalScop
 		}
 		// Registered module names cannot contain ':'. Operation names may
 		// contain dots, colons and slashes, so keep them in the last field.
-		if len(op.Name)+len(module)+len(op.Source) > 384 || len(op.Status) > 64 {
+		if len(op.Name)+len(module)+len(op.Source) > 384 || len(op.Status) > 64 || !utf8.ValidString(op.Name) || !utf8.ValidString(op.Source) {
 			partial = true
 			return
 		}
 		id := op.Source + ":" + module + ":" + op.Name
-		op.Summary = trimToUTF8Bytes(op.Summary, 1024)
+		if len(op.Summary) > 1024 {
+			partial = true
+			op.Summary = trimToUTF8Bytes(op.Summary, 1024)
+		}
 		if len(op.Keywords) > 32 {
 			partial = true
 		}
 		op.Keywords = slices.Clone(op.Keywords[:min(len(op.Keywords), 32)])
 		for i, k := range op.Keywords {
-			op.Keywords[i] = trimToUTF8Bytes(k, 128)
+			if len(k) > 128 {
+				partial = true
+				op.Keywords[i] = trimToUTF8Bytes(k, 128)
+			}
 		}
 		if op.Status == "" {
 			op.Status = "registered"
@@ -66,7 +73,8 @@ func catalog(reg modules.Registry, visible []modules.ModuleInfo, scope *evalScop
 			break
 		}
 		name := info.Name
-		if !modules.ValidCatalogName(name) {
+		if len(name) > 384 || !utf8.ValidString(name) || strings.Contains(name, ":") || !modules.ValidCatalogName(name) {
+			partial = true
 			continue
 		}
 		if info.Kind != "native" {
@@ -78,11 +86,19 @@ func catalog(reg modules.Registry, visible []modules.ModuleInfo, scope *evalScop
 			continue
 		}
 		add(name, modules.Operation{Source: "module", Name: name, Summary: info.Description})
+		if len(mod.Exports) > maxItems || stop() {
+			partial = true
+			continue
+		}
 		members := slices.Sorted(maps.Keys(mod.Exports))
 		for _, member := range members {
 			if stop() {
 				partial = true
 				break
+			}
+			if len(member) > 384 {
+				partial = true
+				continue
 			}
 			v := mod.Exports[member]
 			var fn *HostFunc
@@ -104,8 +120,15 @@ func catalog(reg modules.Registry, visible []modules.ModuleInfo, scope *evalScop
 				Detail: fmt.Sprintf("%srequire(%s)[%s](...args)", await, jsStringLiteral(name), jsStringLiteral(member)),
 			})
 		}
-		if mod.Discover != nil {
-			for _, op := range mod.Discover() {
+		if mod.Discover != nil && !stop() {
+			ops := mod.Discover()
+			// Reject an oversize provider atomically: an unstable enumeration
+			// order must not change which operations survive a page boundary.
+			if len(ops) > maxItems-len(out) {
+				partial = true
+				continue
+			}
+			for _, op := range ops {
 				if stop() {
 					partial = true
 					break
