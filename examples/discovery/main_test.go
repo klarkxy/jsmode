@@ -124,7 +124,9 @@ func TestChangedSourceExposesMissingDependency(t *testing.T) {
 	bad := &sample.Source{Origin: "replacement/analyze.js", Program: `module.exports = require("missing-lexicon");`}
 	host := &library{budget: 8}
 	trace, err := explore(t.Context(), "replacement", "module", bad, host)
-	if !errors.Is(err, mode.ErrRuntime) || !strings.Contains(err.Error(), "missing-lexicon") {
+	// A missing module retains the typed cause. Diagnostics must not
+	// echo an arbitrary loader specifier back to the calling model.
+	if !errors.Is(err, mode.ErrRuntime) || !errors.Is(err, mode.ErrModuleNotFound) || strings.Contains(err.Error(), "missing-lexicon") {
 		t.Fatalf("missing dependency not exposed: %v", err)
 	}
 	if len(trace.Steps) != 1 || host.calls != 0 || bad.Requests.Load() != 1 || good.Requests.Load() != 1 {
