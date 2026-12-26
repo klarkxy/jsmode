@@ -12,6 +12,7 @@ package mode
 import (
 	"context"
 
+	"github.com/klarkxy/doro/mode/internal/engine"
 	"github.com/klarkxy/doro/mode/internal/modules"
 	"github.com/klarkxy/doro/mode/internal/session"
 )
@@ -101,6 +102,8 @@ type (
 	SourceLoaderFunc = modules.SourceLoaderFunc
 	PackageLister    = modules.PackageLister
 	NativeModule     = modules.NativeModule
+	Operation        = modules.Operation
+	Capability       = modules.Capability
 	ModuleInfo       = modules.ModuleInfo
 	ModuleRegistry   = modules.Registry
 	AvailableLister  = modules.AvailableLister
@@ -116,6 +119,12 @@ func New(opts Options) (*Session, error) {
 // Run executes one turn in an ephemeral Session (New -> Submit -> Close).
 func Run(ctx context.Context, opts Options, req Request) (Result, error) {
 	return session.Run(ctx, opts, req)
+}
+
+// Capabilities lists public, host-supplied metadata without importing packages
+// or invoking tools. Call off the VM loop, as enumerating packages may do I/O.
+func Capabilities(reg ModuleRegistry) []Capability {
+	return engine.Capabilities(reg)
 }
 
 // NewStaticRegistry creates an empty in-memory controlled module registry.

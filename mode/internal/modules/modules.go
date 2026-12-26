@@ -85,6 +85,10 @@ type NativeModule struct {
 	Name        string
 	Description string
 	Exports     map[string]any
+	// Discover returns current, public operation metadata for this module.
+	// The host supplies an in-memory snapshot. It must never perform I/O,
+	// initialize a module or invoke a business operation on the JS loop.
+	Discover func() []Operation
 }
 
 // ModuleInfo describes a module exposed by a Registry for introspection
@@ -121,8 +125,7 @@ type PackageLister interface {
 type StaticRegistry struct {
 	mu              sync.RWMutex
 	initHostContext func(context.Context)
-	native          map[string]map[string]any
-	nativeDesc      map[string]string
+	native          map[string]NativeModule
 	sources         map[string][]byte
 	loader          SourceLoader
 }
@@ -130,10 +133,9 @@ type StaticRegistry struct {
 // NewStaticRegistry creates an empty StaticRegistry with an optional virtual SourceLoader.
 func NewStaticRegistry(loader SourceLoader) *StaticRegistry {
 	return &StaticRegistry{
-		native:     make(map[string]map[string]any),
-		nativeDesc: make(map[string]string),
-		sources:    make(map[string][]byte),
-		loader:     loader,
+		native:  make(map[string]NativeModule),
+		sources: make(map[string][]byte),
+		loader:  loader,
 	}
 }
 
@@ -160,20 +162,23 @@ func (r *StaticRegistry) RegisterNative(name string, exports map[string]any) err
 // RegisterNativeWithDescription registers or replaces a host-provided native module
 // along with a concise one-line description surfaced by help().
 func (r *StaticRegistry) RegisterNativeWithDescription(name, description string, exports map[string]any) error {
-	name = strings.TrimSpace(name)
-	if !isValidRegisteredName(name) {
-		return fmt.Errorf("%w: %q", ErrInvalidModuleName, name)
-	}
-	copied := make(map[string]any, len(exports))
-	maps.Copy(copied, exports)
+	return r.RegisterModule(NativeModule{Name: name, Description: description, Exports: exports})
+}
 
-	r.mu.Lock()
-	r.native[name] = copied
-	if desc := strings.TrimSpace(description); desc != "" {
-		r.nativeDesc[name] = desc
-	} else {
-		delete(r.nativeDesc, name)
+// RegisterModule atomically replaces the exports and discovery metadata together.
+func (r *StaticRegistry) RegisterModule(m NativeModule) error {
+	m.Name = strings.TrimSpace(m.Name)
+	if !isValidRegisteredName(m.Name) {
+		return fmt.Errorf("%w: %q", ErrInvalidModuleName, m.Name)
 	}
+	m.Description = strings.TrimSpace(m.Description)
+	if m.Exports == nil {
+		m.Exports = map[string]any{}
+	} else {
+		m.Exports = maps.Clone(m.Exports)
+	}
+	r.mu.Lock()
+	r.native[m.Name] = m
 	r.mu.Unlock()
 	return nil
 }
@@ -228,21 +233,13 @@ func (r *StaticRegistry) LookupNative(name string) (*NativeModule, bool) {
 		return nil, false
 	}
 	r.mu.RLock()
-	exports, ok := r.native[name]
+	m, ok := r.native[name]
+	r.mu.RUnlock()
 	if !ok {
-		r.mu.RUnlock()
 		return nil, false
 	}
-	desc := r.nativeDesc[name]
-	copied := make(map[string]any, len(exports))
-	maps.Copy(copied, exports)
-	r.mu.RUnlock()
-
-	return &NativeModule{
-		Name:        name,
-		Description: desc,
-		Exports:     copied,
-	}, true
+	m.Exports = maps.Clone(m.Exports)
+	return &m, true
 }
 
 // LoadSource loads virtual CommonJS source bytes from registered in-memory sources
@@ -302,7 +299,7 @@ func (r *StaticRegistry) ListAvailable() []ModuleInfo {
 		seen[name] = ModuleInfo{
 			Name:        name,
 			Kind:        "native",
-			Description: r.nativeDesc[name],
+			Description: r.native[name].Description,
 		}
 	}
 	pkgSet := make(map[string]struct{})
