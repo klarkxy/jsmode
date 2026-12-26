@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -448,6 +449,28 @@ func TestACPLocalModulesUseSessionRulesAndStartupMount(t *testing.T) {
 		if strings.Contains(got, filepath.Base(dir)) {
 			t.Fatalf("module error exposed host path: %s", got)
 		}
+	})
+	t.Run("inaccessible mount parent", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("requires POSIX directory permissions")
+		}
+		parent := t.TempDir()
+		dir := filepath.Join(parent, "modules")
+		writeDemo(t, dir, "secret")
+		got := run(t, t.TempDir(), dir, func() {
+			if err := os.Chmod(parent, 0); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.Chmod(parent, 0o700); err != nil {
+					t.Error(err)
+				}
+			})
+			if _, err := os.Stat(dir); !errors.Is(err, os.ErrPermission) {
+				t.Skipf("cannot simulate permission denial: %v", err)
+			}
+		}, "--preset", "coding")
+		checkDenied(t, got)
 	})
 	t.Run("replaced canonical mount", func(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "modules")

@@ -260,6 +260,60 @@ func TestModuleMountLoaderWhileUnavailable(t *testing.T) {
 	}
 }
 
+func TestModuleMountNestedWorkspaceRules(t *testing.T) {
+	outer := t.TempDir()
+	inner := filepath.Join(outer, "nested")
+	dir := filepath.Join(inner, "plugins")
+	for _, name := range []string{"public", "inner", "outer", "shared", "conflict", "excepted"} {
+		writeLocalModule(t, dir, name+"/index.js", "module.exports = '"+name+"'")
+	}
+	mount, err := NewModuleMount(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mount.Close()
+
+	cfg := preset.PathGuardConfig{
+		ProtectedPaths: []string{"plugins/inner", "nested/plugins/outer", "shared", "conflict", "plugins/excepted"},
+		AllowedPaths: []string{
+			"plugins/shared", "nested/plugins/shared", // both workspaces allow the package
+			"plugins/conflict", // outer workspace still denies descendants
+			"plugins/excepted", // same workspace exception to its own protection
+		},
+	}
+	for _, tc := range []struct {
+		name  string
+		roots []string
+	}{
+		{"outer first", []string{outer, inner}},
+		{"inner first", []string{inner, outer}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			loader, err := mount.Loader(tc.roots, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reg := mode.NewStaticRegistry(loader)
+			result, err := mode.Run(t.Context(), mode.Options{Modules: reg}, mode.Request{Code: `
+				const listed = require.available();
+				for (const name of ["public", "shared", "excepted"]) {
+					if (!listed.includes(name) || require(name) !== name) throw new Error("missing " + name);
+				}
+				for (const name of ["inner", "outer", "conflict"]) {
+					if (listed.includes(name)) throw new Error("listed " + name);
+					let denied = false;
+					try { require(name); } catch (e) { denied = e.message.includes("invalid module specifier"); }
+					if (!denied) throw new Error("expected read denial for " + name);
+				}
+				true
+			`})
+			if err != nil || result.Value != true {
+				t.Fatalf("nested module policy: %+v, %v", result, err)
+			}
+		})
+	}
+}
+
 func TestModuleMountClose(t *testing.T) {
 	dir := t.TempDir()
 	writeLocalModule(t, dir, "ok.js", "ok")
