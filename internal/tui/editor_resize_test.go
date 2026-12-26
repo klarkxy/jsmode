@@ -462,14 +462,50 @@ func TestReadlineResizeWhileQuoting(t *testing.T) {
 	}
 }
 
-func TestReadlineResizeReflowsWidePrompt(t *testing.T) {
-	// Measured with both native and WSL output in a ConPTY resized to
-	// five columns. Each pair of CJK glyphs leaves a one-column gap.
+func setDirectWSL(t *testing.T) {
+	t.Helper()
 	t.Setenv("WSL_DISTRO_NAME", "Ubuntu")
 	t.Setenv("WT_SESSION", "test")
 	for _, key := range []string{"TMUX", "STY", "TERM_PROGRAM", "SSH_TTY"} {
 		t.Setenv(key, "")
 	}
+}
+
+func TestReadlineResizeDuringOffscreenEdit(t *testing.T) {
+	setDirectWSL(t)
+	for _, tc := range []struct {
+		input, key, want string
+		up               int
+	}{
+		{"", keys.Up, "history", 1},
+		{"abcd中abc", keys.Up, "history", 3},   // A wide glyph leaves a gap.
+		{"abcd\u200b", keys.Up, "history", 3}, // The editor prints <200B>.
+		{"ab\tc", keys.CtrlT, "abc\t", 2},     // Swap also changes the tab width.
+	} {
+		var out bytes.Buffer
+		p := &resizePilot{}
+		p.Width, p.Text = 80, []string{tc.input, tc.key, keys.Enter}
+		ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+		ed.AddHistory("history")
+		ed.editor.AfterCommand = func(*readline.Buffer) {
+			if len(p.Text) == 1 { // Edited buffer, original line still on screen.
+				out.Reset()
+				p.resize(5, 24)
+			}
+		}
+		got, err := ed.ReadLine(t.Context(), "abc> ")
+		ed.Close()
+		clear := fmt.Sprintf("\x1b[%dA\r\x1b[0J", tc.up)
+		if err != nil || got != tc.want || !strings.Contains(out.String(), clear) {
+			t.Errorf("input %q: got %q, err=%v, want %d rows up before clearing: %q", tc.input, got, err, tc.up, out.String())
+		}
+	}
+}
+
+func TestReadlineResizeReflowsWidePrompt(t *testing.T) {
+	// Measured with both native and WSL output in a ConPTY resized to
+	// five columns. Each pair of CJK glyphs leaves a one-column gap.
+	setDirectWSL(t)
 	for _, tc := range []struct {
 		name, prompt, input string
 		width, up           int
@@ -477,6 +513,7 @@ func TestReadlineResizeReflowsWidePrompt(t *testing.T) {
 		{"inline", "\x1b[36m中文中文中文\x1b[0m> ", "", 80, 3},
 		{"label", "\x1b[36m中文中文中文中\x1b[0m> ", "", 20, 4},
 		{"continue into input", "中文中文中文中", "a中", 80, 4},
+		{"combining label", "\x1b[36mCafe\u0301\x1b[0m> ", "", 16, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer

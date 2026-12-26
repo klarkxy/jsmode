@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/clipperhouse/uax29/v2/graphemes"
 	"github.com/nyaosorg/go-readline-ny"
 	"github.com/nyaosorg/go-readline-ny/keys"
 	"github.com/nyaosorg/go-readline-ny/moji"
@@ -34,7 +35,7 @@ type promptTTY struct {
 	buffer    *readline.Buffer
 	inCommand bool
 	quoted    *quotedKey
-	repaint   bool
+	oldPrefix []reflowCell // Non-nil during an off-screen edit, even for an empty prefix.
 
 	mu            sync.Mutex
 	waiting       bool
@@ -64,7 +65,7 @@ func readWithPrompt(ctx context.Context, ed *readline.Editor, prompt string) (st
 	ed.AfterCommand = func(b *readline.Buffer) {
 		term.buffer = b
 		term.inCommand = false
-		if term.repaint {
+		if term.oldPrefix != nil {
 			b.Out = out
 		}
 		if after != nil {
@@ -176,6 +177,7 @@ func (t *promptTTY) GetKey() (string, error) {
 	t.mu.Lock()
 	t.waiting = true
 	t.redraw()
+	t.oldPrefix = nil
 	t.mu.Unlock()
 
 	key, err := t.Tty.GetKey()
@@ -190,28 +192,28 @@ func (t *promptTTY) GetKey() (string, error) {
 	t.mu.Unlock()
 
 	if b := t.buffer; b != nil && err == nil {
-		switch b.LookupCommand(key) {
+		switch cmd := b.LookupCommand(key); cmd {
 		case readline.CmdForwardChar, readline.CmdForwardCharOrAcceptPredict:
 			// ForwardChar drops at most two cells. Bring the entire next
 			// cell into view before the command writes directly.
 			if b.Cursor < len(b.Buffer) && b.GetWidthBetween(b.ViewStart, b.Cursor+1) > b.ViewWidth() {
 				b.RepaintAfterPrompt()
 			}
-		case readline.CmdSwapChar:
-			// In readline v1.16.2 the end-of-line swap records the undo
-			// range starting past the pair. Swapping from the last cell
-			// transposes the same pair and records its actual start.
-			if b.Cursor == len(b.Buffer) && b.Cursor >= 2 {
-				b.Cursor--
-				b.ViewStart = min(b.ViewStart, b.Cursor)
-			}
-			fallthrough
-		case readline.CmdPreviousHistory, readline.CmdNextHistory, readline.CmdQuotedInsert, readline.CmdUndo:
+		case readline.CmdSwapChar, readline.CmdPreviousHistory, readline.CmdNextHistory,
+			readline.CmdQuotedInsert, readline.CmdUndo:
 			// History can force a wide cell on screen. A tab inserted,
 			// restored or moved may scroll the view before its position
 			// is known. Fit the result before the first visible paint.
-			t.repaint = true
+			t.oldPrefix = cursorPrefix(b)
 			b.Out = bufio.NewWriter(io.Discard)
+
+			// In readline v1.16.2 the end-of-line swap records the undo
+			// range starting past the pair. Swapping from the last cell
+			// transposes the same pair and records its actual start.
+			if cmd == readline.CmdSwapChar && b.Cursor == len(b.Buffer) && b.Cursor >= 2 {
+				b.Cursor--
+				b.ViewStart = min(b.ViewStart, b.Cursor)
+			}
 		}
 	}
 	t.inCommand = true
@@ -266,11 +268,9 @@ func (t *promptTTY) redraw() {
 		t.width, t.pendingWidth = t.pendingWidth, 0
 	}
 	need, changed := t.fitCells()
-	repaint := t.repaint
-	t.repaint = false
 	if !resized {
 		if !changed && need == t.minWidth {
-			if repaint || b.GetWidthBetween(b.ViewStart, b.Cursor) > b.ViewWidth() {
+			if t.oldPrefix != nil || b.GetWidthBetween(b.ViewStart, b.Cursor) > b.ViewWidth() {
 				b.RepaintAfterPrompt()
 				b.Out.Flush()
 			}
@@ -307,19 +307,35 @@ func reflowsCursorLine() bool {
 			os.Getenv("SSH_TTY") == "" && os.Getenv("TERM_PROGRAM") != "vscode")
 }
 
-// ConPTY moves a double-width rune to the next row intact, leaving a gap.
-func reflowCell(column, columns int, m readline.Moji) int {
-	width := int(m.Width())
-	if _, ok := m.(moji.RawCodePoint); ok && width == 2 && column%columns == columns-1 {
+type reflowCell struct {
+	width int
+	raw   bool
+}
+
+// Snapshot values before an edit can replace cells or reposition tabs in place.
+func cursorPrefix(b *readline.Buffer) []reflowCell {
+	prefix := make([]reflowCell, b.Cursor-b.ViewStart)
+	for i, cell := range b.Buffer[b.ViewStart:b.Cursor] {
+		_, raw := cell.Moji.(moji.RawCodePoint)
+		prefix[i] = reflowCell{int(cell.Moji.Width()), raw}
+	}
+	return prefix
+}
+
+// ConPTY moves a double-width glyph to the next row intact, leaving a gap.
+func (c reflowCell) advance(column, columns int) int {
+	if c.raw && c.width == 2 && column%columns == columns-1 {
 		column++
 	}
-	return column + width
+	return column + c.width
 }
 
 func reflowText(s string, columns int) int {
 	column := 0
-	for _, m := range readline.StringToMoji(s) {
-		column = reflowCell(column, columns, m)
+	// Prompts are written verbatim, without readline's cell escapes.
+	g := graphemes.FromString(s)
+	for g.Next() {
+		column = reflowCell{DisplayWidth(g.Value()), true}.advance(column, columns)
 	}
 	return column
 }
@@ -345,8 +361,12 @@ func (t *promptTTY) clearPrompt(next int) {
 		} else if up > 0 {
 			up += (reflowText(label, next) - 1) / next
 		}
-		for _, cell := range b.Buffer[b.ViewStart:b.Cursor] {
-			cursor = reflowCell(cursor, next, cell.Moji)
+		prefix := t.oldPrefix
+		if prefix == nil {
+			prefix = cursorPrefix(b)
+		}
+		for _, cell := range prefix {
+			cursor = cell.advance(cursor, next)
 		}
 		up += cursor / next
 	}
