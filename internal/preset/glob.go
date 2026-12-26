@@ -161,6 +161,9 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 		var disp string
 		var hops []string
 		walkRoot, disp, hops, err = w.guard.resolvePathFrom(activeCWD, basePrefix, true)
+		if errors.Is(err, syscall.ENOTDIR) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -412,6 +415,9 @@ func globMatch(ctx context.Context, pat, path []string, includeHidden, fold bool
 					wildcardMatchRunes(pattern, name, fold)
 			}
 			reachable[0] = false
+			if !slices.Contains(reachable, true) {
+				return false, descend, nil
+			}
 		}
 		if reachable[len(path)] && (i+1 < len(pat) || pattern == "**") {
 			descend = true

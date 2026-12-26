@@ -1,10 +1,10 @@
 package preset
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 
 	"github.com/klarkxy/doro/mode"
 )
@@ -125,7 +125,16 @@ func (p *entryPage) allowed(w *workspace, path string, d fs.DirEntry) bool {
 		return false
 	}
 	if d.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
-		if resolved, err := filepath.EvalSymlinks(path); err == nil && w.guard.IsSensitiveForTraversal(resolved) {
+		// Resolve even missing leaves so excluded destinations and intermediate
+		// links never consume an entry or make a full page look truncated.
+		target, display, hops, err := w.guard.resolvePathFrom(w.guard.PrimaryRoot(), path, true)
+		if err != nil {
+			if !errors.Is(err, ErrPathGuardDenied) {
+				p.unknown = "ioError"
+			}
+			return false
+		}
+		if w.guard.CheckOperationWithHops(PathOpRead, path, target, display, hops) != nil {
 			return false
 		}
 	}

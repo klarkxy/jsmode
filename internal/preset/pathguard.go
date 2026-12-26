@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // ErrPathGuardDenied indicates an operation was refused by a workspace confinement
@@ -739,6 +740,9 @@ func (g *PathGuard) resolveLinksWithinRootsWithHops(candidate, rawPath string) (
 
 		linfo, err := os.Lstat(next)
 		if err != nil {
+			if errors.Is(err, syscall.ENOTDIR) {
+				return "", nil, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)
+			}
 			if os.IsNotExist(err) {
 				finalPath := next
 				for _, tail := range remaining {

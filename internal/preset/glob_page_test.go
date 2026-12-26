@@ -140,6 +140,49 @@ func TestGlobBudgetAfterReadError(t *testing.T) {
 	}
 }
 
+func TestGlobPrefixAfterFullPage(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"a.txt", "b.txt"} {
+		if err := os.WriteFile(filepath.Join(root, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := newWorkspace(ApplyOptions{WorkDir: root, ConfineWorkDir: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := w.fsGlob(t.Context(), []any{"{a.txt,a.txt/sub/*,b.txt}", map[string]any{"maxEntries": int64(1)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := raw.(mode.HostResult)
+	if res.SourceWarning == nil || res.SourceWarning.NextOffset != 1 {
+		t.Fatalf("lost remaining directory: %+v", res)
+	}
+}
+
+func TestGlobBrokenProtectedLinkIsNotAnotherPage(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(".env", filepath.Join(root, "z.txt")); err != nil {
+		t.Skipf("symlink creation: %v", err)
+	}
+	w, err := newWorkspace(ApplyOptions{WorkDir: root, ConfineWorkDir: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := w.fsGlob(t.Context(), []any{"*.txt", map[string]any{"maxEntries": int64(1)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := raw.(mode.HostResult)
+	if res.SourceWarning != nil || res.ArrayProperties["complete"] != true {
+		t.Fatalf("excluded link affected coverage: %+v", res)
+	}
+}
+
 func TestGlobOffsetSafety(t *testing.T) {
 	w, err := newWorkspace(ApplyOptions{WorkDir: t.TempDir(), ConfineWorkDir: true})
 	if err != nil {
