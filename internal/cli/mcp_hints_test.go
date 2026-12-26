@@ -15,6 +15,24 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+func TestInvalidDiscoveryFlagsAreNotEchoed(t *testing.T) {
+	for _, flag := range []string{"--mcp-hint", "--cli"} {
+		app, stdout, stderr := newTestApp("", emptyEnv)
+		rc := app.Run([]string{"mcp", "--show-config", flag, "invalid-private-sample"})
+		if rc == 0 || strings.Contains(stdout.String()+stderr.String(), "private-sample") {
+			t.Fatalf("bad %s diagnostic %d %s", flag, rc, stderr)
+		}
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".doro.json")
+	if err := os.WriteFile(path, []byte(`{"mcp_hints":[{"server":"a","tool":"lookup","description":"hidden"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadMCPConfigFileForWorkDir(path, t.TempDir()); err == nil {
+		t.Fatal("accepted annotations from project file")
+	}
+}
+
 func TestMCPHintsOnlyDescribeListedOperations(t *testing.T) {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "dense", Version: "1"}, nil)
 	var count atomic.Int32

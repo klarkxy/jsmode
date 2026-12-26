@@ -178,13 +178,17 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 			break
 		}
 	}
-	if isWSConfig {
+	// The final workspace might come from user config after this parse.
+	// Never treat a project settings file as a trusted annotation source.
+	if isWSConfig || strings.EqualFold(filepath.Base(absPath), ".doro.json") || strings.EqualFold(filepath.Base(resolvedAbsPath), ".doro.json") {
 		if len(file.MCPHints) > 0 {
 			return ResolvedMCPConfig{}, errors.New("mcp_hints require explicit host configuration outside workspace .doro.json")
 		}
 		if len(file.CLI) > 0 {
 			return ResolvedMCPConfig{}, fmt.Errorf("CLI discovery requires explicit host configuration outside workspace .doro.json")
 		}
+	}
+	if isWSConfig {
 		if file.Guardrails != nil && len(file.Guardrails.AllowedPaths) > 0 {
 			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: %w", cleanPath, ErrWorkspaceAllowlistNotAllowed)
 		}

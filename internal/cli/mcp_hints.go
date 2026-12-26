@@ -92,10 +92,13 @@ func applyMCPHints(reg *mode.StaticRegistry, hints []MCPHint, scrub *preset.Secr
 				if !ok || op.Source != "mcp" {
 					continue
 				}
-				if h.Description != "" {
+				if strings.TrimSpace(h.Description) != "" {
 					ops[i].Summary = h.Description
 				}
 				ops[i].Keywords = append(slices.Clone(h.Keywords), op.Keywords...)
+				if strings.TrimSpace(h.Description) != "" && len(ops[i].Keywords) < 32 {
+					ops[i].Keywords = append(ops[i].Keywords, h.Description)
+				}
 				ops[i].Priority = h.Priority
 			}
 			return ops
