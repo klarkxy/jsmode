@@ -15,7 +15,7 @@ import (
 
 func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 	var b strings.Builder
-	b.WriteString("Window Help:\n")
+	b.WriteString("Window Help:\n  help.search(query, offset?) finds capabilities by task. Use help(match.id) for details.\n")
 
 	// 1. Available modules
 	avail := r.modLoader.listAvailableInfos()
@@ -105,6 +105,9 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 	if js, ok := v.(goja.String); ok {
 		text, _ := fitJSString(js, r.importedStringType(vm), math.MaxInt)
 		name := strings.TrimSpace(text)
+		if detail, found := r.describeCapability(text); found {
+			return detail
+		}
 		if reason, ok := r.unavailableCaps[name]; ok {
 			return fmt.Sprintf("%s: unavailable — %s", name, reason)
 		}
@@ -137,7 +140,7 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 		return "[Proxy (opaque; traps not invoked)]"
 	}
 	if doc, ok := r.lookupHostDoc(obj); ok {
-		return formatHostDoc(doc)
+		return joinHelp(formatHostDoc(doc), doc.Detail)
 	}
 	if mdoc, ok := r.modDocs[obj]; ok {
 		return r.formatLoadedModuleHelp(vm, obj, mdoc)
@@ -149,6 +152,17 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 	r.writeSafeInspect(vm, &b, v, 0, visiting)
 	out, _ := truncateUTF8(b.String(), maxHelpBytes)
 	return out
+}
+
+// Keep long usage notes out of module lists and recursive value previews.
+func joinHelp(summary, detail string) string {
+	if detail != "" {
+		summary += "\n" + trimToUTF8Bytes(detail, maxHelpBytes)
+	}
+	if out, cut := truncateUTF8(summary, maxHelpBytes-48); cut {
+		return out + "\n[help truncated]"
+	}
+	return summary
 }
 
 func formatHostDoc(doc hostDoc) string {
@@ -168,6 +182,16 @@ func formatHostDoc(doc hostDoc) string {
 	return fmt.Sprintf("%s (%s)", doc.Name, mode)
 }
 
+func hostFunction(value any) *HostFunc {
+	switch fn := value.(type) {
+	case *HostFunc:
+		return fn
+	case HostFunc:
+		return &fn
+	}
+	return nil
+}
+
 func (r *Runtime) formatNativeModuleSpecHelp(nm *modules.NativeModule) string {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("module %q (native)", nm.Name))
@@ -184,7 +208,7 @@ func (r *Runtime) formatNativeModuleSpecHelp(nm *modules.NativeModule) string {
 	for i := range limit {
 		k := keys[i]
 		val := nm.Exports[k]
-		if hf, ok := val.(*HostFunc); ok && hf != nil {
+		if hf := hostFunction(val); hf != nil {
 			mode := "async"
 			if hf.IsSync() {
 				mode = "sync"

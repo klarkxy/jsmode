@@ -39,6 +39,7 @@ type MisuseHint struct {
 type hostDoc struct {
 	Name        string
 	Description string
+	Detail      string
 	Sync        bool
 	Builtin     bool
 	Native      bool
@@ -151,6 +152,7 @@ func (r *Runtime) installBuiltins(vm *goja.Runtime) {
 		return vm.ToValue(r.formatValueHelp(vm, call.Argument(0)))
 	})
 	if obj, ok := helpVal.(*goja.Object); ok {
+		r.installSearch(vm, obj)
 		r.recordHostDoc(obj, hostDoc{
 			Name:        "help([x])",
 			Description: "Inspect available modules, globals, builtins, or a specific function/module/value (read-only, bounded, no getters/Proxy traps)",

@@ -295,6 +295,11 @@ func (a *App) runACP(args []string) int {
 	defer buildRes.Close()
 
 	eff := a.assembleEffectiveConfig(ModeAgent, common, resolvedPresets, buildRes.Modules)
+	if !dynamicSessionWD {
+		eff.taskIndex = preset.CapabilitySummary(buildRes.Registry, a.buildSecretScrubber(secretValues...).Redact)
+	} else {
+		eff.taskIndex = "Capabilities vary by workspace. Use help.search(query) in the current window."
+	}
 	eff.Mode = modeACP
 	if dynamicSessionWD {
 		// Each ACP session/new chooses its own cwd; keep WorkDir unset in prompt
@@ -374,6 +379,12 @@ func (a *App) runACP(args []string) int {
 			perSessRes, buildErr := a.presetRegistry().Build(buildCtx, pinnedPresets, a.applyOptionsForFlags(sessCommon, baseSecrets), loader)
 			if buildErr != nil {
 				return mode.Options{}, nil, buildErr
+			}
+			if len(sessCommon.CLI) > 0 {
+				if err := addCLIMetadata(perSessRes.Registry, sessCommon, preset.NewSecretScrubberFromEnv(os.Environ(), baseSecrets...)); err != nil {
+					_ = perSessRes.Close()
+					return mode.Options{}, nil, err
+				}
 			}
 			if sharedRegistry != nil {
 				reg := perSessRes.EnsureRegistry(loader)

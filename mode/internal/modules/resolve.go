@@ -200,6 +200,15 @@ func resolveBare(reg Registry, fromPkgRoot, spec string) (*ResolvedModule, error
 	return nil, fmt.Errorf("%w: %q", ErrModuleNotFound, spec)
 }
 
+// ValidCatalogName checks only syntax. It must not read package sources.
+func ValidCatalogName(name string) bool {
+	if name == "" || strings.TrimSpace(name) != name || validateSpecifierSyntax(name) != nil || isRelativeSpecifier(name) {
+		return false
+	}
+	_, _, err := parseBareSpecifier(name)
+	return err == nil
+}
+
 func parseBareSpecifier(spec string) (pkgName, subpath string, err error) {
 	if strings.HasSuffix(spec, "/") {
 		return "", "", fmt.Errorf("%w: trailing slash in module specifier %q", ErrInvalidSpecifier, spec)
