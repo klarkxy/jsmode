@@ -283,7 +283,7 @@ func compiledSlotBootstrap() (*goja.Program, error) {
 	return slotBootstrapProg, slotBootstrapErr
 }
 
-const slotBootstrapJS = `(function(takePendingErr) {
+const slotBootstrapJS = `(function(takePendingErr, interruptedReaction) {
   const slots = Object.create(null);
   const defineProp = Object.defineProperty;
   const getOwnDesc = Object.getOwnPropertyDescriptor;
@@ -292,6 +292,23 @@ const slotBootstrapJS = `(function(takePendingErr) {
   const hasOwn = uncurryThis(Object.prototype.hasOwnProperty);
   const propIsEnum = uncurryThis(Object.prototype.propertyIsEnumerable);
   const createObj = Object.create;
+
+  // goja restores the registering scope for each reaction. Interrupting the
+  // VM here would also discard sibling reactions in the same microtask batch.
+  const PromiseCtor = Promise;
+  const then = uncurryThis(PromiseCtor.prototype.then);
+  function guardReaction(handler) {
+    if (typeof handler !== "function") return handler;
+    return value => {
+      if (interruptedReaction()) return new PromiseCtor(() => {});
+      return handler(value);
+    };
+  }
+  PromiseCtor.prototype.then = {
+    then(onFulfilled, onRejected) {
+      return then(this, guardReaction(onFulfilled), guardReaction(onRejected));
+    }
+  }.then;
 
   let underscoreVal = undefined;
   let underscoreUserOwned = false;
@@ -759,7 +776,10 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			}
 			return vm.NewGoError(*ptr)
 		})
-		val, err := bootFactory(goja.Undefined(), takePendingErr)
+		interruptedReaction := vm.ToValue(func(goja.FunctionCall) goja.Value {
+			return vm.ToValue(r.loop.currentScopeCanceled())
+		})
+		val, err := bootFactory(goja.Undefined(), takePendingErr, interruptedReaction)
 		if err != nil {
 			initErr <- err
 			return

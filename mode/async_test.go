@@ -208,3 +208,50 @@ func TestBorrowedCallLifetime(t *testing.T) {
 		})
 	}
 }
+
+func TestInterruptedSubscriberLeavesSharedHostPromiseIntact(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, err := mode.New(mode.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		work := mode.NewFunc("work", func(ctx context.Context, _ []any) (any, error) {
+			time.Sleep(2 * time.Second)
+			return "ok", ctx.Err()
+		})
+		wait, _ := pendingHostCall()
+		_, err = s.Submit(t.Context(), mode.Request{
+			Code: `const p = inputs.work(), late = inputs.wait();
+				const first = p.then(v => v + "1");
+				let touched = 0;`,
+			Inputs: map[string]any{"work": work, "wait": wait}, Timeout: 3 * time.Second,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		mark := mode.NewSyncFunc("mark", func(context.Context, []any) (any, error) {
+			t.Error("interrupted subscriber invoked host")
+			return nil, nil
+		})
+		_, err = s.Submit(t.Context(), mode.Request{
+			Code: `late.catch(() => touched++);
+				p.finally(() => touched++);
+				await p.then(() => { touched++; inputs.mark() });`,
+			Inputs: map[string]any{"mark": mark}, Timeout: time.Second,
+		})
+		if !errors.Is(err, mode.ErrTimeout) {
+			t.Fatalf("subscriber: %v", err)
+		}
+		got, err := s.Submit(t.Context(), mode.Request{
+			Code: `const last = p.then(v => v + "3");
+				const values = await Promise.all([first, p, last, late.catch(() => "late")]);
+				[...values, touched].join("|")`,
+			Timeout: 5 * time.Second,
+		})
+		if err != nil || got.Value != "ok1|ok|ok3|late|0" || len(got.BackgroundLogs) != 0 {
+			t.Fatalf("remaining subscribers: %+v, err=%v", got, err)
+		}
+	})
+}
