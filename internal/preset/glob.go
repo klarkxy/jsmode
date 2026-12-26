@@ -88,7 +88,7 @@ func (w *workspace) fsGlob(ctx context.Context, args []any) (any, error) {
 		}
 	}
 	if clipped {
-		page.unknown = "maxPatterns"
+		page.exhausted = "maxPatterns"
 	}
 	// Preserve glob's existing sorted page. Offsets follow discovery order
 	// (brace expansion, then WalkDir), so even overlapping patterns can be
@@ -106,7 +106,7 @@ type globPage struct {
 }
 
 func (p *globPage) stopped() bool {
-	return p.more || p.unknown == "lookaheadLimit" || p.unknown == "dedupLimit"
+	return p.more || p.exhausted != ""
 }
 
 func (p *globPage) add(path string) {
@@ -117,7 +117,7 @@ func (p *globPage) add(path string) {
 		// Offsets must not make the set of retained names unbounded.
 		// A single pattern needs no such set and can page past this cap.
 		if len(p.seen) >= hardListMaxEntries {
-			p.unknown = "dedupLimit"
+			p.exhausted = "dedupLimit"
 			// A unique name beyond the cap may itself precede a deep
 			// offset. Only claim an omitted result after reaching it.
 			p.more = p.skipped == p.offset

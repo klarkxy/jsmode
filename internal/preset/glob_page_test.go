@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/klarkxy/doro/mode"
@@ -109,6 +110,32 @@ func TestGlobExpansionCoverageAndDedupBudget(t *testing.T) {
 		if len(p.seen) != hardListMaxEntries || !p.stopped() || w == nil || w.Reason != "dedupLimit" ||
 			w.Truncated != known || w.NextOffset != 0 || (!known && res.ArrayProperties["truncated"] != nil) {
 			t.Fatalf("unbounded or misleading multi-pattern page at offset %d: %+v", offset, w)
+		}
+	}
+}
+
+func TestGlobBudgetAfterReadError(t *testing.T) {
+	for limit, recovery := range map[string]string{
+		"lookaheadLimit": "Narrow the search",
+		"dedupLimit":     "Page each brace",
+		"maxPatterns":    "Split the glob",
+	} {
+		page := globPage{entryPage: &entryPage{
+			limit: 1, items: []any{"first"}, probes: hardListMaxEntries, unknown: "ioError",
+		}}
+		if limit == "lookaheadLimit" {
+			if page.canProbe() {
+				t.Fatal("expected the probe budget to be exhausted")
+			}
+		} else {
+			page.exhausted = limit
+		}
+		res := page.result("fs.glob")
+		w := res.SourceWarning
+		if !page.stopped() || w == nil || w.Reason != "ioError" || w.NextOffset != 0 ||
+			!strings.Contains(w.Hint, "Check access") || !strings.Contains(w.Hint, recovery) ||
+			res.ArrayProperties["truncated"] != nil || res.ArrayProperties["nextOffset"] != nil {
+			t.Fatalf("%s after read error: stopped=%v warning=%+v", limit, page.stopped(), w)
 		}
 	}
 }

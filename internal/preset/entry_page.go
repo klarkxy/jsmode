@@ -17,6 +17,7 @@ type entryPage struct {
 	items           []any
 	more            bool
 	unknown         string
+	exhausted       string // stops traversal even if a prior read failed
 }
 
 func newEntryPage(opts map[string]any) (*entryPage, error) {
@@ -45,9 +46,7 @@ func (p *entryPage) canProbe() bool {
 		return true
 	}
 	if p.probes >= hardListMaxEntries {
-		if p.unknown == "" {
-			p.unknown = "lookaheadLimit"
-		}
+		p.exhausted = "lookaheadLimit"
 		return false
 	}
 	p.probes++
@@ -69,16 +68,20 @@ func (p *entryPage) take() bool {
 }
 
 func (p *entryPage) result(source string) mode.HostResult {
+	reason := p.exhausted
+	if reason == "" {
+		reason = p.unknown
+	}
 	props := map[string]any{
 		"offset": p.offset, "maxEntries": p.limit, "nextOffset": nil,
-		"complete": !p.more && p.unknown == "", "truncated": p.more,
+		"complete": !p.more && reason == "", "truncated": p.more,
 	}
 	res := mode.HostResult{Value: p.items, ArrayProperties: props}
-	if !p.more && p.unknown == "" {
+	if !p.more && reason == "" {
 		return res
 	}
-	w := &mode.SourceWarning{Source: source, Reason: p.unknown, Truncated: p.more}
-	switch p.unknown {
+	w := &mode.SourceWarning{Source: source, Reason: reason, Truncated: p.more}
+	switch reason {
 	case "":
 		w.Reason = "maxEntries"
 		w.NextOffset = p.offset + len(p.items)
@@ -92,6 +95,11 @@ func (p *entryPage) result(source string) mode.HostResult {
 		w.Hint = fmt.Sprintf("Narrow the search or increase maxEntries (up to %d) and verify complete.", hardListMaxEntries)
 	default:
 		w.Hint = "Check access to the tree and retry the affected directories."
+	}
+	if p.unknown == "ioError" && p.exhausted != "" {
+		// Repairing the unreadable subtree may change every later offset.
+		w.Reason = "ioError"
+		w.Hint = "Check access and restart at offset 0. " + w.Hint
 	}
 	if !p.more {
 		// null distinguishes an inconclusive scan from both a verified end
