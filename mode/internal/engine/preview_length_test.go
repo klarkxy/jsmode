@@ -1,0 +1,162 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dop251/goja"
+)
+
+func TestImportedPreviewCheckpoints(t *testing.T) {
+	// Force a four-byte rune across a checkpoint. Include malformed bytes
+	// so range and the existing Go-to-JS counting rule stay consistent.
+	text := strings.Repeat("a", (32<<10)-1) + "😀" + strings.Repeat("界😀\xff", 20000)
+	polls := 0
+	n, ok := countImportedUnits(text, func() bool {
+		polls++
+		return false
+	})
+	if !ok || n != (32<<10)-1+2+4*20000 || polls < 3 {
+		t.Fatalf("units=%d polls=%d ok=%v", n, polls, ok)
+	}
+	polls = 0
+	n, ok = countImportedUnits(text, func() bool {
+		polls++
+		return polls == 2
+	})
+	if ok || n != 0 || polls != 2 {
+		t.Fatalf("partial count published: units=%d polls=%d ok=%v", n, polls, ok)
+	}
+}
+
+func TestPreviewLengthFastPaths(t *testing.T) {
+	vm := goja.New()
+	r := Runtime{samplePreviews: true, maxResultBytes: 64}
+	r.importedStringType(vm)
+	ascii, err := vm.RunString(`"a".repeat(100000)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, w := r.stringEdges(ascii.(goja.String), 64)
+	if w.total != 100000 {
+		t.Fatalf("native ASCII length not available at the edges: %+v", w)
+	}
+
+	js := vm.ToValue(strings.Repeat("😀", 50000)).(goja.String)
+	other := vm.ToValue(strings.Repeat("a", 200000)).(goja.String)
+	got := r.buildResult(vm, js)
+	if got.Coverage.Total != 100000 {
+		t.Fatal(got)
+	}
+	got.ResultRef = "_1"
+	r.rememberPreviewLength(js, got)
+	// Disable scanning to distinguish cache hits from equal byte lengths.
+	r.closed.Store(true)
+	if n, ok := r.importedPreviewUnits(js); !ok || n != 100000 {
+		t.Fatalf("repeated import: %d %v", n, ok)
+	}
+	if _, ok := r.importedPreviewUnits(other); ok {
+		t.Fatal("different import reused the previous count")
+	}
+	r.rememberPreviewLength(nil, ExecResult{})
+	if _, ok := r.importedPreviewUnits(js); ok {
+		t.Fatal("count retained past a different result")
+	}
+	_ = other.Length()
+	if n, ok := r.importedPreviewUnits(other); !ok || n != 200000 {
+		t.Fatalf("Goja already inspected this string: %d %v", n, ok)
+	}
+}
+
+func TestPreviewLengthReleasedAfterFailedTurn(t *testing.T) {
+	for _, kind := range []ErrorKind{ErrKindRuntime, ErrKindInterrupted} {
+		t.Run(string(kind), func(t *testing.T) {
+			r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: 64})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			cached := func() bool {
+				ch := make(chan bool, 1)
+				if !r.loop.RunOnLoop(func(*goja.Runtime) { ch <- r.lastPreviewLength.value != nil }) {
+					t.Fatal("loop closed")
+				}
+				return <-ch
+			}
+			mustEval(t, r, "inputs.text", map[string]any{"text": strings.Repeat("界", 50000)})
+			if !cached() {
+				t.Fatal("expected a cached import")
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			stop := NewSyncFunc("stop", func(context.Context, []any) (any, error) {
+				cancel()
+				return nil, nil
+			})
+			end := `throw Error("failed")`
+			if kind == ErrKindInterrupted {
+				end = `inputs.stop(); await new Promise(() => {})`
+			}
+			_, err = r.Eval(ctx, `globalThis._ = undefined; delete globalThis._1; `+end, map[string]any{"stop": stop})
+			var ev *EvalError
+			if !errors.As(err, &ev) || ev.Kind != kind || ev.Stuck {
+				t.Fatalf("expected %s, got %v", kind, err)
+			}
+			if cached() {
+				t.Fatal("failed turn retained the deleted import")
+			}
+		})
+	}
+}
+
+func TestCancelImportedPreviewKeepsSession(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var r *Runtime
+	var err error
+	entered := false
+	r, err = NewRuntime(RuntimeOptions{
+		SamplePreviews: true, MaxResultBytes: 64,
+		Redact: func(s string) string { return s },
+		RedactPreviewEdge: func(s string, tail bool) (string, bool) {
+			if !entered {
+				entered = true
+				// Synchronize with the real interrupt watcher just before
+				// counting, without a timing race against a large allocation.
+				scope := r.getScope(r.loop.CurrentExecScope())
+				stopped := make(chan struct{})
+				unregister := scope.registerHostCancel(func() { close(stopped) })
+				defer unregister()
+				cancel()
+				select {
+				case <-stopped:
+				case <-time.After(2 * time.Second):
+					t.Error("scope cancellation never reached the loop")
+				}
+			}
+			return s, false
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	const count = 250000
+	mustEval(t, r, "const saved=inputs.text; 7", map[string]any{"text": strings.Repeat("界😀", count)})
+	got, err := r.Eval(ctx, "await Promise.resolve(saved)", nil)
+	var ev *EvalError
+	if !errors.As(err, &ev) || ev.Kind != ErrKindInterrupted || ev.Stuck || !ev.Started || got.HasResult || !entered {
+		t.Fatalf("expected a soft interrupt during preview: %+v %+v", got, err)
+	}
+	if v := mustEval(t, r, `[_, typeof _2].join("|")`, nil); v.Value != "7|undefined" {
+		t.Fatalf("canceled preview changed history: %+v", v)
+	}
+	for range 2 {
+		if v := mustEval(t, r, "saved", nil); v.Coverage.Total != 3*count || !v.Truncated || v.ResultRef == "" {
+			t.Fatalf("cannot recover saved string: %+v", v)
+		}
+	}
+}

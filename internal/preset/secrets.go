@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 const (
@@ -249,12 +250,11 @@ func (s *SecretScrubber) Redact(text string) string {
 	if s == nil || text == "" {
 		return text
 	}
-	s.mu.RLock()
-	vals := s.sorted
-	s.mu.RUnlock()
-	if len(vals) == 0 {
-		return text
-	}
+	vals, _ := s.snapshot()
+	return redactLiterals(text, vals)
+}
+
+func redactLiterals(text string, vals []string) string {
 	out := text
 	for _, secret := range vals {
 		if strings.Contains(out, secret) {
@@ -262,6 +262,64 @@ func (s *SecretScrubber) Redact(text string) string {
 		}
 	}
 	return out
+}
+
+// RedactPreviewEdge protects a prefix or suffix cut from a longer value.
+// A match crossing the inner cut can leave up to longest-1 raw bytes there.
+// Compute the guard and all matches in raw coordinates. A tail can start
+// mid-secret, shifting ReplaceAll's non-overlapping matches to the wrong phase.
+func (s *SecretScrubber) RedactPreviewEdge(text string, tail bool) (string, bool) {
+	vals, _ := s.snapshot()
+	if len(vals) == 0 {
+		return text, false
+	}
+	guard := len(vals[0]) - 1
+	if len(text) <= guard {
+		return "", true
+	}
+	lo, hi := 0, len(text)
+	if tail {
+		lo = guard
+		for lo < hi && !utf8.RuneStart(text[lo]) {
+			lo++
+		}
+	} else {
+		hi = len(truncateUTF8Bytes(text, hi-guard))
+	}
+
+	var hidden []bool
+	for _, key := range vals {
+		for off := 0; off < len(text); {
+			at := strings.Index(text[off:], key)
+			if at < 0 {
+				break
+			}
+			if hidden == nil {
+				hidden = make([]bool, len(text))
+			}
+			start := off + at
+			off = start + len(key)
+			// Every match starting before off overlaps this one. Find
+			// the furthest in one bounded search, then advance a full key.
+			window := text[start : off+min(len(key)-1, len(text)-off)]
+			end := off + strings.LastIndex(window, key)
+			for i := start; i < end; i++ {
+				hidden[i] = true
+			}
+		}
+	}
+	if hidden == nil {
+		return text[lo:hi], false
+	}
+	var out strings.Builder
+	for i := lo; i < hi; i++ {
+		if !hidden[i] {
+			out.WriteByte(text[i])
+		} else if i == lo || !hidden[i-1] {
+			out.WriteString(SecretMask)
+		}
+	}
+	return out.String(), true
 }
 
 // RedactPreservingLines replaces every registered secret in text with "***"

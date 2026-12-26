@@ -1,0 +1,57 @@
+package engine
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func TestPreviewSkipsGetterWhenKeyExceedsBudget(t *testing.T) {
+	for _, sample := range []bool{false, true} {
+		r, err := NewRuntime(RuntimeOptions{SamplePreviews: sample, MaxResultBytes: 64})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		got := mustEval(t, r, `let reads=0; const key="k".repeat(256);
+			({get [key]() { return ++reads }})`, nil)
+		if !got.Preview || !got.Truncated || got.ResultRef != "_1" {
+			t.Fatalf("sample=%v: %+v", sample, got)
+		}
+		if v := mustEval(t, r, `[reads, _1[key], reads].join("|")`, nil); v.Value != "0|1|1" {
+			t.Fatalf("sample=%v: only the explicit read should run the getter: %+v", sample, v)
+		}
+	}
+}
+
+func TestPreviewUsesFirstEncodedSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name, code string
+	}{
+		{"object", `({get item(){return read()}})`},
+		{"array", `Object.defineProperty([], "0", {get: read})`},
+		{"proxy", `new Proxy({item:0}, {get(target,key){return key==="item" ? read() : target[key]}})`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const budget = 48
+			r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: budget})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			got := mustEval(t, r, `let calls=0; function read(){
+				if (++calls>1) throw Error("second read");
+				return "FIRST"+"&".repeat(14)
+			}; `+tc.code, nil)
+			p, ok := got.Value.(string)
+			data, err := json.Marshal(p)
+			if !ok || err != nil || !got.Preview || !got.Truncated || len(data) > budget ||
+				!strings.Contains(p, "FIRST") || !strings.Contains(p, `\u0026`) {
+				t.Fatalf("expected the escaped first snapshot, got %+v (%v)", got, err)
+			}
+			if count := mustEval(t, r, "calls", nil).Value; count != int64(1) {
+				t.Fatalf("getter calls = %v, want 1", count)
+			}
+		})
+	}
+}

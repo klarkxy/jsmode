@@ -105,6 +105,7 @@ type ExecResult struct {
 	SourceWarningsDropped int
 	TurnSeq               int64
 	ResultRef             string // successfully recorded live history binding, if any
+	Coverage              PreviewCoverage
 	HasResult             bool
 	Value                 any
 	Preview               bool
@@ -165,6 +166,12 @@ type RuntimeOptions struct {
 	// MaxResultBytes bounds serialized JSON results and preview strings returned
 	// from Eval. Zero uses DefaultMaxResultBytes (64 KiB).
 	MaxResultBytes int
+
+	// SamplePreviews opts into head/tail samples and JS coverage metadata.
+	SamplePreviews bool
+
+	// RedactPreviewEdge also protects partial matches at a raw window cut.
+	RedactPreviewEdge func(text string, tail bool) (safe string, redacted bool)
 
 	// MaxCallStackSize bounds maximum JS function call depth per runtime.
 	// Zero or negative values use DefaultMaxCallStackSize (1024).
@@ -253,9 +260,12 @@ type Runtime struct {
 	onTimerError         func(*EvalError)
 	onUnhandledRejection func(PromiseRejectionEvent)
 	redact               func(string) string
+	redactPreviewEdge    func(string, bool) (string, bool)
+	lastPreviewLength    importedPreviewLength
 
 	inputLimits     InputLimits
 	maxResultBytes  int
+	samplePreviews  bool
 	interruptGrace  time.Duration
 	baseCtx         context.Context
 	baseCancel      context.CancelFunc
@@ -610,6 +620,8 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		rejectionTracker:     make(map[*goja.Promise]PromiseRejectionEvent),
 		inputLimits:          opts.InputLimits.normalize(),
 		maxResultBytes:       normalizeMaxResultBytes(opts.MaxResultBytes),
+		samplePreviews:       opts.SamplePreviews,
+		redactPreviewEdge:    opts.RedactPreviewEdge,
 		interruptGrace:       grace,
 		baseCtx:              baseCtx,
 		baseCancel:           baseCancel,
@@ -981,6 +993,11 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 	r.registerScope(scope)
 	r.loop.EnterScope(scopeID)
 	defer func() {
+		// Failed, interrupted and exiting turns bypass sendResult but may
+		// already have dropped the last import from all JS bindings.
+		if r.samplePreviews && (err != nil || result.ExitRequested) {
+			r.loop.RunOnLoop(func(*goja.Runtime) { r.lastPreviewLength = importedPreviewLength{} })
+		}
 		scope.takeSourceWarnings(&result)
 		r.loop.LeaveScope(scopeID)
 		r.unregisterScope(scopeID)
@@ -1226,6 +1243,9 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			// Record live untruncated JS value in _ and _<seq> only after committing completion.
 			if !opts.Internal && v != nil && (r.noResSym == nil || !v.SameAs(r.noResSym)) {
 				res.ResultRef = r.recordTurnResultOnLoop(vm, seq, v)
+			}
+			if r.samplePreviews {
+				r.rememberPreviewLength(v, res)
 			}
 			sendOutcome(outcome{res: res})
 		}
