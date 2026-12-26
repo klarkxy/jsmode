@@ -31,6 +31,10 @@ type evalScope struct {
 	hostMu      sync.Mutex
 	nextHostID  uint64
 	hostCancels map[uint64]context.CancelFunc
+
+	// Event-loop owned, just like the JS values delivered to this turn.
+	sourceWarnings        []SourceWarning
+	sourceWarningsDropped int
 }
 
 func (s *evalScope) triggerExit(code int) {
@@ -96,15 +100,17 @@ var ErrLoopReentrant = errors.New("blocking runtime operation cannot be called f
 
 // ExecResult represents the outcome of evaluating one turn of JS code.
 type ExecResult struct {
-	TurnSeq       int64
-	HasResult     bool
-	Value         any
-	Preview       bool
-	Truncated     bool
-	IsNull        bool
-	IsUndef       bool
-	ExitRequested bool
-	ExitCode      int
+	SourceWarnings        []SourceWarning
+	SourceWarningsDropped int
+	TurnSeq               int64
+	HasResult             bool
+	Value                 any
+	Preview               bool
+	Truncated             bool
+	IsNull                bool
+	IsUndef               bool
+	ExitRequested         bool
+	ExitCode              int
 }
 
 // EvalOptions configures optional per-turn hooks for Runtime.EvalWithOptions.
@@ -997,6 +1003,9 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		if !outcomeSent.CompareAndSwap(false, true) {
 			return
 		}
+		out.res.SourceWarnings = scope.sourceWarnings
+		out.res.SourceWarningsDropped = scope.sourceWarningsDropped
+		scope.sourceWarnings = nil
 		select {
 		case doneCh <- out:
 		default:

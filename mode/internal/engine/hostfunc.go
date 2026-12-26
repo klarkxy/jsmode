@@ -323,7 +323,14 @@ func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path valu
 		for i, item := range pv.arrVal {
 			elems[i] = r.materializeValue(vm, item, path.index(i), isNative)
 		}
-		return vm.NewArray(elems...)
+		arr := vm.NewArray(elems...)
+		for _, prop := range pv.objVal {
+			v := r.materializeValue(vm, prop.val, nil, false)
+			if err := arr.DefineDataProperty(prop.key, v, goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE); err != nil {
+				panic(err)
+			}
+		}
+		return arr
 	case kindObject:
 		return r.materializeObject(vm, pv.objVal, path, isNative)
 	case kindHostFunc:
@@ -358,7 +365,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		}
 
 		if hf.sync {
-			callCtx, _, cleanup := r.deriveCallContext()
+			callCtx, ownerScope, cleanup := r.deriveCallContext()
 			defer cleanup()
 			callCtx = context.WithValue(callCtx, syncHostCallKey{}, true)
 
@@ -366,11 +373,11 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			if err != nil {
 				panic(newJSHostError(vm, name, err))
 			}
-			retNode, retErr := prepareGoValue(res, r.inputLimits, false, name+" return")
+			retNode, warning, retErr := prepareHostResult(res, r.inputLimits, name)
 			if retErr != nil {
 				panic(newJSHostError(vm, name, retErr))
 			}
-			return r.materializeValue(vm, retNode, nil, false)
+			return r.deliverHostResult(vm, ownerScope, retNode, warning)
 		}
 
 		// Default async path: create Promise on the event loop, run business handler
@@ -418,7 +425,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 				return
 			}
 
-			retNode, retErr := prepareGoValue(res, r.inputLimits, false, name+" return")
+			retNode, warning, retErr := prepareHostResult(res, r.inputLimits, name)
 			if retErr != nil {
 				scheduleSettle(func(vm *goja.Runtime) {
 					_ = reject(newJSHostError(vm, name, retErr))
@@ -427,7 +434,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			}
 
 			scheduleSettle(func(vm *goja.Runtime) {
-				_ = resolve(r.materializeValue(vm, retNode, nil, false))
+				_ = resolve(r.deliverHostResult(vm, ownerScope, retNode, warning))
 			})
 		}()
 

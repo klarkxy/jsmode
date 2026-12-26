@@ -255,6 +255,10 @@ type Request struct {
 
 // Result describes the host-facing outcome of one Session.Submit call.
 type Result struct {
+	// SourceWarnings records partial calls even if JS returned only an aggregate.
+	SourceWarnings        []SourceWarning `json:"source_warnings,omitempty"`
+	SourceWarningsDropped int             `json:"source_warnings_dropped,omitempty"`
+
 	SessionID string `json:"session_id,omitempty"`
 	// TurnSeq is the globally monotonic turn sequence number (1-based) matching turn-N.js.
 	// It is 0 only when Submit failed before sequence allocation (e.g. closed, busy,
@@ -735,6 +739,12 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 		},
 	})
 
+	for i := range execRes.SourceWarnings {
+		w := &execRes.SourceWarnings[i]
+		w.Source = s.redactString(w.Source)
+		w.Reason = s.redactString(w.Reason)
+		w.Hint = s.redactString(w.Hint)
+	}
 	effectiveSeq := turnSeq
 	if !req.Internal && effectiveSeq == 0 {
 		if execRes.TurnSeq > 0 {
@@ -782,6 +792,8 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 			FloorDepth:              depth,
 			Status:                  StatusCompleted,
 			HasResult:               execRes.HasResult,
+			SourceWarnings:          execRes.SourceWarnings,
+			SourceWarningsDropped:   execRes.SourceWarningsDropped,
 			Value:                   execRes.Value,
 			Preview:                 execRes.Preview,
 			Truncated:               execRes.Truncated,
@@ -807,6 +819,8 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 
 	res, submitErr := s.mapSubmitError(turnCtx, actor, depth, effectiveSeq, err, bgSnap, prepareFinish)
 	res.LastTurnSeq = lastSeq()
+	res.SourceWarnings = execRes.SourceWarnings
+	res.SourceWarningsDropped = execRes.SourceWarningsDropped
 	emitEnd(res)
 	releaseSlot()
 	return res, submitErr
