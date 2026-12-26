@@ -402,3 +402,60 @@ func TestReadlineScrollAfterTransposingTab(t *testing.T) {
 		t.Fatalf("got %q, err=%v", got, err)
 	}
 }
+
+func TestReadlineHistoryFitsBeforeFirstPaint(t *testing.T) {
+	const entry = "abc\u200b"
+	for _, key := range []string{keys.Up, keys.CtrlP} {
+		var out bytes.Buffer
+		p := &resizePilot{}
+		p.Width, p.Text = 4, []string{key, keys.Down, keys.Up, keys.Enter}
+		p.OnGetKey = func(pilot *auto.Pilot) error {
+			if pilot.Text[0] == keys.Enter {
+				if got := StripANSI(out.String()); strings.Contains(got, "<200B>") || !strings.Contains(got, "bc?") {
+					t.Errorf("history painted outside three columns: %q", out.String())
+				}
+				out.Reset()
+				p.resize(80, 24)
+				if !strings.Contains(StripANSI(out.String()), "abc<200B>") {
+					t.Errorf("history was not restored: %q", out.String())
+				}
+			}
+			return nil
+		}
+		ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+		ed.AddHistory(entry)
+		got, err := ed.ReadLine(t.Context(), "user > ")
+		ed.Close()
+		if err != nil || got != entry {
+			t.Fatalf("got %q, err=%v", got, err)
+		}
+	}
+}
+
+func TestReadlineResizeWhileQuoting(t *testing.T) {
+	const input = "0123456789abcdef"
+	for _, quote := range []string{keys.CtrlV, keys.CtrlQ} {
+		var out bytes.Buffer
+		p := &resizePilot{}
+		p.Width, p.Text = 80, []string{input, keys.Home, quote, keys.CtrlW, keys.Enter}
+		p.OnGetKey = func(pilot *auto.Pilot) error {
+			switch pilot.Text[0] {
+			case keys.CtrlW:
+				out.Reset()
+				p.resize(5, 24)
+			case keys.Enter:
+				got := StripANSI(out.String())
+				if strings.Contains(got, input) || !strings.Contains(got, "^W01") {
+					t.Errorf("quoted insert painted at the old width: %q", out.String())
+				}
+			}
+			return nil
+		}
+		ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+		got, err := ed.ReadLine(t.Context(), "user > ")
+		ed.Close()
+		if err != nil || got != keys.CtrlW+input {
+			t.Fatalf("got %q, err=%v", got, err)
+		}
+	}
+}

@@ -32,6 +32,8 @@ type promptTTY struct {
 	clipped   bool
 	buffer    *readline.Buffer
 	inCommand bool
+	quoted    *quotedKey
+	repaint   bool
 
 	mu            sync.Mutex
 	waiting       bool
@@ -40,10 +42,15 @@ type promptTTY struct {
 	resize        func(int, int)
 }
 
+type quotedKey struct {
+	key string
+	err error
+}
+
 func readWithPrompt(ctx context.Context, ed *readline.Editor, prompt string) (string, error) {
 	ed.Init() // Resolve the default TTY and install readline's own render hooks.
 	term := &promptTTY{Tty: ed.Tty, prompt: prompt, columns: int(readline.GetStringWidth(StripANSI(prompt)))}
-	writer, render, after := ed.PromptWriter, ed.OnAfterRender, ed.AfterCommand
+	out, writer, render, after := ed.Out, ed.PromptWriter, ed.OnAfterRender, ed.AfterCommand
 	ed.Tty, ed.PromptWriter = term, term.writePrompt
 	ed.OnAfterRender = func(b *readline.Buffer, available int) {
 		// The initial empty line is drawn before the first GetKey.
@@ -56,12 +63,15 @@ func readWithPrompt(ctx context.Context, ed *readline.Editor, prompt string) (st
 	ed.AfterCommand = func(b *readline.Buffer) {
 		term.buffer = b
 		term.inCommand = false
+		if term.repaint {
+			b.Out = out
+		}
 		if after != nil {
 			after(b)
 		}
 	}
 	defer func() {
-		ed.Tty, ed.PromptWriter = term.Tty, writer
+		ed.Out, ed.Tty, ed.PromptWriter = out, term.Tty, writer
 		ed.OnAfterRender, ed.AfterCommand = render, after
 	}()
 	return ed.ReadLine(ctx)
@@ -154,9 +164,12 @@ func (t *promptTTY) Open(resize func(int, int)) error {
 }
 
 func (t *promptTTY) GetKey() (string, error) {
-	// Quoted insert and incremental search read more keys while holding
-	// readline's command lock. Defer any resize until that command returns.
 	if t.inCommand {
+		if q := t.quoted; q != nil {
+			t.quoted = nil
+			return q.key, q.err
+		}
+		// Incremental search still owns readline's command lock.
 		return t.Tty.GetKey()
 	}
 	t.mu.Lock()
@@ -165,17 +178,31 @@ func (t *promptTTY) GetKey() (string, error) {
 	t.mu.Unlock()
 
 	key, err := t.Tty.GetKey()
+	// A quoted insert consumes exactly one more key. Wait for it here
+	// while resize can still repaint the original line without deadlock.
+	if err == nil && (key == keys.CtrlV || key == keys.CtrlQ) {
+		t.quoted = &quotedKey{}
+		t.quoted.key, t.quoted.err = t.Tty.GetKey()
+	}
 	t.mu.Lock()
 	t.waiting = false
 	t.mu.Unlock()
 
-	// ForwardChar drops at most two cells when scrolling, and SwapChar
-	// drops just one. Bring the entire next cell into view before either
-	// command writes directly to the terminal.
-	b := t.buffer
-	if b != nil && (key == keys.Right || key == keys.CtrlF || key == keys.CtrlT) &&
-		b.Cursor < len(b.Buffer) && b.GetWidthBetween(b.ViewStart, b.Cursor+1) > b.ViewWidth() {
-		b.RepaintAfterPrompt()
+	if b := t.buffer; b != nil && err == nil {
+		switch key {
+		case keys.Right, keys.CtrlF:
+			// ForwardChar drops at most two cells. Bring the entire next
+			// cell into view before the command writes directly.
+			if b.Cursor < len(b.Buffer) && b.GetWidthBetween(b.ViewStart, b.Cursor+1) > b.ViewWidth() {
+				b.RepaintAfterPrompt()
+			}
+		case keys.Up, keys.Down, keys.CtrlP, keys.CtrlN, keys.CtrlT:
+			// History always prints at least the last cell. Transposing can
+			// also expand a tab past the edge. Run the edit off-screen and
+			// let redraw fit its result before the first visible paint.
+			t.repaint = true
+			b.Out = bufio.NewWriter(io.Discard)
+		}
 	}
 	t.inCommand = true
 	return key, err
@@ -229,10 +256,14 @@ func (t *promptTTY) redraw() {
 		t.width, t.pendingWidth = t.pendingWidth, 0
 	}
 	need, changed := t.fitCells()
+	repaint := t.repaint
+	t.repaint = false
 	if !resized {
-		// Edits such as transposing a tab can change the visible span
-		// without changing either the widest cell or its clipping.
-		if !changed && need == t.minWidth && b.GetWidthBetween(b.ViewStart, b.Cursor) <= b.ViewWidth() {
+		if !changed && need == t.minWidth {
+			if repaint || b.GetWidthBetween(b.ViewStart, b.Cursor) > b.ViewWidth() {
+				b.RepaintAfterPrompt()
+				b.Out.Flush()
+			}
 			return
 		}
 		t.clearPrompt(t.width)
