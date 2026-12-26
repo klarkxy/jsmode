@@ -135,7 +135,7 @@ func (w *window) measure(c *client, task workload, phase, session string, trial 
 	return s, nil
 }
 
-func trial(ctx context.Context, bin string, rows, rep, index int, task workload, profile bool) (samples []Sample, err error) {
+func trial(ctx context.Context, bin *measuredBinary, rows, rep, index int, task workload, profile bool) (samples []Sample, err error) {
 	dir, err := os.MkdirTemp("", "doro-timings-*")
 	if err != nil {
 		return nil, err

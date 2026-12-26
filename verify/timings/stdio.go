@@ -60,11 +60,14 @@ func removeLog(path string) error {
 
 // One isolated process per cold start or archive restart. Only the fixture
 // directory is mounted. Never inherit a user's DORO_DEBUG_LOG, keys or config.
-func withServer(ctx context.Context, bin, dir string, profile bool, run func(*client) error) (err error) {
+func withServer(ctx context.Context, bin *measuredBinary, dir string, profile bool, run func(*client) error) (err error) {
+	if err := bin.check(); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	work := filepath.Join(dir, "work")
-	cmd := exec.CommandContext(ctx, bin, "mcp", "--preset", "coding", "--confine-workdir",
+	cmd := exec.CommandContext(ctx, bin.path, "mcp", "--preset", "coding", "--confine-workdir",
 		"--workdir", ".", "--archive-dir", filepath.Join(dir, "archive"))
 	cmd.Dir = work
 	cmd.Env = []string{"HOME=" + dir, "USERPROFILE=" + dir, "APPDATA=" + dir, "XDG_CONFIG_HOME=" + dir,
@@ -94,6 +97,9 @@ func withServer(ctx context.Context, bin, dir string, profile bool, run func(*cl
 	c := &client{in: in, out: bufio.NewReader(out), calls: make(map[string]*Call)}
 	err = c.initialize()
 	c.startupUS = now().Sub(start).Microseconds()
+	if err == nil {
+		err = bin.check()
+	}
 	if err == nil {
 		err = run(c)
 	}
