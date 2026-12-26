@@ -661,7 +661,10 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 		turnID:    turnID,
 	}
 	evalCtx := withFloorToken(turnCtx, tok)
-	hostBaseCtx := withFloorToken(execCtx, tok)
+	// The transport releases execCtx as soon as it sends the response. Keep
+	// its values for saved Promises. The engine enforces the original deadline,
+	// explicit turn interruption and VM closure independently of that release.
+	hostBaseCtx := withFloorToken(context.WithoutCancel(execCtx), tok)
 
 	var (
 		turnSeq      int64

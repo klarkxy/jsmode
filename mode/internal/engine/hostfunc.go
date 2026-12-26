@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/dop251/goja"
 )
@@ -221,6 +222,35 @@ func IsBackgroundHostCall(ctx context.Context) bool {
 	return v
 }
 
+// A saved Promise can outlive the request that started it. Keep the decorated
+// parent and the original absolute deadline, releasing the timer in cleanup.
+func (s *evalScope) newCallContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if s != nil {
+		if deadline, ok := s.ctx.Deadline(); ok {
+			return context.WithDeadline(parent, deadline)
+		}
+	}
+	return context.WithCancel(parent)
+}
+
+// Check on the loop, immediately before settlement. The host deadline timer
+// may fire before the eval watcher gets scheduled. In that case an active
+// turn must be interrupted, not resumed via a catchable rejection. After a
+// normal response, a saved Promise still receives the call's result or error.
+func (s *evalScope) canSettleHostCall() bool {
+	if s == nil {
+		return true
+	}
+	if s.aborted.Load() {
+		return false
+	}
+	if s.outcomeSent.Load() {
+		return true
+	}
+	deadline, timed := s.ctx.Deadline()
+	return s.ctx.Err() == nil && (!timed || time.Now().Before(deadline))
+}
+
 func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
 	var (
 		parent     context.Context
@@ -252,7 +282,7 @@ func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
 	if parent == nil {
 		parent = context.Background()
 	}
-	callCtx, cancel := context.WithCancel(parent)
+	callCtx, cancel := ownerScope.newCallContext(parent)
 	if isBg {
 		callCtx = context.WithValue(callCtx, bgHostCallKey{}, true)
 	}
@@ -400,10 +430,9 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 				return
 			}
 			wrapped := func(vm *goja.Runtime) {
-				if ownerScope != nil && ownerScope.aborted.Load() {
-					return
+				if ownerScope.canSettleHostCall() {
+					fn(vm)
 				}
-				fn(vm)
 			}
 			if ownerSeq > 0 {
 				r.loop.RunWithScope(ownerSeq, wrapped)

@@ -134,11 +134,9 @@ type EvalOptions struct {
 	// positive EventLoop scope ID used to tag ConsoleEntry.Scope for this call.
 	OnLogScopeStart func(scopeID int64)
 
-	// HostBaseCtx optionally overrides the parent context used for async HostFunc calls
-	// launched during this turn (defaulting to the eval ctx). When set to a context that
-	// outlives a turn's cancel handle on normal completion, background async HostFunc calls
-	// launched by a no-timeout turn survive normal completion while still being canceled
-	// immediately if this turn is interrupted, timed out, or closed.
+	// HostBaseCtx optionally supplies a parent independent of request cleanup.
+	// Host calls retain the eval deadline and are canceled on interrupt or close,
+	// even when their parent outlives successful foreground completion.
 	HostBaseCtx context.Context
 }
 
