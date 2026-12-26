@@ -30,6 +30,7 @@ type MCPConfigFile struct {
 	ModulesDir     string             `json:"modules_dir,omitempty"`
 	MCPServers     []string           `json:"mcp_servers,omitempty"`
 	CLI            []CLIDeclaration   `json:"cli,omitempty"`
+	MCPHints       []MCPHint          `json:"mcp_hints,omitempty"`
 	TrustMode      *bool              `json:"trust_mode,omitempty"`
 	Timeout        *string            `json:"timeout,omitempty"`
 	MaxResultBytes *int               `json:"max_result_bytes,omitempty"`
@@ -92,6 +93,7 @@ type ResolvedMCPConfig struct {
 	ModulesDir       string
 	MCPServers       []string
 	CLI              []CLIDeclaration
+	MCPHints         []MCPHint
 	TrustMode        *bool
 	Timeout          *time.Duration
 	MaxResultBytes   *int
@@ -176,10 +178,17 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 			break
 		}
 	}
-	if isWSConfig {
+	// The final workspace might come from user config after this parse.
+	// Never treat a project settings file as a trusted annotation source.
+	if isWSConfig || strings.EqualFold(filepath.Base(absPath), ".doro.json") || strings.EqualFold(filepath.Base(resolvedAbsPath), ".doro.json") {
+		if len(file.MCPHints) > 0 {
+			return ResolvedMCPConfig{}, errors.New("mcp_hints require explicit host configuration outside workspace .doro.json")
+		}
 		if len(file.CLI) > 0 {
 			return ResolvedMCPConfig{}, fmt.Errorf("CLI discovery requires explicit host configuration outside workspace .doro.json")
 		}
+	}
+	if isWSConfig {
 		if file.Guardrails != nil && len(file.Guardrails.AllowedPaths) > 0 {
 			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: %w", cleanPath, ErrWorkspaceAllowlistNotAllowed)
 		}
@@ -197,6 +206,7 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 		return ResolvedMCPConfig{}, err
 	}
 	res.CLI = file.CLI
+	res.MCPHints = file.MCPHints
 	// presets
 	seenPresets := make(map[string]bool, len(file.Presets))
 	for i, p := range file.Presets {
@@ -533,6 +543,10 @@ func applyMCPConfigFile(cfg ResolvedMCPConfig, common *CommonFlags, pool *MCPPoo
 	}
 	if !visited["modules-dir"] && cfg.ModulesDir != "" {
 		common.ModulesDir = cfg.ModulesDir
+	}
+	// Do not reuse a file's metadata when a flag replaces the endpoints.
+	if !visited["mcp-hint"] && !visited["mcp-server"] {
+		common.MCPHints = slices.Clone(cfg.MCPHints)
 	}
 	if !visited["cli"] {
 		common.CLI = slices.Clone(cfg.CLI)

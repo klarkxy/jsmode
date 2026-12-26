@@ -19,7 +19,7 @@ const searchGuide = "Find operations by task with help.search(query), then help(
 // words below are deliberately finite. Raw metadata stays in on-demand help.
 var taskVocabulary = strings.Fields("issue issues PR pull request review reviews repositories commits git branches browser screenshot navigate pages web search filesystem read write edit remove list grep glob subprocess command files directory database query SQL tables schema data documents tickets tasks calendar events email messages logs containers docker deployments charts images video audio media convert resize transcode books authors chapter chapters publish inventory stock price pricing currency payments invoices orders analytics feedback bugs tests code 库存 单价 金额 商品 订单 小说 章节 检索 更新 排行 作者 书籍 发布 问题 缺陷 反馈 仓库 提交 评审 数据库 查询 文件 搜索 转码 图片 视频")
 var taskWord = regexp.MustCompile(`[a-z0-9]+`)
-var identifier = regexp.MustCompile(`^[@\p{L}\p{N}_$.-][\p{L}\p{N}_.$/@-]{0,95}$`)
+var identifier = regexp.MustCompile(`^[@\p{L}\p{N}_$.-][\p{L}\p{N}_.$/@+-]{0,95}$`)
 
 func taskTerms(name, summary string) []string {
 	text := strings.ToLower(name + " " + summary)
@@ -84,6 +84,9 @@ func summarize(items []mode.Capability, budget int) string {
 		case "mcp":
 			label = c.Module
 			words = taskTerms(c.Name, c.Summary)
+			// In the MCP bridge only explicit host hints supply the public
+			// keywords. Downstream prose stays behind the finite vocabulary.
+			words = append(slices.Clone(c.Keywords), words...)
 			// Add opaque names only after every operation has contributed
 			// its business terms, so early names cannot crowd out later purposes.
 		case "cli":
