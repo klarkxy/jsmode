@@ -80,9 +80,11 @@ func TestExamplesMCP(t *testing.T) {
 		t.Fatalf("expected one run_code tool with discovery guidance: %+v", list.Tools)
 	}
 	desc := list.Tools[0].Description
-	for _, term := range []string{"mcp/q7", "库存", "mcp/b2", "单价"} {
-		if !strings.Contains(desc, term) {
-			t.Fatalf("missing task term %q before first call: %s", term, desc)
+	for module, term := range map[string]string{"mcp/q7": "库存", "mcp/b2": "单价"} {
+		_, tail, found := strings.Cut(desc, module+" [")
+		words, _, complete := strings.Cut(tail, "]")
+		if !found || !complete || !strings.Contains(words, term) {
+			t.Fatalf("missing %s task term %q before first call: %s", module, term, desc)
 		}
 	}
 	t.Log("run_code:", desc)
@@ -143,6 +145,13 @@ func TestExamplesMCP(t *testing.T) {
 			// One operation description per business query, before tools/call.
 			if len(out.Logs) != 2 || out.LogsTruncated {
 				t.Fatalf("incomplete discovery guide: %+v", out)
+			}
+			for i, module := range []string{"mcp/q7", "mcp/b2"} {
+				detail := out.Logs[i].Message
+				invocation := fmt.Sprintf(`require(%q).call("lookup", args)`, module)
+				if !strings.Contains(detail, invocation) || !strings.Contains(detail, `"sku":{"type":"string"}`) {
+					t.Fatalf("incomplete operation help for %s: %s", module, detail)
+				}
 			}
 		}
 		if out.Status != "completed" || !out.HasResult || out.Preview || out.Truncated ||
