@@ -1,0 +1,203 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/doro/mode/internal/modules"
+)
+
+func TestReloadCancelsOnlyCandidateTimers(t *testing.T) {
+	files := reloadFiles{"demo.js": `exports.handle = setInterval(() => {}, 60000)`}
+	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})
+	mustEval(t, r, `const old = require("demo"); globalThis.events = []`, nil)
+	files["demo.js"] = `
+		setImmediate(() => events.push("bad immediate"))
+		setInterval(() => events.push("bad interval"), 60000)
+		setTimeout(() => events.push("bad timeout"), 0)
+		sleep(60000).then(() => events.push("bad sleep"))
+		throw Error("reject")
+	`
+	result := mustEval(t, r, `
+		const caller = setInterval(() => {}, 60000)
+		setImmediate(() => events.push("before"))
+		try { require.reload("demo") } catch (e) { events.push(e.message) }
+		await new Promise(resolve => setImmediate(resolve))
+		events.join(",")
+	`, nil)
+	if result.Value != "reject,before" || r.loop.ActiveTimers() != 2 {
+		t.Fatalf("got %v and %d timers, want only the original and caller timers", result.Value, r.loop.ActiveTimers())
+	}
+	files["demo.js"] = `setImmediate(() => events.push("committed"))`
+	result = mustEval(t, r, `
+		require.reload("demo")
+		clearInterval(old.handle)
+		clearInterval(caller)
+		await new Promise(resolve => setImmediate(resolve))
+		events.join(",")
+	`, nil)
+	if result.Value != "reject,before,committed" || r.loop.ActiveTimers() != 0 {
+		t.Fatalf("unexpected successful reload callbacks: %v, active=%d", result.Value, r.loop.ActiveTimers())
+	}
+}
+
+func TestReloadRepeatedFailuresDiscardDependencyTimers(t *testing.T) {
+	files := reloadFiles{
+		"demo.js": `exports.version = 1`,
+		"dep.js": `
+			exports.handle = setInterval(() => {}, 60000)
+			setImmediate(() => events.push("dependency"))
+		`,
+	}
+	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})
+	mustEval(t, r, `const old = require("demo"); globalThis.events = []`, nil)
+	files["demo.js"] = `require("./dep"); throw Error("rollback")`
+	got := mustEval(t, r, `
+		for (let i = 0; i < 5; i++) {
+			const message = await Promise.resolve("demo").then(require.reload).catch(e => e.message)
+			if (message !== "rollback") throw Error("unexpected outcome")
+		}
+		await new Promise(resolve => setImmediate(resolve))
+		require("demo") === old && require.list().length === 1 && events.length === 0
+	`, nil)
+	if got.Value != true || r.loop.ActiveTimers() != 0 {
+		t.Fatalf("failed attempts left dependency work: result=%v timers=%d", got.Value, r.loop.ActiveTimers())
+	}
+	files["demo.js"] = `module.exports = require("./dep")`
+	got = mustEval(t, r, `
+		clearInterval(require.reload("demo").handle)
+		await new Promise(resolve => setImmediate(resolve))
+		events.join(",")
+	`, nil)
+	if got.Value != "dependency" || r.loop.ActiveTimers() != 0 {
+		t.Fatalf("unexpected committed dependency work: result=%v timers=%d", got.Value, r.loop.ActiveTimers())
+	}
+}
+
+func TestReloadCancelsPendingAndQueuedHostCalls(t *testing.T) {
+	files := reloadFiles{"demo.js": "exports.version = 1"}
+	reg := modules.NewStaticRegistry(files)
+	started, stopped := make(chan struct{}), make(chan struct{})
+	fast := make(chan context.Context, 1)
+	var effects atomic.Int32
+	if err := reg.RegisterNative("probe", map[string]any{
+		"pending": NewFunc("pending", func(ctx context.Context, _ []any) (any, error) {
+			close(started)
+			<-ctx.Done()
+			close(stopped)
+			return nil, ctx.Err()
+		}),
+		"fast": NewFunc("fast", func(ctx context.Context, _ []any) (any, error) {
+			fast <- ctx
+			return 42, nil
+		}),
+		"barrier": NewSyncFunc("barrier", func(ctx context.Context, _ []any) (any, error) {
+			ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			// The handler context closes after its result is queued for settlement.
+			// Wait inside the initializer so rollback deterministically wins that race.
+			select {
+			case <-started:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			select {
+			case done := <-fast:
+				select {
+				case <-done.Done():
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return effects.Add(1), nil
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := reloadRuntime(t, reg, modules.Limits{})
+	mustEval(t, r, `const old = require("demo"); globalThis.settled = 0`, nil)
+	files["demo.js"] = `
+		const probe = require("probe")
+		probe.pending().catch(() => settled++)
+		probe.fast().then(() => settled++)
+		probe.barrier()
+		throw Error("after calls")
+	`
+	expectReloadError(t, r, `require.reload("demo")`, "after calls")
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight handler did not receive cancellation")
+	}
+	got := mustEval(t, r, `
+		await new Promise(resolve => setImmediate(resolve))
+		require("demo") === old && settled === 0 && !require.list().includes("probe")
+	`, nil)
+	if got.Value != true || effects.Load() != 1 {
+		t.Fatalf("unexpected settlement, cache or side effect: %v, calls=%d", got.Value, effects.Load())
+	}
+	files["demo.js"] = `exports.result = require("probe").fast()`
+	if got := mustEval(t, r, `await require.reload("demo").result`, nil); got.Value != int64(42) {
+		t.Fatalf("successful candidate lost async result: %v", got.Value)
+	}
+}
+
+func TestReloadInterruptKeepsOldModule(t *testing.T) {
+	files := reloadFiles{"demo.js": "exports.version = 1"}
+	reg := modules.NewStaticRegistry(files)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := reg.RegisterNative("stop", map[string]any{
+		"now": NewSyncFunc("now", func(context.Context, []any) (any, error) {
+			cancel()
+			return nil, nil
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := reloadRuntime(t, reg, modules.Limits{})
+	mustEval(t, r, `const old = require("demo")`, nil)
+	files["demo.js"] = `setInterval(() => {}, 60000); require("stop").now(); while (true) {}`
+	_, err := r.Eval(ctx, `require.reload("demo")`, nil)
+	var ev *EvalError
+	if !errors.As(err, &ev) || ev.Kind != ErrKindInterrupted || ev.Stuck {
+		t.Fatalf("expected recoverable interrupt, got %v", err)
+	}
+	files["demo.js"] = "exports.version = 2"
+	got := mustEval(t, r, `old === require("demo") && require.reload("demo").version === 2`, nil)
+	if got.Value != true || r.loop.ActiveTimers() != 0 {
+		t.Fatalf("interruption left a candidate behind: %v, timers=%d", got.Value, r.loop.ActiveTimers())
+	}
+}
+
+func TestReloadStackLocationsAcrossVersions(t *testing.T) {
+	files := reloadFiles{"demo.js": "exports.fail = () => {\n\n\nthrow Error('old')\n}"}
+	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})
+	mustEval(t, r, `const old = require("demo")`, nil)
+	files["demo.js"] = `exports.version = 2`
+	mustEval(t, r, `require.reload("demo")`, nil)
+	files["demo.js"] = "require('./other')"
+	files["other.js"] = "\n\nthrow Error('other')"
+	for _, tc := range []struct {
+		code, name string
+		line       int
+	}{
+		{`require.reload("demo")`, "other", 3},
+		{`old.fail()`, "demo", 4},
+	} {
+		_, err := r.Eval(t.Context(), tc.code, nil)
+		var ev *EvalError
+		if !errors.As(err, &ev) || ev.Filename != fmt.Sprintf("/node_modules/%s.js", tc.name) || ev.Line != tc.line {
+			t.Fatalf("wrong location for %s: %+v", tc.code, err)
+		}
+	}
+	if _, ok := r.turnLines.Load("/node_modules/other.js"); ok {
+		t.Fatal("discarded dependency retained in the line table")
+	}
+}

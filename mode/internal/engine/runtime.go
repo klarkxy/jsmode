@@ -1701,18 +1701,26 @@ func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *Eval
 	return ev
 }
 
+func (r *Runtime) sourceLine(filename string, line int) int {
+	// CommonJS files use absolute virtual IDs. Only subtract the wrapper
+	// header: old closures and failed candidates can share the same filename
+	// with differently sized sources. No per-revision line table is needed.
+	if strings.HasPrefix(filename, "/") {
+		return mapWrapperLine(line, 0)
+	}
+	if count, ok := r.turnLines.Load(filename); ok {
+		return mapWrapperLine(line, count.(int))
+	}
+	return line
+}
+
 func (r *Runtime) mapOneStackFrame(f goja.StackFrame) StackFrame {
 	pos := f.Position()
-	line := pos.Line
-	col := pos.Column
-	if lineCountAny, ok := r.turnLines.Load(pos.Filename); ok {
-		line = mapWrapperLine(line, lineCountAny.(int))
-	}
 	return StackFrame{
 		FuncName: f.FuncName(),
 		Filename: pos.Filename,
-		Line:     line,
-		Column:   col,
+		Line:     r.sourceLine(pos.Filename, pos.Line),
+		Column:   pos.Column,
 	}
 }
 
@@ -1776,9 +1784,7 @@ func (r *Runtime) parseJSStackString(stackStr string) []StackFrame {
 			continue
 		}
 		fname := strings.Join(parts[:len(parts)-2], ":")
-		if lineCountAny, ok := r.turnLines.Load(fname); ok {
-			ln = mapWrapperLine(ln, lineCountAny.(int))
-		}
+		ln = r.sourceLine(fname, ln)
 		frames = append(frames, StackFrame{
 			FuncName: funcName,
 			Filename: fname,
