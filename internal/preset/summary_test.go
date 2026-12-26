@@ -115,6 +115,17 @@ func TestSummaryReservesSmallerPriorityAfterOversizedOperation(t *testing.T) {
 	}
 }
 
+func TestSummaryTopicsAfterAllPriorities(t *testing.T) {
+	var groups []*taskGroup
+	for i := range 17 {
+		groups = append(groups, &taskGroup{label: fmt.Sprintf("mcp/s%d", i), priority: 1, words: []string{"inventory"}, pinned: []string{"lookup"}})
+	}
+	got := renderSummary(groups, SummaryBytes, false)
+	if len(got) > SummaryBytes || strings.Count(got, "topics [inventory]") != 1 || strings.Count(got, "lookup") != 17 {
+		t.Fatalf("overview after priority entries: %s", got)
+	}
+}
+
 func TestSummaryMultiplePriorities(t *testing.T) {
 	first := strings.Repeat("查", 60)
 	items := []mode.Capability{

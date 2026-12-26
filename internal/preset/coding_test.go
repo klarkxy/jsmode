@@ -56,6 +56,43 @@ func buildConfinedCodingSession(t *testing.T, workDirs ...string) (*mode.Session
 	})
 }
 
+func TestCodingBootstrapUsesOnlyPresetSources(t *testing.T) {
+	loader := mode.SourceLoaderFunc(func(p string) ([]byte, error) {
+		t.Errorf("unexpected local source probe: %s", p)
+		return nil, mode.ErrInvalidSpecifier
+	})
+	res, err := DefaultRegistry().Build(t.Context(), []string{CodingPresetName}, ApplyOptions{
+		WorkDir: t.TempDir(), TrustMode: true,
+	}, loader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Close()
+	sess, err := mode.New(mode.Options{Modules: res.Registry})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	if err := BootstrapCodingSession(t.Context(), sess); err != nil {
+		t.Fatal(err)
+	}
+	result, err := sess.Submit(t.Context(), mode.Request{Code: `
+		for (const name of ["$", "process"]) {
+			const source = require(name);
+			if (source !== require(name + "/index") || source !== require(name + "/index.js")) {
+				throw new Error("unexpected preset entry: " + name);
+			}
+			let denied = false;
+			try { require(name + "/local"); } catch { denied = true; }
+			if (!denied) throw new Error("unexpected local subpath: " + name);
+		}
+		typeof $ === "function" && typeof process.cwd === "function"
+	`})
+	if err != nil || result.Value != true {
+		t.Fatalf("preset module entry points: %+v, %v", result, err)
+	}
+}
+
 func TestCodingPresetRequiresTrustModeAndZeroModulesWithoutPreset(t *testing.T) {
 	reg := DefaultRegistry()
 

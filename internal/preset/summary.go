@@ -294,16 +294,20 @@ func renderSummary(ordered []*taskGroup, budget int, partial bool) string {
 	}
 	omitted := 0
 	overview := len(ordered) > 16
-	for i, g := range ordered {
-		reserved -= slots[i]
-		// Broad catalogs get a cross-source overview after all host pins.
-		if overview && g.priority <= 0 && left > len("topics []") {
+	addOverview := func() {
+		if overview && left > len("topics []") {
 			overview = false
 			topics, cut := summaryTopics(ordered, min(256, left-len("topics []")))
 			if topics != "" {
 				add("topics [" + topics + "]")
 			}
 			partial = partial || cut
+		}
+	}
+	for i, g := range ordered {
+		reserved -= slots[i]
+		if g.priority <= 0 {
+			addOverview()
 		}
 		if len(g.label) > left-reserved {
 			omitted++
@@ -317,6 +321,8 @@ func renderSummary(ordered []*taskGroup, budget int, partial bool) string {
 		partial = partial || cut
 		add(line)
 	}
+	// All sources may have a positive priority.
+	addOverview()
 	if len(lines) == 0 {
 		return strings.TrimSpace(prefix) + note(omitted) + ". " + guide
 	}
