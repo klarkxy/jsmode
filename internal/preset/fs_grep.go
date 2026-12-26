@@ -260,6 +260,22 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 			if w.guard.IsSensitiveForTraversal(full) {
 				continue
 			}
+			// Respect .gitignore rules (including nested .gitignore & negation) unless noIgnore is true.
+			if ignoreStack != nil && ignoreStack.IsIgnored(full, isDir) {
+				continue
+			}
+
+			if !isDir && globFilter != nil {
+				rel, relErr := filepath.Rel(absTarget, full)
+				if relErr != nil {
+					p.ioError = true
+					continue
+				}
+				if !globFilter.Match(filepath.ToSlash(rel)) {
+					continue
+				}
+			}
+
 			allowed, guardErr := w.guard.checkEntry(full, d)
 			if guardErr != nil {
 				p.ioError = true
@@ -279,11 +295,6 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 				}
 			}
 
-			// Respect .gitignore rules (including nested .gitignore & negation) unless noIgnore is true.
-			if ignoreStack != nil && ignoreStack.IsIgnored(full, isDir) {
-				continue
-			}
-
 			if isDir {
 				// Never descend into symlink/junction directories (matches filepath.WalkDir).
 				if isLink {
@@ -293,17 +304,6 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 					return err
 				}
 				continue
-			}
-
-			if globFilter != nil {
-				rel, relErr := filepath.Rel(absTarget, full)
-				if relErr != nil {
-					p.ioError = true
-					continue
-				}
-				if !globFilter.Match(filepath.ToSlash(rel)) {
-					continue
-				}
 			}
 
 			if err := scanFile(full, w.guard.displayPath(full, activeCWD)); err != nil {
@@ -388,6 +388,9 @@ func (p *grepPage) buildResult() any {
 	if reason != "" {
 		res["truncatedReason"] = reason
 	}
+	if p.ioError {
+		res["ioError"] = true
+	}
 	if p.textClipped {
 		res["textTruncated"] = true
 		if reason == "" {
@@ -402,6 +405,10 @@ func (p *grepPage) buildResult() any {
 	switch reason {
 	case "maxMatches", "maxOutput":
 		warning.Truncated = true
+		if p.ioError {
+			// Restoring access can insert earlier hits and invalidate every offset.
+			break
+		}
 		if reason == "maxOutput" && p.contextLines > 0 && p.grepMode == "content" {
 			// A partial hunk counts as an item. Changing context can also
 			// merge or split earlier hunks, invalidating every offset.
@@ -422,7 +429,7 @@ func (p *grepPage) buildResult() any {
 		warning.Hint += " Large files exceeded the per-file scan limit. Inspect them separately with fs.read."
 	}
 	if p.ioError {
-		warning.Hint += " Some files could not be read. Check access and retry."
+		warning.Hint += " Some files could not be read. Check access, restart at offset 0 and replace earlier pages."
 	}
 	warning.Hint = strings.TrimSpace(warning.Hint)
 	return mode.HostResult{Value: res, SourceWarning: warning}
@@ -513,12 +520,28 @@ func (p *grepPage) scanReader(ctx context.Context, buffers *grepBuffers, r io.Re
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
-	if readErr != nil {
+	// Stat is a hint. The file may have grown since it was opened. The
+	// limited reader synthesizes EOF at the cap, so probe the original
+	// source before committing this file's matches and page counters.
+	oversized := false
+	if readErr == nil && limited.N == 0 {
+		var extra [1]byte
+		n, probeErr := io.ReadFull(r, extra[:])
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		oversized = n != 0
+		if probeErr != nil && !errors.Is(probeErr, io.EOF) {
+			readErr = probeErr
+		}
+	}
+	if readErr != nil || oversized {
 		// As with a failed whole-file read, discard this file's partial
 		// results, including consumed offsets and output budgets.
 		clear(p.matches[len(before.matches):])
 		*p = before
-		p.ioError = true
+		p.ioError = p.ioError || readErr != nil
+		p.oversized = p.oversized || oversized
 		return nil
 	}
 	return err
