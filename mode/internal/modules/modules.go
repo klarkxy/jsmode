@@ -328,31 +328,80 @@ func (r *StaticRegistry) ListSourcePackages() []string {
 	if r == nil {
 		return nil
 	}
-	pl, ok := r.loader.(PackageLister)
-	if !ok {
+	return r.listSourcePackages(nil)
+}
+
+// A bounded loader supplies one synchronous probe for the entire listing.
+// prepare checks memory candidates first and returns the directory filter.
+type packageScanner interface {
+	ListPackagesWithProbe(prepare func(SourceLoader) func(string) bool) []string
+}
+
+// When available is non-nil, also collect native and memory packages for
+// ListAvailable. Both lists must agree on ownership before any directory I/O.
+func (r *StaticRegistry) listSourcePackages(available map[string]ModuleInfo) []string {
+	pl, _ := r.loader.(PackageLister)
+	if pl == nil && available == nil {
 		return nil
 	}
-	// Freeze ownership before directory I/O. A bounded loader can skip
-	// shadowed candidates before they consume a public listing slot.
+	scanner, bounded := pl.(packageScanner)
+	var candidates []string
+	var view *StaticRegistry
+	if bounded {
+		view = NewStaticRegistry(nil)
+	}
 	r.mu.RLock()
 	owned := make(map[string]bool, len(r.native))
-	for name := range r.native {
+	for name, m := range r.native {
 		owned[name] = true
+		if available != nil {
+			available[name] = ModuleInfo{Name: name, Kind: "native", Description: m.Description}
+		}
 	}
-	for path := range r.sources {
-		if name, ok := virtualPackageNameFromPath(path); ok {
+	for vp, src := range r.sources {
+		if bounded {
+			// Registrations replace immutable bytes. Only manifests need
+			// contents during resolution. Other files need just a hit.
+			if !strings.HasSuffix(vp, "/package.json") {
+				src = nil
+			}
+			view.sources[vp] = src
+		}
+		if name, ok := virtualPackageNameFromPath(vp); ok {
+			if available != nil && !owned[name] {
+				candidates = append(candidates, name)
+			}
 			owned[name] = true
 		}
 	}
 	r.mu.RUnlock()
+
+	verifyMemory := func(reg *StaticRegistry) {
+		for _, name := range candidates {
+			if reg.CanResolvePackage(name) {
+				available[name] = ModuleInfo{Name: name, Kind: "package"}
+			}
+		}
+	}
 	include := func(name string) bool { return !owned[name] && isValidPackageName(name) }
 	var raw []string
-	if filtered, ok := pl.(interface {
-		ListPackagesMatching(func(string) bool) []string
-	}); ok {
-		raw = filtered.ListPackagesMatching(include)
+	if bounded {
+		// Make budget exhaustion independent of map iteration order.
+		slices.Sort(candidates)
+		raw = scanner.ListPackagesWithProbe(func(probe SourceLoader) func(string) bool {
+			view.loader = probe
+			verifyMemory(view)
+			return func(name string) bool { return include(name) && view.CanResolvePackage(name) }
+		})
 	} else {
-		raw = pl.ListPackages()
+		verifyMemory(r)
+		if filtered, ok := pl.(interface {
+			ListPackagesMatching(func(string) bool) []string
+		}); ok {
+			raw = filtered.ListPackagesMatching(include)
+		} else if pl != nil {
+			raw = pl.ListPackages()
+		}
 	}
 	var names []string
 	for _, candidate := range raw {
@@ -376,50 +425,14 @@ func (r *StaticRegistry) CanResolvePackage(name string) bool {
 
 // ListAvailable returns the sorted list of all loadable native modules and virtual
 // packages registered in this registry (never exposing host OS filesystem paths).
-// Note: PackageLister implementations should be non-blocking and in-memory.
+// Directory scans may omit packages when their discovery budget is exhausted.
 func (r *StaticRegistry) ListAvailable() []ModuleInfo {
 	if r == nil {
 		return nil
 	}
 	seen := make(map[string]ModuleInfo)
-	var candidatePkgs []string
-
-	r.mu.RLock()
-	for name := range r.native {
-		seen[name] = ModuleInfo{
-			Name:        name,
-			Kind:        "native",
-			Description: r.native[name].Description,
-		}
-	}
-	pkgSet := make(map[string]struct{})
-	for vp := range r.sources {
-		if pkg, ok := virtualPackageNameFromPath(vp); ok {
-			if _, exists := seen[pkg]; !exists {
-				pkgSet[pkg] = struct{}{}
-			}
-		}
-	}
-	for pkg := range pkgSet {
-		candidatePkgs = append(candidatePkgs, pkg)
-	}
-	r.mu.RUnlock()
-
-	// Verify each in-memory candidate package actually resolves via CommonJS rules
-	// (avoiding advertising .txt-only, ESM-only, or broken-exports packages).
-	for _, pkg := range candidatePkgs {
-		if r.CanResolvePackage(pkg) {
-			seen[pkg] = ModuleInfo{
-				Name: pkg,
-				Kind: "package",
-			}
-		}
-	}
-
-	for _, pkg := range r.ListSourcePackages() {
-		if _, exists := seen[pkg]; !exists {
-			seen[pkg] = ModuleInfo{Name: pkg, Kind: "package"}
-		}
+	for _, name := range r.listSourcePackages(seen) {
+		seen[name] = ModuleInfo{Name: name, Kind: "package"}
 	}
 
 	out := make([]ModuleInfo, 0, len(seen))

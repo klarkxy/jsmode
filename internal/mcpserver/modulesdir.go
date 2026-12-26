@@ -44,12 +44,30 @@ func (l *dirSourceLoader) ListPackages() []string {
 }
 
 func (l *dirSourceLoader) ListPackagesMatching(include func(string) bool) []string {
+	return l.ListPackagesWithProbe(func(probe mode.SourceLoader) func(string) bool {
+		reg := mode.NewStaticRegistry(probe)
+		return func(name string) bool {
+			return (include == nil || include(name)) && reg.CanResolvePackage(name)
+		}
+	})
+}
+
+// ListPackagesWithProbe binds memory and directory candidates to one root
+// and budget. The probe is only valid for the duration of the scan.
+func (l *dirSourceLoader) ListPackagesWithProbe(prepare func(mode.SourceLoader) func(string) bool) []string {
 	root, err := l.openRoot()
 	if err != nil {
+		// Fully in-memory resolutions can still succeed. A disk lookup
+		// must fail closed just as it would during an explicit require.
+		prepare(mode.SourceLoaderFunc(func(p string) ([]byte, error) {
+			return nil, deniedModuleRead(p)
+		}))
 		return nil
 	}
 	defer root.Close()
-	return l.listPackages(root, include)
+	budget := &moduleScanBudget{entries: maxModuleEntries, probes: maxModuleProbes, manifestBytes: maxManifestBytes}
+	accept := prepare(l.probeLoader(root, budget))
+	return l.listPackages(root, budget, accept)
 }
 
 func (m *ModuleMount) currentRoot() os.FileInfo {
@@ -61,15 +79,15 @@ func (m *ModuleMount) currentRoot() os.FileInfo {
 }
 
 // A single candidate can make many probes through nested package mains.
-func (l *dirSourceLoader) probeRegistry(root *os.Root, budget *moduleScanBudget) *mode.StaticRegistry {
-	return mode.NewStaticRegistry(mode.SourceLoaderFunc(func(p string) ([]byte, error) {
+func (l *dirSourceLoader) probeLoader(root *os.Root, budget *moduleScanBudget) mode.SourceLoader {
+	return mode.SourceLoaderFunc(func(p string) ([]byte, error) {
 		if budget.probes == 0 {
 			return nil, mode.ErrModuleLimitExceeded
 		}
 		budget.probes--
 		src, _, err := l.load(root, p, budget)
 		return src, err
-	}))
+	})
 }
 
 func (l *dirSourceLoader) readModuleDir(root *os.Root, name string, budget *moduleScanBudget) []fs.DirEntry {
@@ -97,9 +115,7 @@ func (l *dirSourceLoader) readModuleDir(root *os.Root, name string, budget *modu
 	return entries
 }
 
-func (l *dirSourceLoader) listPackages(root *os.Root, include func(string) bool) []string {
-	budget := &moduleScanBudget{entries: maxModuleEntries, probes: maxModuleProbes, manifestBytes: maxManifestBytes}
-	reg := l.probeRegistry(root, budget)
+func (l *dirSourceLoader) listPackages(root *os.Root, budget *moduleScanBudget, accept func(string) bool) []string {
 	seen := make(map[string]struct{})
 	var names []string
 	done := func() bool {
@@ -137,7 +153,7 @@ func (l *dirSourceLoader) listPackages(root *os.Root, include func(string) bool)
 			return
 		}
 		seen[spec] = struct{}{}
-		if (include == nil || include(spec)) && reg.CanResolvePackage(spec) {
+		if accept(spec) {
 			names = append(names, spec)
 		}
 	}
