@@ -1,6 +1,10 @@
 package engine
 
-import "github.com/dop251/goja"
+import (
+	"reflect"
+
+	"github.com/dop251/goja"
+)
 
 // guardReaction wraps a bootstrap JS closure, never a user-supplied object.
 // goja drains a whole batch of Promise jobs together. An interrupt escaping
@@ -62,4 +66,100 @@ func (l *EventLoop) consumeReactionInterrupt() bool {
 	l.releaseScopeInterruptsLocked(scope)
 	l.vm.ClearInterrupt()
 	return true
+}
+
+// The async tracker temporarily switches from the settling job's scope to
+// the subscriber. Called on the event loop while that reaction is running.
+func (l *EventLoop) inForeignBatch() bool {
+	n := len(l.asyncStack)
+	return n > 0 && l.asyncStack[n-1].prevExec.id != l.execScope.id
+}
+
+// makeAwaitGuard supplies the operations used by guardAwait and for-await
+// iterators. A saved async function can run in later turns, so look up its
+// scope at each await instead of capturing the turn that defined it.
+func (r *Runtime) makeAwaitGuard(vm *goja.Runtime) goja.Value {
+	guard := vm.ToValue(func(c goja.FunctionCall) goja.Value {
+		return r.gateAwait(vm, c.Argument(0), c.Argument(1).ToBoolean())
+	}).ToObject(vm)
+	resume := vm.ToValue(func(c goja.FunctionCall) goja.Value {
+		if r.loop.currentScopeCanceled() {
+			return goja.Undefined()
+		}
+		value := c.Argument(0)
+		return vm.ToValue(func(goja.FunctionCall) goja.Value { return value })
+	})
+	iter := vm.ToValue(func(c goja.FunctionCall) goja.Value {
+		src := c.Argument(0)
+		if r.wrapAsyncIterFn == nil {
+			return src
+		}
+		wrapped, err := r.wrapAsyncIterFn(goja.Undefined(), src, guard)
+		if err != nil {
+			return src
+		}
+		return wrapped
+	})
+	_ = guard.DefineDataProperty("resume", resume, goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
+	_ = guard.DefineDataProperty("iter", iter, goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
+	return guard
+}
+
+func isFulfilledPromise(v goja.Value) bool {
+	return v.ExportType() == reflect.TypeFor[*goja.Promise]() &&
+		v.Export().(*goja.Promise).State() == goja.PromiseStateFulfilled
+}
+
+func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool) goja.Value {
+	if r.loop.currentScopeCanceled() {
+		return r.loop.pendingPromise()
+	}
+	id := r.loop.CurrentExecScope()
+	scope := r.getScope(id)
+	if scope == nil || scope.outcomeSent.Load() || r.promiseResolve == nil || r.promiseThen == nil || r.promiseCtor == nil {
+		return arg
+	}
+	// Explicit awaits recheck cancellation on resume, so ready values
+	// need no extra reaction. Rejections and implicit iterator awaits
+	// must stay gated because they can bypass the resume check.
+	inline := checksResume && !r.loop.inForeignBatch()
+	if inline {
+		// Let goja read the original promise's constructor just once.
+		if _, ok := arg.(*goja.Object); !ok || isFulfilledPromise(arg) {
+			return arg
+		}
+	}
+	src, err := r.promiseResolve(r.promiseCtor, arg)
+	if err != nil {
+		panic(err) // preserve the original JS exception or VM interrupt
+	}
+	if inline && isFulfilledPromise(src) {
+		// A plain object's then getter has already been read by resolve.
+		return src
+	}
+	gated, resolve, reject := vm.NewPromise()
+	onValue := func(settle func(any) error) goja.Value {
+		return vm.ToValue(func(c goja.FunctionCall) goja.Value {
+			if r.loop.currentScopeCanceled() {
+				return goja.Undefined()
+			}
+			value := c.Argument(0)
+			// Settling the gate runs the native async continuation. Let
+			// another turn finish draining its batch before this can interrupt.
+			if r.loop.inForeignBatch() {
+				r.loop.RunWithScope(id, func(*goja.Runtime) {
+					if !r.loop.currentScopeCanceled() {
+						_ = settle(value)
+					}
+				})
+			} else {
+				r.loop.WithScopeOnLoop(id, func() { _ = settle(value) })
+			}
+			return goja.Undefined()
+		})
+	}
+	if _, err := r.promiseThen(src, onValue(resolve), onValue(reject)); err != nil {
+		panic(err)
+	}
+	return vm.ToValue(gated)
 }

@@ -16,6 +16,8 @@ import (
 const (
 	wrapperHeader = "(async function(inputs,__doro_def,__doro_var,__doro_no_result,__doro_await){\n"
 	wrapperFooter = "\n})"
+	// An AST-only name cannot collide with a parameter in a nested function.
+	awaitGuardName = "<doro:await>"
 )
 
 // RewrittenProgram holds the compiled goja Program and metadata for line mapping.
@@ -172,6 +174,7 @@ func needsPreRewriteValidation(stmts []ast.Statement) bool {
 }
 
 func rewriteTopLevel(fnLit *ast.FunctionLiteral) {
+	fnLit.ParameterList.List[4].Target.(*ast.Identifier).Name = awaitGuardName
 	body := fnLit.Body.List
 
 	// Determine the last meaningful (non-empty) statement index in the original body.
@@ -217,7 +220,7 @@ func rewriteTopLevel(fnLit *ast.FunctionLiteral) {
 		stmt := body[i]
 		// Handle bare top-level return (and bare returns inside top-level control-flow blocks).
 		rewriteBareReturns(stmt)
-		// Guard top-level await expressions so an interrupted turn cannot resume later as a zombie.
+		// Guard await expressions before moving declarations into window slots.
 		rewriteStmtAwaits(stmt)
 
 		switch s := stmt.(type) {
@@ -486,10 +489,9 @@ func rewriteBareReturns(stmt ast.Statement) {
 	}
 }
 
-// rewriteStmtAwaits wraps every top-level `await expr` inside the async turn wrapper
-// (excluding nested functions/arrows/methods) into `await __doro_await(expr)` so that
-// if a turn is soft-interrupted, late settlement of an awaited Promise cannot resume
-// the dead turn's continuation in a subsequent turn.
+// goja resumes await directly, bypassing Promise.prototype.then. Route
+// awaits in turn code (including async subscribers) through the same gate.
+// The gate looks up the executing scope, not the function's defining turn.
 func rewriteStmtAwaits(stmt ast.Statement) {
 	if stmt == nil {
 		return
@@ -513,6 +515,8 @@ func rewriteStmtAwaits(stmt ast.Statement) {
 		for _, b := range s.List {
 			rewriteBindingAwaits(b)
 		}
+	case *ast.FunctionDeclaration:
+		rewriteFunctionAwaits(s.Function.ParameterList, s.Function.Body)
 	case *ast.ClassDeclaration:
 		if s.Class != nil {
 			rewriteClassAwaits(s.Class)
@@ -556,7 +560,7 @@ func rewriteStmtAwaits(stmt ast.Statement) {
 			pos := s.Source.Idx0()
 			s.Source = &ast.CallExpression{
 				Callee: &ast.DotExpression{
-					Left:       &ast.Identifier{Name: "__doro_await", Idx: pos},
+					Left:       &ast.Identifier{Name: awaitGuardName, Idx: pos},
 					Identifier: ast.Identifier{Name: "iter", Idx: pos},
 				},
 				LeftParenthesis:  pos,
@@ -660,12 +664,45 @@ func rewriteClassAwaits(cls *ast.ClassLiteral) {
 			if m.Computed {
 				m.Key = rewriteExprAwaits(m.Key)
 			}
+			m.Initializer = rewriteExprAwaits(m.Initializer)
 		case *ast.MethodDefinition:
 			if m.Computed {
 				m.Key = rewriteExprAwaits(m.Key)
 			}
+			rewriteFunctionAwaits(m.Body.ParameterList, m.Body.Body)
+		case *ast.ClassStaticBlock:
+			rewriteStmtAwaits(m.Block)
 		}
 	}
+}
+
+func rewriteFunctionAwaits(params *ast.ParameterList, body *ast.BlockStatement) {
+	for _, param := range params.List {
+		rewriteBindingAwaits(param)
+	}
+	if body != nil {
+		rewriteStmtAwaits(body)
+	}
+}
+
+// guardAwait emits (guard.resume(await guard(value, true)) || await guard())().
+// A ready value can use native await ordering. A sibling can still interrupt
+// the turn before that await resumes. In that case suspend again, without
+// throwing into JS or interrupting the rest of the VM's microtask batch.
+// The thunk preserves falsy values and the receiver of (await f)().
+func guardAwait(e *ast.AwaitExpression) ast.Expression {
+	pos, end := e.Argument.Idx0(), e.Argument.Idx1()
+	guard := &ast.Identifier{Name: awaitGuardName, Idx: pos}
+	call := func(fn ast.Expression, args ...ast.Expression) *ast.CallExpression {
+		return &ast.CallExpression{Callee: fn, LeftParenthesis: pos, ArgumentList: args, RightParenthesis: end}
+	}
+	e.Argument = call(guard, e.Argument, &ast.BooleanLiteral{Idx: pos, Literal: "true", Value: true})
+	resume := &ast.DotExpression{Left: guard, Identifier: ast.Identifier{Name: "resume", Idx: pos}}
+	return call(&ast.BinaryExpression{
+		Operator: token.LOGICAL_OR,
+		Left:     call(resume, e),
+		Right:    &ast.AwaitExpression{Await: e.Await, Argument: call(guard)},
+	})
 }
 
 func rewriteExprAwaits(expr ast.Expression) ast.Expression {
@@ -673,24 +710,24 @@ func rewriteExprAwaits(expr ast.Expression) ast.Expression {
 		return nil
 	}
 	switch e := expr.(type) {
-	case *ast.FunctionLiteral, *ast.ArrowFunctionLiteral:
-		return e
+	case *ast.FunctionLiteral:
+		rewriteFunctionAwaits(e.ParameterList, e.Body)
+	case *ast.ArrowFunctionLiteral:
+		for _, param := range e.ParameterList.List {
+			rewriteBindingAwaits(param)
+		}
+		switch body := e.Body.(type) {
+		case *ast.BlockStatement:
+			rewriteStmtAwaits(body)
+		case *ast.ExpressionBody:
+			body.Expression = rewriteExprAwaits(body.Expression)
+		}
 	case *ast.ClassLiteral:
 		rewriteClassAwaits(e)
 		return e
 	case *ast.AwaitExpression:
 		e.Argument = rewriteExprAwaits(e.Argument)
-		pos := e.Await
-		if e.Argument != nil {
-			pos = e.Argument.Idx0()
-		}
-		e.Argument = &ast.CallExpression{
-			Callee:           &ast.Identifier{Name: "__doro_await", Idx: pos},
-			LeftParenthesis:  pos,
-			ArgumentList:     []ast.Expression{e.Argument},
-			RightParenthesis: e.Argument.Idx1(),
-		}
-		return e
+		return guardAwait(e)
 	case *ast.AssignExpression:
 		e.Left = rewriteExprAwaits(e.Left)
 		e.Right = rewriteExprAwaits(e.Right)

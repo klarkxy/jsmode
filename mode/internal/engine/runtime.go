@@ -1221,7 +1221,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		}
 
 		jsInputs := r.materializeInputs(vm, preparedInputs)
-		awaitGuard := r.makeAwaitGuard(vm, scope)
+		awaitGuard := r.makeAwaitGuard(vm)
 
 		if abortBeforeStart() {
 			return
@@ -1428,66 +1428,6 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		}
 		return ExecResult{TurnSeq: seq}, ErrRuntimeClosed
 	}
-}
-
-// makeAwaitGuard creates the per-turn __doro_await(val) gate (and __doro_await.iter(src)
-// for `for await` loops). Consistent with goja's vm.Interrupt semantics (which unwinds
-// tight loops without running JS catch/finally), an aborted turn's top-level awaits never
-// settle so dead turns cannot resume as zombies in later turns.
-func (r *Runtime) makeAwaitGuard(vm *goja.Runtime, scope *evalScope) goja.Value {
-	guardVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		if scope.aborted.Load() {
-			p, _, _ := vm.NewPromise()
-			return vm.ToValue(p)
-		}
-		arg := call.Argument(0)
-		if r.promiseResolve == nil || r.promiseThen == nil || r.promiseCtor == nil {
-			return arg
-		}
-		srcVal, err := r.promiseResolve(r.promiseCtor, arg)
-		if err != nil {
-			p, _, reject := vm.NewPromise()
-			_ = reject(err)
-			return vm.ToValue(p)
-		}
-		gated, resolve, reject := vm.NewPromise()
-		onFulfilled := vm.ToValue(func(c goja.FunctionCall) goja.Value {
-			if scope.aborted.Load() {
-				return goja.Undefined()
-			}
-			r.loop.WithScopeOnLoop(scope.scopeID, func() {
-				_ = resolve(c.Argument(0))
-			})
-			return goja.Undefined()
-		})
-		onRejected := vm.ToValue(func(c goja.FunctionCall) goja.Value {
-			if scope.aborted.Load() {
-				return goja.Undefined()
-			}
-			r.loop.WithScopeOnLoop(scope.scopeID, func() {
-				_ = reject(c.Argument(0))
-			})
-			return goja.Undefined()
-		})
-		if _, err := r.promiseThen(srcVal, onFulfilled, onRejected); err != nil {
-			_ = reject(err)
-		}
-		return vm.ToValue(gated)
-	})
-	if guardObj := guardVal.ToObject(vm); guardObj != nil {
-		_ = guardObj.Set("iter", vm.ToValue(func(call goja.FunctionCall) goja.Value {
-			src := call.Argument(0)
-			if r.wrapAsyncIterFn == nil {
-				return src
-			}
-			wrapped, err := r.wrapAsyncIterFn(goja.Undefined(), src, guardVal)
-			if err != nil {
-				return src
-			}
-			return wrapped
-		}))
-	}
-	return guardVal
 }
 
 func (r *Runtime) clearInterruptSync(maxWait time.Duration) bool {
