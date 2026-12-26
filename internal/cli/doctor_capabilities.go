@@ -1,29 +1,37 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/mcpserver"
 	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/mode"
 )
 
-// Only aggregate metadata leaves the discovery boundary. In particular, raw
-// names, endpoints, paths and loader errors must not reach the report.
+// Only counts leave discovery. Names, descriptions, summaries, loader errors
+// and the paths returned by PATH lookup can all contain private data.
 type doctorCapabilities struct {
 	presets, downstream, local   int
 	visible, restricted, unknown int
-	summaryShown, summaryLimit   int
+	cli, onPath, missing         int
+	summaryBytes                 int
 	trustRestricted              bool
 }
 
-// readDoctorCapabilities is the integration point for the shared discovery
-// catalog. For now use only existing declarations and the runtime's package
-// name filter. Never Apply presets, load JS, or connect a bridge to inspect it.
-func readDoctorCapabilities(reg *preset.Registry, flags CommonFlags) (doctorCapabilities, string) {
+// Freeze the name scan for both catalog consumers. Even CommonJS resolution
+// of a built-in package must never fall through to a user's source files.
+type doctorPackages []string
+
+func (p doctorPackages) ListPackages() []string    { return p }
+func (doctorPackages) Load(string) ([]byte, error) { return nil, mode.ErrModuleNotFound }
+
+func (a *App) readDoctorCapabilities(flags CommonFlags) (doctorCapabilities, string) {
 	var c doctorCapabilities
-	presets, err := reg.Resolve(flags.Presets)
+	presets, err := a.presetRegistry().Resolve(flags.Presets)
 	if errors.Is(err, preset.ErrPresetConflict) {
 		return c, "Conflicting presets. Choose one filesystem preset."
 	}
@@ -34,20 +42,26 @@ func readDoctorCapabilities(reg *preset.Registry, flags CommonFlags) (doctorCapa
 	if err != nil {
 		return c, "Check downstream declarations and use a unique name for each MCP server."
 	}
-	c.presets, c.downstream = len(presets), len(servers)
+	c.presets, c.downstream, c.cli = len(presets), len(servers), len(flags.CLI)
+	c.trustRestricted = CheckTrustMode(ModeMCP, flags.TrustMode, presets) != nil
 
-	// The named window owns session even when no user modules are mounted.
+	// Reserve names for conflict checks even when a source is restricted or
+	// unverified. A declaration alone does not put a tool in the task index.
 	names := map[string]bool{"session": true}
+	var builtins []string
 	for _, p := range presets {
-		provider, ok := p.(preset.PromptProvider)
-		if !ok {
-			c.unknown++
-			continue
+		var owned []string
+		if provider, ok := p.(preset.PromptProvider); ok {
+			owned = provider.OwnedModules()
 		}
-		owned := provider.OwnedModules()
-		if p.Name() == preset.CodingPresetName {
-			// OwnedModules lists only native exports, not the two JS packages.
-			owned = append(owned, "$", "process")
+		switch p.(type) {
+		case preset.CodingPreset, *preset.CodingPreset:
+			builtins = append(builtins, preset.CodingPresetName)
+			owned = append(owned, "$", "process") // OwnedModules lists native modules only.
+		case preset.ReadOnlyPreset, *preset.ReadOnlyPreset:
+			builtins = append(builtins, preset.ReadOnlyPresetName)
+		default:
+			c.unknown++
 		}
 		for _, name := range owned {
 			if names[name] {
@@ -68,56 +82,105 @@ func readDoctorCapabilities(reg *preset.Registry, flags CommonFlags) (doctorCapa
 			names["mcp/"+server.Name] = true
 		}
 	}
+	var packages doctorPackages
 	if dir := strings.TrimSpace(flags.ModulesDir); dir != "" {
 		local, err := mcpserver.NewDirModuleRegistry(dir)
-		if err != nil {
+		if err != nil || !doctorDirectoryAccess(host.ResolveWorkspaceDir(dir), doctorListWorkspace) {
 			return c, "Check that --modules-dir exists and can be listed."
 		}
-		for _, module := range local.ListAvailable() {
-			if names[module.Name] {
+		packages = local.ListSourcePackages()
+		for _, name := range packages {
+			if names[name] {
 				return c, "Local module name conflict. Check preset, session and downstream MCP names."
 			}
-			names[module.Name] = true
-			c.local++
+			names[name] = true
 		}
+		c.local = len(packages)
 	}
-	delete(names, "session")
-	// Mirrors the local virtual module list in describeMCPCapabilities.
-	c.summaryLimit = 8
-	c.trustRestricted = CheckTrustMode(ModeMCP, flags.TrustMode, presets) != nil
 	if c.trustRestricted {
-		c.restricted = len(names)
-	} else {
-		c.visible = len(names)
-		c.summaryShown = min(c.local, c.summaryLimit)
+		c.restricted = len(names) - 1 // exclude the named window's session module
+		return c, ""
 	}
-	return c, ""
+
+	if len(builtins) == 0 && len(packages) == 0 {
+		return c, ""
+	}
+	problem := c.inspectCatalog(flags, builtins, packages, a)
+	return c, problem
 }
 
-func (r *doctorReport) capabilities(reg *preset.Registry, flags CommonFlags) {
-	c, problem := readDoctorCapabilities(reg, flags)
+func (c *doctorCapabilities) inspectCatalog(flags CommonFlags, builtins []string, packages doctorPackages, a *App) string {
+	// Only the two built-in Go registrations above supply real descriptions
+	// and exec.run metadata. Never build the caller's registry, attach a
+	// bridge, bootstrap a VM or pass a directory loader to this snapshot.
+	snapshot, err := preset.DefaultRegistry().Build(context.Background(), builtins, preset.ApplyOptions{
+		TrustMode: flags.TrustMode, WorkDir: flags.PrimaryWorkDir(a.workDir()), InitialEnv: []string{},
+	}, packages)
+	if err != nil {
+		return "Cannot inspect built-in module metadata. Check the working directory."
+	}
+	defer snapshot.Close()
+	scrubber := a.buildSecretScrubber()
+	if err := addCLIMetadata(snapshot.Registry, flags, scrubber); err != nil {
+		return "Check CLI commands, descriptions and duplicate aliases."
+	}
+	for _, item := range mode.Capabilities(snapshot.Registry) {
+		switch item.Source {
+		case "module", "package":
+			c.visible++
+		case "cli":
+			switch item.Status {
+			case "on_path":
+				c.onPath++
+			case "not_found":
+				c.missing++
+			}
+		}
+	}
+	c.summaryBytes = len(preset.CapabilitySummary(snapshot.Registry, scrubber.Redact))
+	return ""
+}
+
+func (r *doctorReport) capabilities(c doctorCapabilities, problem string) {
 	if problem != "" {
 		r.fail("capabilities", problem)
 		r.skip("summary", "Resolve the declaration errors first.")
 		return
 	}
-	if c.presets+c.downstream+c.local == 0 {
+	if c.presets+c.downstream+c.local+c.cli == 0 {
 		r.skip("capabilities", "No optional MCP capabilities registered. The default window supports pure JS.")
 		r.skip("summary", "No optional names to advertise.")
 		return
 	}
-	r.pass("capabilities", fmt.Sprintf("Registered locally (presets=%d, downstream=%d, local modules=%d). No name conflicts detected.",
-		c.presets, c.downstream, c.local))
+	r.pass("capabilities", fmt.Sprintf("Registered locally (presets=%d, downstream=%d, local modules=%d, CLI=%d). No conflicts among inspected names.",
+		c.presets, c.downstream, c.local, c.cli))
 	if c.unknown != 0 {
-		r.skip("preset names", fmt.Sprintf("Skipped presets without static export metadata (%d).", c.unknown))
+		r.skip("preset names", fmt.Sprintf("%d custom presets unverified. Only declared names checked for conflicts.", c.unknown))
+	}
+	if c.downstream != 0 {
+		r.skip("downstream", "Unverified. Server names checked for conflicts only. No tools queried.")
 	}
 	if c.trustRestricted {
 		r.skip("visibility", fmt.Sprintf("0 visible, %d restricted by MCP trust policy.", c.restricted))
-		r.skip("summary", "No names advertised under this policy.")
 	} else {
-		r.pass("visibility", fmt.Sprintf("%d names visible by declaration.", c.visible))
-		r.pass("summary", fmt.Sprintf("%d of %d local module names fit the %d-name summary budget, %d omitted.",
-			c.summaryShown, c.local, c.summaryLimit, c.local-c.summaryShown))
+		r.pass("visibility", fmt.Sprintf("%d module names visible in the offline catalog.", c.visible))
+	}
+	if c.onPath > 0 {
+		r.pass("CLI discovery", fmt.Sprintf("on_path=%d at startup. Execution unverified.", c.onPath))
+	}
+	if c.missing > 0 {
+		r.skip("CLI discovery", fmt.Sprintf("not_found=%d. Check command names and startup PATH.", c.missing))
+	}
+	if hidden := c.cli - c.onPath - c.missing; hidden > 0 {
+		r.skip("CLI visibility", fmt.Sprintf("%d restricted or filtered. Check trust, exec.run and public command names.", hidden))
+	}
+	switch {
+	case c.summaryBytes == 0:
+		r.skip("summary", "No eligible entries in the offline task index.")
+	case c.summaryBytes > preset.SummaryBytes:
+		r.fail("summary", "Offline task index exceeds the shared byte budget. Check this build.")
+	default:
+		r.pass("summary", fmt.Sprintf("Offline task index uses %d of %d bytes. Live contents unverified.", c.summaryBytes, preset.SummaryBytes))
 	}
 	r.skip("live capabilities", "Untested. No user module, downstream service or business command was run.")
 }

@@ -5,6 +5,7 @@
 ```sh
 doro doctor
 doro doctor --workdir . --preset readonly
+doro doctor --preset coding --cli "git=查询提交记录"
 doro doctor --mcp-config ./mcp.json
 doro doctor --config ./user.json --mcp-config ./mcp.json
 doro doctor --help
@@ -12,7 +13,7 @@ doro doctor --help
 
 - `--config` 检查用户和模型设置，沿用 `DORO_CONFIG`、默认配置文件、工作区 `.doro.json` 与模型环境变量的解析规则。
 - `--mcp-config` 对应 `doro mcp --config`。MCP 单独解析工作目录、信任模式、归档和能力设置。`--workdir` 同时作用于两组检查。检查结果不包含具体路径，目录编号从 1 开始。
-- `--preset`、`--modules-dir`、`--mcp-server`、`--trust-mode`、`--archive-dir` 和 `--no-archive` 可覆盖对应的 MCP 文件设置。检查下游声明时建议使用文件，避免把凭据留在命令历史里。
+- `--preset`、`--cli`、`--modules-dir`、`--mcp-server`、`--trust-mode`、`--archive-dir` 和 `--no-archive` 可覆盖对应的 MCP 文件设置。检查下游声明时建议使用文件，避免把凭据留在命令历史里。
 
 ## 看懂结果
 
@@ -30,9 +31,16 @@ doro doctor --help
 
 ## 能力声明与实测范围
 
-未登记可选能力时，MCP 默认提供纯 JS 窗口。已登记表示本地声明可解析。`visibility` 按声明统计可见模块名，受信任策略限制的名称标为受限。遇到重名时，检查互斥预设、下游名称以及本地模块是否占用了预设、`session` 或 `mcp` 的名称。报告只给统计和冲突类别，不打印私有名称、端点、配置正文或原始报错。
+`capabilities` 统计预设、下游 MCP、本地模块和 CLI 声明。未登记可选能力时，默认窗口仍支持纯 JS。已登记表示本地声明通过检查。遇到重名时，检查互斥预设、下游名称，以及本地模块是否占用了预设、`session` 或已声明的 `mcp` 名称。报告只给统计和冲突类别，不打印私有名称、路径、端点、摘要正文或原始报错。
 
-目录发现沿用当前 MCP 的有界扫描和运行时名称过滤。最多扫描 64 个候选名，`summary` 只计算本地虚拟模块的 8 个摘要名额。超出摘要的名称会被省略。无静态导出清单的预设跳过名称统计。用户模块、下游 MCP 和业务命令均未实测。
+- `visibility` 统计离线目录中可见的模块名。禁用 MCP 信任时显示受限。模块目录沿用运行时的有界扫描和名称过滤，最多收集 64 个候选名，不读取或执行模块源码。能列出名称不保证模块能加载。
+- `CLI discovery` 只在信任开启且有内置 `exec.run` 时，按显式声明逐项查找启动时的 `PATH`。`on_path` 表示找到程序，执行效果未实测。`not_found` 表示未找到，核对命令名和宿主的 `PATH`。受限或被过滤的声明显示在 `CLI visibility`。检查不会运行命令或请求 `--help`。
+- `summary` 给出共享任务摘要使用的字节数和 1024 字节预算。摘要会压缩或省略部分条目。可在实际窗口里用 `help.search(query)` 搜索，再用 `help(match.id)` 查看详情。
+- `downstream` 和自定义预设只核对已声明的名称冲突。自检不启动下游、不查询工具、不应用自定义预设。这些来源不计入离线摘要，实际连接后的可见名称和摘要可能不同。
+
+可重复传入 `--cli 名称=公开用途`，整组替换 MCP 文件中的 `cli` 列表。命令和别名不得重复。别名、关键词和优先级写在独立的宿主配置文件中，工作区 `.doro.json` 不允许声明 CLI。详见 [CLI 发现](integrations/CLI_DISCOVERY.md)。
+
+## 隔离的 stdio 探针
 
 stdio 探针使用同一可执行文件，在独立临时目录以 `mcp --no-archive --timeout 3s` 启动。它使用单独的用户目录和环境，不继承待检查的设置、凭据、脚本或调试日志。协议检查总时限为 10 秒，结束或超时后回收子进程并清理临时目录。即使目标配置禁止 MCP，隔离探针也只执行内置测试代码。
 

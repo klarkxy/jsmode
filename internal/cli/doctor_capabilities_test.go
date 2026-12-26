@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,14 +50,23 @@ func TestDoctorCapabilitiesOffline(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(modules, ".hidden.js"), []byte("invalid JS"), 0600); err != nil {
-		t.Fatal(err)
+	// The directory scanner skips dotfiles. The shared package filter also
+	// excludes incomplete scoped names, even if the scanner returned them.
+	for _, name := range []string{".hidden.js", "@private-incomplete.js"} {
+		if err := os.WriteFile(filepath.Join(modules, name), []byte("invalid JS"), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("unexpected downstream request")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer endpoint.Close()
 	cfg := MCPConfigFile{
 		Presets: []string{"readonly", "private-custom"}, ModulesDir: "private-modules",
 		MCPServers: []string{
 			"private-stdio=stdio:" + filepath.Base(exe) + " doctor-downstream",
-			"private-http=http://127.0.0.1:1/private?key=private-query",
+			"private-http=" + endpoint.URL + "/private?key=private-query",
 		},
 	}
 	data, err := json.Marshal(cfg)
@@ -77,7 +88,8 @@ func TestDoctorCapabilitiesOffline(t *testing.T) {
 		t.Fatal("sensitive name, key, URL or path in report")
 	}
 	requireDoctorOutput(t, out.String(), "PASS  capabilities", "presets=2, downstream=2, local modules=10",
-		"SKIP  preset names", "15 names visible", "8 of 10", "2 omitted", "SKIP  live capabilities", "PASS  mcp reuse")
+		"SKIP  preset names", "12 module names visible", "SKIP  downstream  Unverified", "PASS  summary",
+		fmt.Sprintf("of %d bytes", preset.SummaryBytes), "SKIP  live capabilities", "PASS  mcp reuse")
 	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("a downstream command was launched")
 	}
@@ -123,5 +135,161 @@ func TestDoctorCapabilityConflictsAndPolicy(t *testing.T) {
 			}
 			requireDoctorOutput(t, report, tc.expect)
 		})
+	}
+}
+
+func TestDoctorCLIDiscovery(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", filepath.Dir(exe))
+	command := filepath.Base(exe)
+	for _, tc := range []struct {
+		name string
+		args []string
+		want []string
+		hide string
+	}{
+		{"file", nil, []string{"CLI=2", "on_path=1", "not_found=1", "Execution unverified"}, ""},
+		{"replace", []string{"--cli", "private-new=private-purpose"}, []string{"CLI=1", "not_found=1"}, "on_path="},
+		{"repeat", []string{"--cli", command + "=private-purpose", "--cli", "private-second=private-more"}, []string{"CLI=2", "on_path=1", "not_found=1"}, ""},
+		{"readonly", []string{"--preset", "readonly"}, []string{"CLI=2", "SKIP  CLI visibility  2 restricted"}, "CLI discovery"},
+		{"disabled", []string{"--trust-mode=false"}, []string{"SKIP  visibility", "SKIP  CLI visibility  2 restricted", "SKIP  summary"}, "CLI discovery"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, out, stderr := doctorFixture(t)
+			marker := filepath.Join(app.WorkDir, "private-marker")
+			t.Setenv("DOCTOR_TEST_MARKER", marker)
+			cfg := MCPConfigFile{
+				Presets: []string{"coding"},
+				CLI: []CLIDeclaration{
+					{Command: command, Description: "private-description", Aliases: []string{"private-alias"}, Keywords: []string{"private-keyword"}, Priority: 3},
+					{Command: "private-missing", Description: "private-description"},
+				},
+			}
+			data, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(app.WorkDir, "private.json")
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if code := app.Run(append([]string{"doctor", "--mcp-config", path}, tc.args...)); code != 0 || stderr.Len() != 0 {
+				t.Fatalf("unexpected exit %d or diagnostics", code)
+			}
+			report := out.String()
+			if strings.Contains(report, "private") || strings.Contains(report, command) || strings.Contains(report, app.WorkDir) {
+				t.Fatal("CLI declaration or path in report")
+			}
+			requireDoctorOutput(t, report, tc.want...)
+			if tc.hide != "" && strings.Contains(report, tc.hide) {
+				t.Fatal("advertised hidden or overridden CLI")
+			}
+			if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("doctor ran the CLI")
+			}
+		})
+	}
+}
+
+func TestDoctorCLIValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name, file, body string
+		args             []string
+		exit             int
+		want             string
+	}{
+		{"no exec", "", "", []string{"--cli", "private=private-purpose"}, 0, "SKIP  CLI visibility  1 restricted"},
+		{"help", "", "", []string{"--cli", "private=private-purpose", "--help"}, 0, "-cli"},
+		{"path", "", "", []string{"--cli", "./private=private-purpose"}, 2, "invalid arguments"},
+		{"duplicate flags", "", "", []string{"--cli", "private=first", "--cli", "PRIVATE=second"}, 2, "invalid arguments"},
+		{"duplicate alias", "private.json", `{"cli":[{"command":"a","description":"first","aliases":["private"]},{"command":"PRIVATE","description":"second"}]}`, nil, 1, "FAIL  mcp config"},
+		{"workspace", ".doro.json", `{"cli":[{"command":"private","description":"private-purpose"}]}`, nil, 1, "FAIL  mcp config"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, out, stderr := doctorFixture(t)
+			args := append([]string{"doctor"}, tc.args...)
+			if tc.file != "" {
+				path := filepath.Join(app.WorkDir, tc.file)
+				if err := os.WriteFile(path, []byte(tc.body), 0600); err != nil {
+					t.Fatal(err)
+				}
+				args = append(args, "--mcp-config", path)
+			}
+			if code := app.Run(args); code != tc.exit {
+				t.Fatalf("exit %d, want %d", code, tc.exit)
+			}
+			report := out.String() + stderr.String()
+			if strings.Contains(strings.ToLower(report), "private") || strings.Contains(report, app.WorkDir) {
+				t.Fatal("private value or path in CLI diagnostics")
+			}
+			requireDoctorOutput(t, report, tc.want)
+		})
+	}
+}
+
+// A host may supply its own preset with the same name and declared modules.
+// It must never be applied or used as proof of an executable exec.run.
+type doctorCustomCoding struct{ preset.CodingPreset }
+
+func (doctorCustomCoding) Apply(context.Context, preset.ApplyOptions, *mode.StaticRegistry) error {
+	panic("doctor applied a host preset")
+}
+
+func TestDoctorCustomPresetNamedCoding(t *testing.T) {
+	app, out, stderr := doctorFixture(t)
+	app.Presets = preset.NewRegistry()
+	if err := app.Presets.Register(doctorCustomCoding{}); err != nil {
+		t.Fatal(err)
+	}
+	if code := app.Run([]string{"doctor", "--preset", "coding", "--cli", "private=private-purpose"}); code != 0 || stderr.Len() != 0 {
+		t.Fatalf("unexpected exit %d or diagnostics", code)
+	}
+	requireDoctorOutput(t, out.String(), "SKIP  preset names", "SKIP  CLI visibility  1 restricted", "SKIP  summary")
+}
+
+func TestDoctorSharedSummary(t *testing.T) {
+	app, _, _ := doctorFixture(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", filepath.Dir(exe))
+	t.Setenv("DORO_API_KEY", "private-token")
+	flags := DefaultCommonFlagsForMode(ModeMCP)
+	flags.Presets = []string{"coding"}
+	flags.CLI = []CLIDeclaration{
+		{Command: filepath.Base(exe), Description: "查询库存", Keywords: []string{"private-token"}, Priority: 5},
+		{Command: "private-missing", Description: "hidden"},
+		{Command: "private-token", Description: "redacted"},
+	}
+	for _, size := range []int{1, 64} {
+		flags.ModulesDir = t.TempDir()
+		for i := range size {
+			name := fmt.Sprintf("private-%02d-%s.js", i, strings.Repeat("x", 40))
+			if err := os.WriteFile(filepath.Join(flags.ModulesDir, name), []byte("invalid JS"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// The reference contains only the local fixtures. Add an unverified
+		// service solely to doctor and check that it cannot affect the budget.
+		ref, err := app.buildModules(t.Context(), flags)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := preset.CapabilitySummary(ref.Registry, app.buildSecretScrubber().Redact)
+		_ = ref.Close()
+		if !strings.Contains(want, "查询库存") || (size == 64 && !strings.Contains(want, "omitted")) {
+			t.Fatal("fixture did not exercise CLI priority and summary truncation")
+		}
+		check := flags
+		check.MCPServers = []string{"private=stdio:private"}
+		got, problem := app.readDoctorCapabilities(check)
+		if problem != "" || got.summaryBytes != len(want) || got.summaryBytes > preset.SummaryBytes ||
+			got.visible != size+5 || got.onPath != 1 || got.missing != 1 {
+			t.Fatalf("unexpected offline counts %+v, problem %q, shared size %d", got, problem, len(want))
+		}
 	}
 }

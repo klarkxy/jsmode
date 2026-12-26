@@ -66,6 +66,7 @@ func (a *App) runDoctor(args []string) int {
 	pool := DefaultMCPPoolFlags()
 	var presets presetListFlag
 	fs.Var(&presets, "preset", "check an MCP preset declaration (repeatable)")
+	fs.Func("cli", "inspect command metadata: name=purpose (repeatable, replaces file list; PATH lookup only with exec.run)", common.declareCLI)
 	fs.StringVar(&common.ModulesDir, "modules-dir", "", "inspect local module names without loading code")
 	fs.Var((*mcpServerListFlag)(&common.MCPServers), "mcp-server", "validate a downstream name=URL or name=stdio:command without connecting (repeatable)")
 	fs.StringVar(&common.ConfigPath, "config", "", "user/model JSON file (default: DORO_CONFIG or normal discovery)")
@@ -143,7 +144,7 @@ func (a *App) doctorMCPConfig(r *doctorReport, common CommonFlags, pool MCPPoolF
 	if strings.TrimSpace(pool.ConfigPath) != "" {
 		cfg, err := LoadMCPConfigFileForWorkDirs(pool.ConfigPath, common.EffectiveWorkDirs(a.workDir()))
 		if err != nil {
-			r.fail("mcp config", "Check --mcp-config readability, JSON fields and conflicting settings.")
+			r.fail("mcp config", "Check --mcp-config readability, JSON fields, CLI names and aliases, and conflicting settings.")
 			r.skip("mcp workdir / storage / trust / capabilities", "Fix MCP configuration first.")
 			return
 		}
@@ -162,7 +163,7 @@ func (a *App) doctorMCPConfig(r *doctorReport, common CommonFlags, pool MCPPoolF
 		r.workdirs("mcp workdir", dirs)
 		r.storage(pool, dirs)
 	}
-	r.capabilities(a.presetRegistry(), common)
+	r.capabilities(a.readDoctorCapabilities(common))
 	if CheckTrustMode(ModeMCP, common.TrustMode, nil) != nil {
 		r.pass("trust", "Disabled. doro mcp will refuse to start. Enable only for trusted callers.")
 	} else {
@@ -178,7 +179,7 @@ func (a *App) doctorMCPSettings(common CommonFlags, pool MCPPoolFlags) string {
 		common.MaxSessions = mcpserver.DefaultMaxHotVMs
 	}
 	if err := common.Validate(ModeMCP); err != nil {
-		return "Check limits and use unique downstream MCP names."
+		return "Check limits, CLI declarations and unique downstream MCP names."
 	}
 	if _, err := a.presetRegistry().Resolve(common.Presets); err != nil {
 		return "Check for unknown or conflicting presets."
