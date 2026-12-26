@@ -286,6 +286,22 @@ func TestDoctorCapabilitiesUseAllWorkspaces(t *testing.T) {
 	}
 }
 
+func TestDoctorExcludesItsOwnMCPConfig(t *testing.T) {
+	app, out, stderr := doctorFixture(t)
+	dir := filepath.Join(app.WorkDir, "mods")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "fs.json")
+	if err := os.WriteFile(path, []byte(`{"presets":["readonly"],"modules_dir":"."}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code := app.Run([]string{"doctor", "--mcp-config", path, "--no-archive"})
+	if code != 0 || !strings.Contains(out.String(), "local modules=0") {
+		t.Fatalf("self-conflict: exit=%d %s %s", code, out, stderr)
+	}
+}
+
 func TestDoctorAndMCPAgreeOnProtectedModules(t *testing.T) {
 	app, _, _ := doctorFixture(t)
 	flags := DefaultCommonFlagsForMode(ModeMCP)

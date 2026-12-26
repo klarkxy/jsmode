@@ -164,6 +164,7 @@ func (a *App) doctorMCPConfig(r *doctorReport, common CommonFlags, pool MCPPoolF
 		dirs := common.EffectiveWorkDirs(a.workDir())
 		r.workdirs("mcp workdir", dirs)
 		r.storage(pool, dirs)
+		a.protectMCPPaths(&common, pool)
 		r.capabilities(a.readDoctorCapabilities(common))
 	}
 	if CheckTrustMode(ModeMCP, common.TrustMode, nil) != nil {
@@ -189,10 +190,8 @@ func (a *App) doctorMCPSettings(common CommonFlags, pool MCPPoolFlags) string {
 	if _, err := a.presetRegistry().Resolve(common.Presets); err != nil {
 		return "Check for unknown or conflicting presets."
 	}
-	if dir := strings.TrimSpace(common.ModulesDir); dir != "" {
-		if _, err := mcpserver.NewDirSourceLoader(dir); err != nil {
-			return "Check that the configured modules directory exists and is accessible."
-		}
+	if err := validateModulesDir(common.ModulesDir); err != nil {
+		return "Check that the configured modules directory exists and is accessible."
 	}
 	return ""
 }
