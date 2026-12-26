@@ -67,11 +67,18 @@ func TestMCPPreviewSecretWindowBoundaries(t *testing.T) {
 	long := left + strings.Repeat("Z", 8192) + right
 	shortKeys := preset.NewSecretScrubber(boundary, block)
 	longKey := preset.NewSecretScrubber(long)
+	// The tail window starts inside a run, out of phase with full-field matches.
+	const periodic = "ZQZQZQZQZQ"
+	repeated := "start-" + strings.Repeat(periodic, 1000) + "-end"
+	periodicKey := preset.NewSecretScrubber(periodic)
 	for _, tc := range []struct {
 		name, code, source string
 		secrets            *preset.SecretScrubber
 	}{
 		{"shrink", "inputs.source", split, shortKeys},
+		{"periodic", "inputs.source", repeated, periodicKey},
+		{"periodic-native", `"界" + inputs.source + "界"`, repeated, periodicKey},
+		{"overlap", "inputs.source", middle + periodic + "ZZZZ-end", preset.NewSecretScrubber(periodic, "ZQZQZZZZ")},
 		{"native", `"界" + inputs.source + "界"`, split, shortKeys},
 		{"long", "inputs.source", long + middle + long, longKey},
 		{"nested", `({body: inputs.source})`, long + middle, longKey},
@@ -96,14 +103,17 @@ func TestMCPPreviewSecretWindowBoundaries(t *testing.T) {
 				t.Fatalf("run_code failed: %v (%v)", res, err)
 			}
 			out := decodeRunCodeOutput(t, res)
-			wire, err := json.Marshal(res) // check both text and structured content
+			wire, err := json.Marshal([]any{res.Content, res.StructuredContent})
 			result, _ := json.Marshal(out.Result)
 			if err != nil || !out.HasResult || !out.Preview || !out.Truncated || len(result) > budget ||
-				strings.Contains(string(wire), "RESID") || strings.ContainsAny(string(result), "ZQ") {
+				strings.Contains(string(wire), "RESID") || strings.ContainsAny(string(wire), "ZQ") {
 				t.Fatalf("unsafe preview: %s (%v)", wire, err)
 			}
 			if tc.name != "nested" && !strings.Contains(out.Notice, "offsets unavailable") {
 				t.Fatalf("unsafe offsets: %s", wire)
+			}
+			if tc.name == "periodic" && out.Result != "start-***... [truncated]***-end" {
+				t.Fatalf("lost safe text around repeated matches: %s", wire)
 			}
 			if tc.name == "normal" {
 				p := out.Result.(string)
