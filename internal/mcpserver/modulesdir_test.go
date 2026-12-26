@@ -75,7 +75,10 @@ func TestDirSourceFollowsLinkComponentsInOrder(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX symlink target semantics")
 	}
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(filepath.Join(root, "real/child"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -174,6 +177,166 @@ func TestDirPackageScanRejectsReplacedRoot(t *testing.T) {
 	}
 	if _, err := l.Load("/node_modules/@scope/new/index.js"); !errors.Is(err, mode.ErrInvalidSpecifier) {
 		t.Fatalf("replaced directory accepted: %v", err)
+	}
+}
+
+func TestModuleMountRejectsChangedLinkDuringInit(t *testing.T) {
+	parent := t.TempDir()
+	a, b := filepath.Join(parent, "a"), filepath.Join(parent, "b")
+	for _, path := range []string{a, b} {
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(parent, "mount")
+	if err := os.Symlink(a, link); err != nil {
+		t.Skipf("cannot create symlinks: %v", err)
+	}
+	root, err := openModuleRoot(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(b, link); err != nil {
+		t.Fatal(err)
+	}
+	if mount, err := pinModuleRoot(link, root); mount != nil || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("accepted inconsistent mount: %v, %v", mount, err)
+	}
+}
+
+func TestModuleMountClose(t *testing.T) {
+	dir := t.TempDir()
+	writeLocalModule(t, dir, "ok.js", "ok")
+	mount, err := NewModuleMount(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loader, err := mount.Loader(nil, preset.PathGuardConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if names := loader.(mode.PackageLister).ListPackages(); !slices.Equal(names, []string{"ok"}) {
+		t.Fatalf("open mount: %v", names)
+	}
+	for range 2 {
+		if err := mount.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if mount.pin != nil {
+		if _, err := mount.pin.Stat("."); !errors.Is(err, os.ErrClosed) {
+			t.Errorf("directory handle not closed: %v", err)
+		}
+	}
+	if names := loader.(mode.PackageLister).ListPackages(); len(names) != 0 {
+		t.Errorf("closed mount returned names: %v", names)
+	}
+	if _, err := loader.Load("/node_modules/ok.js"); !errors.Is(err, mode.ErrInvalidSpecifier) {
+		t.Errorf("read from closed mount: %v", err)
+	}
+	if _, err := mount.Loader(nil, preset.PathGuardConfig{}); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("new loader for closed mount: %v", err)
+	}
+}
+
+func TestDirSourceGuardIncludesConfiguredMountPath(t *testing.T) {
+	parent := t.TempDir()
+	dir, link := filepath.Join(parent, "real"), filepath.Join(parent, "mount")
+	writeLocalModule(t, dir, "target.js", "protected")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Skipf("cannot create symlinks: %v", err)
+	}
+	if err := os.Symlink("target.js", filepath.Join(dir, "private.js")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("private.js", filepath.Join(dir, "alias.js")); err != nil {
+		t.Fatal(err)
+	}
+	loader, err := NewGuardedDirSourceLoader(link, preset.PathGuardConfig{
+		ProtectedPaths: []string{filepath.Join(link, "private.js")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loader.(*dirSourceLoader).Close()
+	for _, name := range []string{"private.js", "alias.js"} {
+		if _, err := loader.Load("/node_modules/" + name); !errors.Is(err, mode.ErrInvalidSpecifier) {
+			t.Errorf("guard missed %q: %v", name, err)
+		}
+	}
+}
+
+func TestModuleMountRejectsRecreatedDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "mount")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	loader, err := NewDirSourceLoader(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loader.(*dirSourceLoader).Close()
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeLocalModule(t, dir, "replacement.js", "new")
+	if names := loader.(mode.PackageLister).ListPackages(); len(names) != 0 {
+		t.Errorf("listed replacement directory: %v", names)
+	}
+	if src, err := loader.Load("/node_modules/replacement.js"); !errors.Is(err, mode.ErrInvalidSpecifier) || src != nil {
+		t.Errorf("read replacement directory: %q, %v", src, err)
+	}
+}
+
+func TestDirSourceRetargetedLink(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "mount")
+	for _, name := range []string{"a.js", "b.js", "private.js"} {
+		writeLocalModule(t, root, name, name)
+	}
+	writeLocalModule(t, parent, "outside.js", "outside")
+	link := filepath.Join(root, "entry.js")
+	if err := os.Symlink("a.js", link); err != nil {
+		t.Skipf("cannot create symlinks: %v", err)
+	}
+	retarget := func(target string) {
+		t.Helper()
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.FromSlash(target), link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	loader, err := NewGuardedDirSourceLoader(root, preset.PathGuardConfig{ProtectedPaths: []string{"private.js"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loader.(*dirSourceLoader).Close()
+	reg := mode.NewStaticRegistry(loader)
+	const path = "/node_modules/entry.js"
+	first, a, err := mode.LoadSourceWithOrigin(reg, path)
+	if err != nil || string(first) != "a.js" || a == "" {
+		t.Fatalf("initial link: %q, %q, %v", first, a, err)
+	}
+	retarget("b.js")
+	second, b, err := mode.LoadSourceWithOrigin(reg, path)
+	if err != nil || string(second) != "b.js" || b == "" || b == a {
+		t.Fatalf("retargeted link: %q, %q -> %q, %v", second, a, b, err)
+	}
+	for _, target := range []string{"private.js", "../outside.js"} {
+		retarget(target)
+		src, origin, err := mode.LoadSourceWithOrigin(reg, path)
+		if !errors.Is(err, mode.ErrInvalidSpecifier) || src != nil || origin != "" || strings.Contains(err.Error(), parent) {
+			t.Errorf("target %s: %q, %q, %v", target, src, origin, err)
+		}
 	}
 }
 

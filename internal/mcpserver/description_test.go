@@ -100,7 +100,7 @@ func TestMCPToolDescriptionReflectsMountedCapabilitiesWithoutSyntaxDetails(t *te
 		desc, inst := inspect(t, Config{TrustMode: true, Modules: reg, HasLocalModules: true})
 		for _, text := range []string{desc, inst} {
 			if !strings.Contains(text, "local virtual modules (@scope/pkg, a, b, c, d, e, f, g, +1 more)") ||
-				strings.Contains(text, "private") || strings.Contains(text, "builtin") {
+				strings.Contains(text, "private") || !strings.Contains(text, "Task index:") || !strings.Contains(text, "builtin") {
 				t.Fatalf("unexpected local package summary: %q", text)
 			}
 		}

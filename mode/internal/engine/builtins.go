@@ -39,6 +39,7 @@ type MisuseHint struct {
 type hostDoc struct {
 	Name        string
 	Description string
+	Detail      string
 	Sync        bool
 	Builtin     bool
 	Native      bool

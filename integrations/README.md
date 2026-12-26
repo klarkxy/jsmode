@@ -123,6 +123,24 @@ Configure `doro` as a stdio MCP server in your DSH MCP settings:
 
 ## Working with named sessions
 
-Reuse the returned `session` or `session_id` to keep a window's directory and explicit environment changes. Use `session: "new"` for independent workers. A reset clears JS values and retains logical history. If a call returns `session_archived`, its code did not run. Check `await session.archive()`, restore selected JSON bindings if needed, then resubmit.
+Reuse the returned `session` or `session_id` to keep a window's directory and explicit environment changes. Use `session: "new"` for independent workers. A reset clears JS values and retains logical history. If a call returns `session_archived`, its code did not run. Read the notice and decide whether to restore selected JSON data or initialize again. Never replay a write automatically.
 
 Check `(await fs.read(path)).truncated` before parsing a whole file. A separate MCP response limit controls the preview sent to the caller. Keep large data in the live window and return small summaries. See [MCP diagnostics](../CLI.md#mcp-窗口与诊断) for timing fields and log privacy.
+
+### Run the receipt examples
+
+Run the [receipt handler](./doro-mode/SKILL.md#read-the-full-mcp-receipt) and
+[named-window examples](./doro-mode/SKILL.md#live-values-and-history) from the
+repository root with Go and cached dependencies. The test builds a local
+binary, calls `run_code` over MCP stdio and restarts the server with an
+isolated temporary archive. No model or host installation is needed.
+
+```sh
+go test -count=1 -v -run '^TestDoroModeReceipts$' ./verify
+```
+
+Each line pairs the caller's decision with its full receipt. For `basket`,
+look for `timeout` followed by a successful calculation, then
+`session_archived` without a `turn_seq`. The next call continues the logical
+turn count in a new VM. Restoring the data and redeclaring the function
+produces the same sum, `32`.
