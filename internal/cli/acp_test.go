@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -436,6 +437,41 @@ func TestACPLocalModulesUseSessionRulesAndStartupMount(t *testing.T) {
 			t.Fatalf("session followed retargeted mount: %s", got)
 		}
 	})
+	t.Run("missing canonical mount", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "private-startup-mount")
+		writeDemo(t, dir, "original")
+		got := run(t, t.TempDir(), dir, func() {
+			if err := os.Rename(dir, dir+"-old"); err != nil {
+				t.Fatal(err)
+			}
+		})
+		checkDenied(t, got)
+		if strings.Contains(got, filepath.Base(dir)) {
+			t.Fatalf("module error exposed host path: %s", got)
+		}
+	})
+	t.Run("inaccessible mount parent", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("requires POSIX directory permissions")
+		}
+		parent := t.TempDir()
+		dir := filepath.Join(parent, "modules")
+		writeDemo(t, dir, "secret")
+		got := run(t, t.TempDir(), dir, func() {
+			if err := os.Chmod(parent, 0); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.Chmod(parent, 0o700); err != nil {
+					t.Error(err)
+				}
+			})
+			if _, err := os.Stat(dir); !errors.Is(err, os.ErrPermission) {
+				t.Skipf("cannot simulate permission denial: %v", err)
+			}
+		}, "--preset", "coding")
+		checkDenied(t, got)
+	})
 	t.Run("replaced canonical mount", func(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "modules")
 		writeDemo(t, dir, "original")
@@ -447,6 +483,75 @@ func TestACPLocalModulesUseSessionRulesAndStartupMount(t *testing.T) {
 		})
 		checkDenied(t, got)
 	})
+}
+
+func TestACPSessionWorkspaceErrorsStayPrivate(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "host-only-modules")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(t.TempDir(), "host-only-home")
+	env := mapEnv(map[string]string{"HOME": home, "USERPROFILE": home})
+	client, conn, stop := startCLITestACP(t, []string{"acp", "--modules-dir", dir, "--preset", "coding", "--confine-workdir"},
+		env, t.TempDir(), runSingleTurnCodeClient(`(await fs.read("marker.txt")).content`))
+	defer func() {
+		if code, stderr := stop(); code != ExitOK {
+			t.Errorf("ACP exit %d: %s", code, stderr)
+		}
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := conn.Initialize(ctx, acpsdk.InitializeRequest{ProtocolVersion: acpsdk.ProtocolVersionNumber}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dir, dir+"-old"); err != nil {
+		t.Fatal(err)
+	}
+
+	wd := filepath.Join(t.TempDir(), "private-workspace")
+	newSession := func() (acpsdk.NewSessionResponse, error) {
+		return conn.NewSession(ctx, acpsdk.NewSessionRequest{Cwd: wd, McpServers: []acpsdk.McpServer{}})
+	}
+	checkFailure := func(want string) {
+		t.Helper()
+		_, err := newSession()
+		var rpcErr *acpsdk.RequestError
+		if !errors.As(err, &rpcErr) || !strings.Contains(string(rpcErr.Data), want) {
+			t.Fatalf("want session error containing %q, got %v", want, err)
+		}
+		for _, private := range []string{filepath.Base(dir), filepath.Base(home), filepath.Base(wd)} {
+			if strings.Contains(err.Error(), private) {
+				t.Errorf("session error exposed host path: %v", err)
+			}
+		}
+	}
+	checkFailure("workspace")
+	if err := os.Mkdir(wd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(wd, ".doro.json")
+	if err := os.WriteFile(cfg, []byte(`{"guardrails":{"allowed_paths":["**/*"]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkFailure("allowed_paths")
+	if err := os.WriteFile(cfg, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wd, "marker.txt"), []byte("workspace-ready"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := newSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Prompt(ctx, acpsdk.PromptRequest{
+		SessionId: sess.SessionId, Prompt: []acpsdk.ContentBlock{acpsdk.TextBlock("read marker")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := client.text(); !strings.Contains(got, "workspace-ready") {
+		t.Fatalf("workspace unavailable without local modules: %s", got)
+	}
 }
 
 func TestMountedModuleGuardUsesWorkspaceRelativeDirectoryRules(t *testing.T) {
