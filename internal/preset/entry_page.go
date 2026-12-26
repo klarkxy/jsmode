@@ -83,7 +83,11 @@ func (p *entryPage) result(source string) mode.HostResult {
 		w.Reason = "maxEntries"
 		w.NextOffset = p.offset + len(p.items)
 		props["nextOffset"] = w.NextOffset
-		w.Hint = fmt.Sprintf("Continue with the same options and offset: %d until nextOffset is null.", w.NextOffset)
+		w.Hint = fmt.Sprintf("If needed, continue with the same options and offset: %d. Follow nextOffset until null and check complete.", w.NextOffset)
+	case "maxPatterns":
+		w.Hint = fmt.Sprintf("Split the glob into groups of at most %d expanded patterns and deduplicate the results.", maxGlobExpansions)
+	case "dedupLimit":
+		w.Hint = "Page each brace alternative separately and deduplicate the results."
 	case "lookaheadLimit":
 		w.Hint = fmt.Sprintf("Narrow the search or increase maxEntries (up to %d) and verify complete.", hardListMaxEntries)
 	default:
