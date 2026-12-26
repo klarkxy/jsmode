@@ -437,6 +437,7 @@ func TestMCPBridgeConnectBoundedConcurrency(t *testing.T) {
 	const totalServers = 12
 	var inFlight atomic.Int64
 	var peak atomic.Int64
+	var started atomic.Int64
 
 	specs := make([]MCPServerSpec, totalServers)
 	for i := 0; i < totalServers; i++ {
@@ -444,23 +445,29 @@ func TestMCPBridgeConnectBoundedConcurrency(t *testing.T) {
 		baseHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 			return srv
 		}, nil)
+		var firstPost sync.Once
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPost {
-				cur := inFlight.Add(1)
-				for {
-					prev := peak.Load()
-					if cur <= prev || peak.CompareAndSwap(prev, cur) {
-						break
+				// Count one blocked initialization per server. Handshake POSTs
+				// can overlap after a response has flushed, even after the
+				// client has returned its connection slot to the pool.
+				firstPost.Do(func() {
+					started.Add(1)
+					cur := inFlight.Add(1)
+					defer inFlight.Add(-1)
+					for {
+						prev := peak.Load()
+						if cur <= prev || peak.CompareAndSwap(prev, cur) {
+							break
+						}
 					}
-				}
-				defer inFlight.Add(-1)
-				timer := time.NewTimer(60 * time.Millisecond)
-				select {
-				case <-timer.C:
-				case <-r.Context().Done():
-					timer.Stop()
-					return
-				}
+					timer := time.NewTimer(60 * time.Millisecond)
+					defer timer.Stop()
+					select {
+					case <-timer.C:
+					case <-r.Context().Done():
+					}
+				})
 			}
 			baseHandler.ServeHTTP(w, r)
 		}))
@@ -477,6 +484,9 @@ func TestMCPBridgeConnectBoundedConcurrency(t *testing.T) {
 	}
 	defer bridge.Close()
 
+	if got := started.Load(); got != totalServers {
+		t.Fatalf("observed %d of %d initializations", got, totalServers)
+	}
 	gotPeak := peak.Load()
 	if gotPeak < 2 {
 		t.Errorf("peak concurrent connections = %d, want >= 2 (parallel)", gotPeak)
