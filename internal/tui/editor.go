@@ -116,8 +116,12 @@ func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode input
 		defer readlineHighlightMu.Unlock()
 	}
 
+	// A detached prompt may have been waiting for the previous editor read.
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if mode == aiInput {
-		// Never recall a raw question as executable JS (or as a nested answer).
+		// Keep raw questions out of executable JS history.
 		highlight := e.editor.Highlight
 		e.editor.History, e.editor.Highlight = e.aiHistory, nil
 		defer func() {
@@ -139,6 +143,11 @@ func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode input
 	}
 
 	e.editor.PromptWriter = func(w io.Writer) (int, error) {
+		// go-readline reserves four columns for horizontal scrolling. On a
+		// narrow terminal keep the label, and edit on a fresh line.
+		if width, _, err := e.editor.Tty.Size(); err == nil && width > 0 && width < VisibleDisplayWidth(prompt)+8 {
+			return io.WriteString(w, prompt+"\n")
+		}
 		return io.WriteString(w, prompt)
 	}
 	line, err := e.editor.ReadLine(ctx)
@@ -153,16 +162,20 @@ func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode input
 
 // AddHistory appends entry to the interactive history list.
 func (e *ReadlineEditor) AddHistory(entry string) {
-	e.addHistory(entry, e.history)
+	e.addHistory(entry, jsInput)
 }
 
-func (e *ReadlineEditor) addHistory(entry string, history *simplehistory.Container) {
+func (e *ReadlineEditor) addHistory(entry string, mode inputMode) {
 	if strings.TrimSpace(entry) == "" {
 		return
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	history.Add(entry)
+	if mode == aiInput {
+		e.aiHistory.Add(entry)
+	} else {
+		e.history.Add(entry)
+	}
 }
 
 // History returns the JS history. AI recall is isolated from executable input.
