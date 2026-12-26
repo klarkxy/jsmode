@@ -14,15 +14,53 @@ import (
 // Unlike auto.Pilot (always open), register the same resize callback as a TTY.
 type resizePilot struct {
 	auto.Pilot
-	resize func(int, int)
+	resize                 func(int, int)
+	beforeSize, duringSize int
 }
 
 func (p *resizePilot) IsOpen() bool { return p.resize != nil }
 func (p *resizePilot) Open(resize func(int, int)) error {
 	p.resize = resize
+	if p.beforeSize > 0 {
+		resize(p.beforeSize, 24)
+	}
 	return nil
 }
 func (p *resizePilot) Close() error { p.resize = nil; return nil }
+
+func (p *resizePilot) Size() (int, int, error) {
+	if p.duringSize > 0 {
+		p.resize(p.duringSize, 24)
+	}
+	return p.Pilot.Size()
+}
+
+func TestReadlineResizeInitialMeasurement(t *testing.T) {
+	const prompt = "user [JS] > "
+	for _, tc := range []struct {
+		name                 string
+		duringSize, wantView int
+	}{
+		{"supersedes earlier notification", 0, 16 - int(readline.ScrollMargin)},
+		{"keeps concurrent notification", 60, 60 - len(prompt) - int(readline.ScrollMargin)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			p := &resizePilot{beforeSize: 80, duringSize: tc.duringSize}
+			p.Width, p.Text = 16, []string{keys.Enter}
+			ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+			defer ed.Close()
+			ed.editor.AfterCommand = func(b *readline.Buffer) {
+				if got := int(b.ViewWidth()); got != tc.wantView {
+					t.Errorf("first key: view width %d, want %d", got, tc.wantView)
+				}
+			}
+			if _, err := ed.ReadLine(t.Context(), prompt); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
 
 func TestReadlineResizeDuringEdit(t *testing.T) {
 	for _, tc := range []struct {
@@ -101,6 +139,7 @@ func TestReadlineResizeWideCellAndQuotedKey(t *testing.T) {
 			// Ctrl+V is a nested read under readline's command lock.
 			pilot.Width = 8
 			p.resize(8, 24)
+			p.resize(0, 0) // A minimized terminal must not discard the last valid size.
 		case keys.CtrlL:
 			if !strings.Contains(out.String(), "\x1b[1G") {
 				t.Fatalf("queued resize was lost: %q", out.String())

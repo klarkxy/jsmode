@@ -59,6 +59,12 @@ func readWithPrompt(ctx context.Context, ed *readline.Editor, prompt string) (st
 }
 
 func (t *promptTTY) Size() (int, int, error) {
+	// Size supersedes notifications from Open. Leave the lock free during
+	// the measurement so a newer notification can queue for the first key.
+	t.mu.Lock()
+	t.pendingWidth = 0
+	t.mu.Unlock()
+
 	w, h, err := t.Tty.Size()
 	return t.layout(w), h, err
 }
@@ -91,6 +97,9 @@ func (t *promptTTY) writePrompt(w io.Writer) (int, error) {
 func (t *promptTTY) Open(resize func(int, int)) error {
 	t.resize = resize
 	return t.Tty.Open(func(w, h int) {
+		if w <= 0 {
+			return
+		}
 		t.mu.Lock()
 		defer t.mu.Unlock()
 		t.pendingWidth, t.pendingHeight = w, h
