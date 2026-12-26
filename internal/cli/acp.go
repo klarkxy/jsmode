@@ -382,7 +382,7 @@ func (a *App) runACP(args []string) int {
 						continue
 					}
 					if mod, ok := sharedRegistry.LookupNative(name); ok && mod != nil {
-						if rErr := reg.RegisterNativeWithDescription(name, mod.Description, mod.Exports); rErr != nil {
+						if rErr := reg.RegisterModule(*mod); rErr != nil {
 							_ = perSessRes.Close()
 							return mode.Options{}, nil, rErr
 						}
