@@ -61,6 +61,7 @@ func (m *moduleLoader) replaceModule(vm *goja.Runtime, key resolveKey, resolved 
 		cache:          maps.Clone(before.cache),
 		loadedPackages: maps.Clone(before.loadedPackages),
 		resolvedIDs:    maps.Clone(before.resolvedIDs),
+		pendingIDs:     maps.Clone(before.pendingIDs),
 		cycles:         slices.Clone(before.cycles),
 		loadedCount:    before.loadedCount - 1,
 		totalBytes:     before.totalBytes - old.sourceBytes,

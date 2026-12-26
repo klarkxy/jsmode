@@ -53,6 +53,7 @@ type moduleCache struct {
 	cache          map[string]*cjsModule
 	loadedPackages map[string]string
 	resolvedIDs    map[resolveKey]string
+	pendingIDs     map[resolveKey]string // cyclic reads awaiting successful target initialization
 	cycles         [][]string
 	loadedCount    int
 	totalBytes     int
@@ -76,6 +77,7 @@ func newModuleLoader(rt *Runtime, reg modules.Registry, limits modules.Limits, p
 			cache:          make(map[string]*cjsModule),
 			loadedPackages: make(map[string]string),
 			resolvedIDs:    make(map[resolveKey]string),
+			pendingIDs:     make(map[resolveKey]string),
 		},
 	}
 }
@@ -350,8 +352,11 @@ func (m *moduleLoader) requireFrom(vm *goja.Runtime, key resolveKey) goja.Value 
 	if cached := m.cache[resolved.ID]; cached != nil {
 		if cached.loaded {
 			m.resolvedIDs[key] = resolved.ID
+			return m.cachedExports(cached)
 		}
-		return m.cachedExports(cached)
+		exports := m.cachedExports(cached)
+		m.pendingIDs[key] = resolved.ID
+		return exports
 	}
 	return m.loadResolved(vm, key, resolved)
 }
@@ -374,19 +379,33 @@ func (m *moduleLoader) loadResolved(vm *goja.Runtime, key resolveKey, resolved *
 			modules.ErrModuleLimitExceeded, m.limits.MaxDepth, spec, strings.Join(chain, " -> "),
 		)))
 	}
-	if m.loadedCount+1 > m.limits.MaxModules {
+	if m.loadedCount >= m.limits.MaxModules {
 		panic(vm.NewGoError(fmt.Errorf(
 			"%w: max loaded modules %d exceeded while requiring %q (%s)",
 			modules.ErrModuleLimitExceeded, m.limits.MaxModules, spec, resolved.ID,
 		)))
 	}
 	sourceBytes := len(resolved.Source)
-	if m.totalBytes+sourceBytes > m.limits.MaxTotalBytes {
+	if sourceBytes > m.limits.MaxTotalBytes-m.totalBytes {
 		panic(vm.NewGoError(fmt.Errorf(
 			"%w: max total module bytes %d exceeded while requiring %q (%s, %d bytes)",
 			modules.ErrModuleLimitExceeded, m.limits.MaxTotalBytes, spec, resolved.ID, sourceBytes,
 		)))
 	}
+
+	// Reserve before any loader can reenter JS. A caught dependency failure
+	// releases just its own reservation, including during a replacement.
+	m.loadedCount++
+	m.totalBytes += sourceBytes
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			delete(m.cache, resolved.ID)
+			m.loadedCount--
+			m.totalBytes -= sourceBytes
+		}
+		m.finishCycleBindings(resolved.ID, succeeded)
+	}()
 
 	var exports goja.Value
 	switch resolved.Kind {
@@ -406,10 +425,23 @@ func (m *moduleLoader) loadResolved(vm *goja.Runtime, key resolveKey, resolved *
 			}
 		}
 	}
-	entry := m.cache[resolved.ID]
-	entry.origin, entry.sourceBytes = resolved.Origin, sourceBytes
 	m.resolvedIDs[key] = resolved.ID
+	succeeded = true
 	return exports
+}
+
+// An initializing parent can be shared with a reload attempt. Keeping
+// pending bindings in each cache view isolates reads by failed candidates.
+func (c *moduleCache) finishCycleBindings(id string, succeeded bool) {
+	for key, target := range c.pendingIDs {
+		if target != id {
+			continue
+		}
+		if succeeded {
+			c.resolvedIDs[key] = id
+		}
+		delete(c.pendingIDs, key)
+	}
 }
 
 func (m *moduleLoader) wrapResolveError(vm *goja.Runtime, spec string, err error) *goja.Object {
@@ -430,6 +462,27 @@ func (m *moduleLoader) wrapResolveError(vm *goja.Runtime, spec string, err error
 	return vm.NewGoError(fmt.Errorf("cannot load module %q%s: %w", spec, chainSuffix, err))
 }
 
+func newCJSModule(vm *goja.Runtime, resolved *modules.ResolvedModule, exports goja.Value, loaded bool) *cjsModule {
+	// Define own, mutable CommonJS metadata without invoking inherited setters.
+	obj := vm.NewObject()
+	define := func(name string, value goja.Value) {
+		_ = obj.DefineDataProperty(name, value, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+	}
+	id := vm.ToValue(resolved.ID)
+	define("id", id)
+	define("filename", id)
+	define("exports", exports)
+	define("loaded", vm.ToValue(loaded))
+	return &cjsModule{
+		id:          resolved.ID,
+		packageRoot: resolved.PackageRoot,
+		origin:      resolved.Origin,
+		sourceBytes: len(resolved.Source),
+		moduleObj:   obj,
+		loaded:      loaded,
+	}
+}
+
 func (m *moduleLoader) loadNative(vm *goja.Runtime, resolved *modules.ResolvedModule) goja.Value {
 	expObj, err := m.rt.BindNativeExports(vm, resolved.Native.Name, resolved.Native.Exports)
 	if err != nil {
@@ -440,18 +493,7 @@ func (m *moduleLoader) loadNative(vm *goja.Runtime, resolved *modules.ResolvedMo
 		Description: resolved.Native.Description,
 	})
 
-	modObj := vm.NewObject()
-	_ = modObj.Set("id", resolved.ID)
-	_ = modObj.Set("filename", resolved.ID)
-	_ = modObj.Set("exports", expObj)
-	_ = modObj.Set("loaded", true)
-
-	m.cache[resolved.ID] = &cjsModule{
-		id:        resolved.ID,
-		moduleObj: modObj,
-		loaded:    true,
-	}
-	m.loadedCount++
+	m.cache[resolved.ID] = newCJSModule(vm, resolved, expObj, true)
 	return expObj
 }
 
@@ -464,20 +506,7 @@ func (m *moduleLoader) loadJSON(vm *goja.Runtime, resolved *modules.ResolvedModu
 		panic(vm.NewGoError(fmt.Errorf("failed to parse JSON module %q: %w", resolved.ID, err)))
 	}
 
-	modObj := vm.NewObject()
-	_ = modObj.Set("id", resolved.ID)
-	_ = modObj.Set("filename", resolved.ID)
-	_ = modObj.Set("exports", val)
-	_ = modObj.Set("loaded", true)
-
-	m.cache[resolved.ID] = &cjsModule{
-		id:          resolved.ID,
-		packageRoot: resolved.PackageRoot,
-		moduleObj:   modObj,
-		loaded:      true,
-	}
-	m.loadedCount++
-	m.totalBytes += len(resolved.Source)
+	m.cache[resolved.ID] = newCJSModule(vm, resolved, val, true)
 	return val
 }
 
@@ -513,38 +542,14 @@ func (m *moduleLoader) loadJS(vm *goja.Runtime, resolved *modules.ResolvedModule
 	}
 
 	exportsObj := vm.NewObject()
-	modObj := vm.NewObject()
-	_ = modObj.Set("id", resolved.ID)
-	_ = modObj.Set("filename", resolved.ID)
-	_ = modObj.Set("exports", exportsObj)
-	_ = modObj.Set("loaded", false)
-
-	entry := &cjsModule{
-		id:          resolved.ID,
-		packageRoot: resolved.PackageRoot,
-		moduleObj:   modObj,
-		loaded:      false,
-	}
+	entry := newCJSModule(vm, resolved, exportsObj, false)
+	modObj := entry.moduleObj
 	localRequire := m.makeRequireFunc(vm, entry)
 
-	// Register in cache BEFORE running body to support CommonJS circular dependencies,
-	// and evict on any initialization failure so failed modules never pollute the cache.
+	// Publish partial exports for cycles. loadResolved evicts on failure.
 	m.cache[resolved.ID] = entry
 	m.loading = append(m.loading, resolved.ID)
-	m.loadedCount++
-	m.totalBytes += len(resolved.Source)
-
-	succeeded := false
-	defer func() {
-		if len(m.loading) > 0 {
-			m.loading = m.loading[:len(m.loading)-1]
-		}
-		if !succeeded {
-			delete(m.cache, resolved.ID)
-			m.loadedCount--
-			m.totalBytes -= len(resolved.Source)
-		}
-	}()
+	defer func() { m.loading = m.loading[:len(m.loading)-1] }()
 
 	dir := path.Dir(resolved.ID)
 	_, err = fn(
@@ -571,11 +576,10 @@ func (m *moduleLoader) loadJS(vm *goja.Runtime, resolved *modules.ResolvedModule
 		panic(vm.NewGoError(err))
 	}
 
-	// Read module.exports before marking succeeded so a throwing getter still evicts cache.
+	// A throwing exports getter still counts as failed initialization.
 	exports := modObj.Get("exports")
-	succeeded = true
-	entry.loaded = true
 	_ = modObj.Set("loaded", true)
+	entry.loaded = true
 	return exports
 }
 
