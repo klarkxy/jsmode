@@ -1,6 +1,7 @@
 package modules
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -123,6 +124,39 @@ type ModuleInfo struct {
 	Name        string `json:"name"`
 	Kind        string `json:"kind"` // "native" or "package"
 	Description string `json:"description,omitempty"`
+	// Help is opt-in documentation for a virtual package's entry point.
+	// It is never included in a serialized module listing.
+	Help *PackageHelp `json:"-"`
+}
+
+type registeredSource struct {
+	data []byte
+	help *PackageHelp
+}
+
+// PackageHelp describes a callable JavaScript export and its own members.
+// The summary is searchable. Longer notes are only shown on explicit lookup.
+type PackageHelp struct {
+	Summary string
+	Detail  string
+	Members map[string]string
+
+	// A snapshot should never label a different, nested or replaced export.
+	entryID string
+	source  []byte
+}
+
+// MatchesEntry checks the exact in-memory entry selected for this snapshot.
+// A custom registry may supply help without a static source to compare.
+func (h *PackageHelp) MatchesEntry(entry *ResolvedModule) bool {
+	return h.entryID == "" || (h.entryID == entry.ID && bytes.Equal(h.source, entry.Source))
+}
+
+func (h *PackageHelp) clone() *PackageHelp {
+	if h == nil {
+		return nil
+	}
+	return &PackageHelp{Summary: h.Summary, Detail: h.Detail, Members: maps.Clone(h.Members)}
 }
 
 // Registry defines the controlled CommonJS module boundary consumed by the engine.
@@ -152,7 +186,7 @@ type StaticRegistry struct {
 	mu              sync.RWMutex
 	initHostContext func(context.Context)
 	native          map[string]NativeModule
-	sources         map[string][]byte
+	sources         map[string]registeredSource
 	loader          SourceLoader
 }
 
@@ -160,7 +194,7 @@ type StaticRegistry struct {
 func NewStaticRegistry(loader SourceLoader) *StaticRegistry {
 	return &StaticRegistry{
 		native:  make(map[string]NativeModule),
-		sources: make(map[string][]byte),
+		sources: make(map[string]registeredSource),
 		loader:  loader,
 	}
 }
@@ -211,6 +245,12 @@ func (r *StaticRegistry) RegisterModule(m NativeModule) error {
 
 // RegisterSource registers an in-memory virtual source file at virtualPath (e.g. "/node_modules/mod-a/index.js").
 func (r *StaticRegistry) RegisterSource(virtualPath string, source []byte) error {
+	return r.RegisterSourceWithHelp(virtualPath, source, nil)
+}
+
+// RegisterSourceWithHelp replaces source and documentation atomically. Only
+// help on the file selected as a package entry point is advertised.
+func (r *StaticRegistry) RegisterSourceWithHelp(virtualPath string, source []byte, help *PackageHelp) error {
 	cleaned, err := cleanRegisteredVirtualPath(virtualPath)
 	if err != nil {
 		return err
@@ -219,7 +259,7 @@ func (r *StaticRegistry) RegisterSource(virtualPath string, source []byte) error
 	copy(copied, source)
 
 	r.mu.Lock()
-	r.sources[cleaned] = copied
+	r.sources[cleaned] = registeredSource{data: copied, help: help.clone()}
 	r.mu.Unlock()
 	return nil
 }
@@ -247,7 +287,7 @@ func (r *StaticRegistry) RegisterPackage(pkgName string, files map[string]string
 
 	r.mu.Lock()
 	for p, b := range prepared {
-		r.sources[p] = b
+		r.sources[p] = registeredSource{data: b}
 	}
 	r.mu.Unlock()
 	return nil
@@ -288,8 +328,7 @@ func (r *StaticRegistry) loadSourceWithOrigin(virtualPath string) ([]byte, strin
 
 	r.mu.RLock()
 	if src, ok := r.sources[cleaned]; ok {
-		copied := make([]byte, len(src))
-		copy(copied, src)
+		copied := slices.Clone(src.data)
 		r.mu.RUnlock()
 		return copied, "", nil
 	}
@@ -385,11 +424,17 @@ func (r *StaticRegistry) ListAvailable() []ModuleInfo {
 	// Verify each in-memory candidate package actually resolves via CommonJS rules
 	// (avoiding advertising .txt-only, ESM-only, or broken-exports packages).
 	for _, pkg := range candidatePkgs {
-		if r.CanResolvePackage(pkg) {
-			seen[pkg] = ModuleInfo{
-				Name: pkg,
-				Kind: "package",
+		if entry, err := Resolve(r, "", "", pkg); err == nil {
+			r.mu.RLock()
+			source := r.sources[entry.ID]
+			r.mu.RUnlock()
+			help := source.help.clone()
+			info := ModuleInfo{Name: pkg, Kind: "package", Help: help}
+			if help != nil {
+				help.entryID, help.source = entry.ID, source.data
+				info.Description = help.Summary
 			}
+			seen[pkg] = info
 		}
 	}
 

@@ -383,6 +383,7 @@ func (m *moduleLoader) requireFrom(vm *goja.Runtime, parent *cjsModule, spec str
 		exports = m.loadJSON(vm, resolved)
 	case modules.KindJS:
 		exports = m.loadJS(vm, resolved)
+		m.recordPackageHelp(vm, spec, resolved, exports)
 	default:
 		panic(vm.NewGoError(fmt.Errorf("%w: unknown module kind for %q", modules.ErrUnsupportedFormat, spec)))
 	}

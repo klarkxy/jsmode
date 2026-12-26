@@ -115,6 +115,13 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 			if nm, ok := r.modLoader.reg.LookupNative(name); ok && nm != nil {
 				return r.formatNativeModuleSpecHelp(nm)
 			}
+			if pkg, ok := r.modLoader.documentedPackage(name); ok {
+				status := "not yet loaded"
+				if r.modLoader.isAvailableLoaded(pkg) {
+					status = "loaded"
+				}
+				return joinHelp(fmt.Sprintf("module %q (package, %s): %s", name, status, pkg.Description), pkg.Help.Detail)
+			}
 			if mod, ok := r.modLoader.lookupLoadedPackage(name); ok && mod.moduleObj != nil {
 				if expVal, ok := safeGetProp(mod.moduleObj, "exports"); ok && expVal != nil {
 					if expObj, ok := expVal.(*goja.Object); ok {

@@ -9,7 +9,7 @@ import (
 // RegisterDollarModuleSource mounts the pure-JS `$` tagged template sugar module
 // at `require("$")` backed by `require("exec").run`.
 func registerDollarModuleSource(reg *mode.StaticRegistry) error {
-	return reg.RegisterSource("/node_modules/$/index.js", []byte(dollarModuleSource))
+	return reg.RegisterSourceWithHelp("/node_modules/$/index.js", []byte(dollarModuleSource), dollarHelp())
 }
 
 // CodingGlobalsBootstrapJS installs the standard coding window globals
