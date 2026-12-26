@@ -132,6 +132,7 @@ func ParseMCPServerSpecs(rawSpecs []string) ([]MCPServerSpec, error) {
 
 type mcpServerEntry struct {
 	session  *mcp.ClientSession
+	index    *toolIndex
 	rawURL   string
 	redacted string
 }
@@ -223,7 +224,14 @@ func ConnectMCPBridgeWithOptions(ctx context.Context, specs []MCPServerSpec, opt
 	defer cancelGroup()
 
 	sem := make(chan struct{}, maxMCPConnectConcurrency)
+	bridge := &MCPBridge{
+		sessions:       make(map[string]mcpServerEntry, len(prepared)),
+		names:          make([]string, 0, len(prepared)),
+		maxResultBytes: maxBytes,
+		secrets:        secrets,
+	}
 	sessions := make([]*mcp.ClientSession, len(prepared))
+	indices := make([]*toolIndex, len(prepared))
 
 	var (
 		wg       sync.WaitGroup
@@ -256,10 +264,12 @@ func ConnectMCPBridgeWithOptions(ctx context.Context, specs []MCPServerSpec, opt
 			}
 
 			connCtx, cancel := context.WithTimeout(groupCtx, defaultMCPConnectTimeout)
+			index := &toolIndex{changed: make(chan struct{}, 1)}
+			indices[idx] = index
 			client := mcp.NewClient(&mcp.Implementation{
 				Name:    "doro-mcp-bridge",
 				Version: "v0.1.0",
-			}, nil)
+			}, &mcp.ClientOptions{ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) { index.invalidate(false) }})
 			cs, err := client.Connect(connCtx, p.transport, nil)
 			cancel()
 			if err != nil {
@@ -267,6 +277,7 @@ func ConnectMCPBridgeWithOptions(ctx context.Context, specs []MCPServerSpec, opt
 				return
 			}
 			sessions[idx] = cs
+			bridge.watchTools(groupCtx, p.spec.Name, mcpServerEntry{session: cs, rawURL: p.spec.URL, redacted: p.redacted, index: index})
 		}(i, item)
 	}
 	wg.Wait()
@@ -282,15 +293,10 @@ func ConnectMCPBridgeWithOptions(ctx context.Context, specs []MCPServerSpec, opt
 		return nil, firstErr
 	}
 
-	bridge := &MCPBridge{
-		sessions:       make(map[string]mcpServerEntry, len(prepared)),
-		names:          make([]string, 0, len(prepared)),
-		maxResultBytes: maxBytes,
-		secrets:        secrets,
-	}
 	for i, p := range prepared {
 		bridge.sessions[p.spec.Name] = mcpServerEntry{
 			session:  sessions[i],
+			index:    indices[i],
 			rawURL:   p.spec.URL,
 			redacted: p.redacted,
 		}
@@ -412,7 +418,11 @@ func (b *MCPBridge) Register(reg *mode.StaticRegistry) error {
 				return b.callTool(ctx, serverName, strings.TrimSpace(toolName), callArgs)
 			})),
 		}
-		if err := reg.RegisterNative("mcp/"+serverName, modExports); err != nil {
+		entry, err := b.getSession(serverName)
+		if err != nil {
+			return err
+		}
+		if err := reg.RegisterModule(mode.NativeModule{Name: "mcp/" + serverName, Exports: modExports, Discover: entry.index.snapshot}); err != nil {
 			return fmt.Errorf("register mcp/%s module: %w", serverName, err)
 		}
 	}
@@ -431,6 +441,7 @@ func (b *MCPBridge) Close() error {
 		b.closed = true
 		sessions := make([]*mcp.ClientSession, 0, len(b.sessions))
 		for k, entry := range b.sessions {
+			entry.index.invalidate(true)
 			sessions = append(sessions, entry.session)
 			delete(b.sessions, k)
 		}
@@ -480,37 +491,7 @@ func (b *MCPBridge) listTools(ctx context.Context, serverName string) (any, erro
 		return nil, err
 	}
 
-	var out []any
-	var cursor string
-	for page := 0; page < maxMCPToolsPages; page++ {
-		var params *mcp.ListToolsParams
-		if cursor != "" {
-			params = &mcp.ListToolsParams{Cursor: cursor}
-		}
-		res, err := entry.session.ListTools(ctx, params)
-		if err != nil {
-			return nil, fmt.Errorf("mcp %q list tools: %s", serverName, b.redactErrorText(err.Error(), entry.rawURL, entry.redacted))
-		}
-		for _, t := range res.Tools {
-			schema, err := normalizeWireValue(t.InputSchema)
-			if err != nil {
-				schema = nil
-			}
-			out = append(out, map[string]any{
-				"name":        t.Name,
-				"description": t.Description,
-				"inputSchema": schema,
-			})
-		}
-		if res.NextCursor == "" {
-			break
-		}
-		cursor = res.NextCursor
-	}
-	if out == nil {
-		out = []any{}
-	}
-	return out, nil
+	return b.fetchTools(ctx, serverName, entry, false)
 }
 
 func (b *MCPBridge) callTool(ctx context.Context, serverName, toolName string, args map[string]any) (any, error) {
