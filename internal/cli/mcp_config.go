@@ -29,6 +29,7 @@ type MCPConfigFile struct {
 	Guardrails     *MCPGuardrailsJSON `json:"guardrails,omitempty"`
 	ModulesDir     string             `json:"modules_dir,omitempty"`
 	MCPServers     []string           `json:"mcp_servers,omitempty"`
+	CLI            []CLIDeclaration   `json:"cli,omitempty"`
 	TrustMode      *bool              `json:"trust_mode,omitempty"`
 	Timeout        *string            `json:"timeout,omitempty"`
 	MaxResultBytes *int               `json:"max_result_bytes,omitempty"`
@@ -90,6 +91,7 @@ type ResolvedMCPConfig struct {
 	Guardrails       preset.PathGuardConfig
 	ModulesDir       string
 	MCPServers       []string
+	CLI              []CLIDeclaration
 	TrustMode        *bool
 	Timeout          *time.Duration
 	MaxResultBytes   *int
@@ -175,6 +177,9 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 		}
 	}
 	if isWSConfig {
+		if len(file.CLI) > 0 {
+			return ResolvedMCPConfig{}, fmt.Errorf("CLI discovery requires explicit host configuration outside workspace .doro.json")
+		}
 		if file.Guardrails != nil && len(file.Guardrails.AllowedPaths) > 0 {
 			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: %w", cleanPath, ErrWorkspaceAllowlistNotAllowed)
 		}
@@ -188,6 +193,10 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 		Namespace: strings.TrimSpace(file.Namespace),
 	}
 
+	if err := validateDeclarations(file.CLI); err != nil {
+		return ResolvedMCPConfig{}, err
+	}
+	res.CLI = file.CLI
 	// presets
 	seenPresets := make(map[string]bool, len(file.Presets))
 	for i, p := range file.Presets {
@@ -524,6 +533,9 @@ func applyMCPConfigFile(cfg ResolvedMCPConfig, common *CommonFlags, pool *MCPPoo
 	}
 	if !visited["modules-dir"] && cfg.ModulesDir != "" {
 		common.ModulesDir = cfg.ModulesDir
+	}
+	if !visited["cli"] {
+		common.CLI = slices.Clone(cfg.CLI)
 	}
 	if !visited["mcp-server"] && len(cfg.MCPServers) > 0 {
 		common.MCPServers = slices.Clone(cfg.MCPServers)

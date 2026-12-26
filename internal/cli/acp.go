@@ -375,6 +375,12 @@ func (a *App) runACP(args []string) int {
 			if buildErr != nil {
 				return mode.Options{}, nil, buildErr
 			}
+			if len(sessCommon.CLI) > 0 {
+				if err := addCLIMetadata(perSessRes.Registry, sessCommon, preset.NewSecretScrubberFromEnv(os.Environ(), baseSecrets...)); err != nil {
+					_ = perSessRes.Close()
+					return mode.Options{}, nil, err
+				}
+			}
 			if sharedRegistry != nil {
 				reg := perSessRes.EnsureRegistry(loader)
 				for _, name := range sharedRegistry.ListNative() {
@@ -382,7 +388,7 @@ func (a *App) runACP(args []string) int {
 						continue
 					}
 					if mod, ok := sharedRegistry.LookupNative(name); ok && mod != nil {
-						if rErr := reg.RegisterNativeWithDescription(name, mod.Description, mod.Exports); rErr != nil {
+						if rErr := reg.RegisterModule(*mod); rErr != nil {
 							_ = perSessRes.Close()
 							return mode.Options{}, nil, rErr
 						}
