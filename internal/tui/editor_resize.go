@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -288,6 +289,32 @@ func (t *promptTTY) redraw() {
 	b.Out.Flush()
 }
 
+// A WSL process can share Windows Terminal's ConPTY. Don't infer reflow
+// from WSL alone or from an inherited session inside another terminal.
+func reflowsCursorLine() bool {
+	return runtime.GOOS == "windows" ||
+		(os.Getenv("WSL_DISTRO_NAME") != "" && os.Getenv("WT_SESSION") != "" &&
+			os.Getenv("TMUX") == "" && os.Getenv("STY") == "" &&
+			os.Getenv("SSH_TTY") == "" && os.Getenv("TERM_PROGRAM") != "vscode")
+}
+
+// ConPTY moves a double-width rune to the next row intact, leaving a gap.
+func reflowCell(column, columns int, m readline.Moji) int {
+	width := int(m.Width())
+	if _, ok := m.(moji.RawCodePoint); ok && width == 2 && column%columns == columns-1 {
+		column++
+	}
+	return column + width
+}
+
+func reflowText(s string, columns int) int {
+	column := 0
+	for _, m := range readline.StringToMoji(s) {
+		column = reflowCell(column, columns, m)
+	}
+	return column
+}
+
 // ConPTY reflows the old line before delivering a shrink. The cursor may
 // land in the middle of that line, with old input both above and below it.
 // On terminals that truncate instead, only the explicit label row is safe
@@ -302,20 +329,15 @@ func (t *promptTTY) clearPrompt(next int) {
 			up = 1
 		}
 	}
-	if runtime.GOOS == "windows" && next > 0 && next < t.width {
+	if next > 0 && next < t.width && reflowsCursorLine() {
 		cursor := 0
 		if !t.wrapped {
-			cursor = t.columns
+			cursor = reflowText(StripANSI(t.prompt), next)
 		} else if up > 0 {
-			up += (int(readline.GetStringWidth(label)) - 1) / next
+			up += (reflowText(label, next) - 1) / next
 		}
 		for _, cell := range b.Buffer[b.ViewStart:b.Cursor] {
-			width := int(cell.Moji.Width())
-			// ConPTY moves a double-width rune to the next row intact.
-			if _, ok := cell.Moji.(moji.RawCodePoint); ok && width == 2 && cursor%next == next-1 {
-				cursor++
-			}
-			cursor += width
+			cursor = reflowCell(cursor, next, cell.Moji)
 		}
 		up += cursor / next
 	}

@@ -237,6 +237,8 @@ func TestReadlineResizeBeforeWideInput(t *testing.T) {
 }
 
 func TestReadlineResizeClearsOldPrompt(t *testing.T) {
+	// A generic Unix terminal may truncate the cursor line, even on WSL.
+	t.Setenv("WT_SESSION", "")
 	const prompt = "user [JS] > "
 	input := strings.Repeat("中", 22)
 	var out bytes.Buffer
@@ -457,5 +459,64 @@ func TestReadlineResizeWhileQuoting(t *testing.T) {
 		if err != nil || got != keys.CtrlW+input {
 			t.Fatalf("got %q, err=%v", got, err)
 		}
+	}
+}
+
+func TestReadlineResizeReflowsWidePrompt(t *testing.T) {
+	// Measured with both native and WSL output in a ConPTY resized to
+	// five columns. Each pair of CJK glyphs leaves a one-column gap.
+	t.Setenv("WSL_DISTRO_NAME", "Ubuntu")
+	t.Setenv("WT_SESSION", "test")
+	for _, key := range []string{"TMUX", "STY", "TERM_PROGRAM", "SSH_TTY"} {
+		t.Setenv(key, "")
+	}
+	for _, tc := range []struct {
+		name, prompt, input string
+		width, up           int
+	}{
+		{"inline", "\x1b[36m中文中文中文\x1b[0m> ", "", 80, 3},
+		{"label", "\x1b[36m中文中文中文中\x1b[0m> ", "", 20, 4},
+		{"continue into input", "中文中文中文中", "a中", 80, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			p := &resizePilot{}
+			p.Width, p.Text = tc.width, []string{keys.Enter}
+			if tc.input != "" {
+				p.Text = append([]string{tc.input}, p.Text...)
+			}
+			p.OnGetKey = func(pilot *auto.Pilot) error {
+				if pilot.Text[0] == keys.Enter {
+					out.Reset()
+					p.resize(5, 24)
+					want := fmt.Sprintf("\x1b[%dA\r\x1b[0J", tc.up)
+					if !strings.HasPrefix(out.String(), want) {
+						t.Errorf("want %q before repaint, got %q", want, out.String())
+					}
+				}
+				return nil
+			}
+			ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+			defer ed.Close()
+			if got, err := ed.ReadLine(t.Context(), tc.prompt); err != nil || got != tc.input {
+				t.Fatalf("got %q, err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestNestedWSLDoesNotAssumeReflow(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("WSL uses the Unix build")
+	}
+	t.Setenv("WSL_DISTRO_NAME", "Ubuntu")
+	t.Setenv("WT_SESSION", "inherited")
+	for _, name := range []string{"TMUX", "STY", "SSH_TTY", "TERM_PROGRAM"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, "vscode")
+			if reflowsCursorLine() {
+				t.Errorf("unsafe to move above the label with %s set", name)
+			}
+		})
 	}
 }
