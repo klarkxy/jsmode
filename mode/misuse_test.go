@@ -13,6 +13,15 @@ type unlistedRegistry struct{ *mode.StaticRegistry }
 
 func (unlistedRegistry) ListAvailable() []mode.ModuleInfo { return nil }
 
+func TestCustomHintsRedactBeforeClipping(t *testing.T) {
+	const secret = "private-keep-me-hidden"
+	opts := mode.Options{MisuseHints: []mode.MisuseHint{{Module: "x", Message: strings.Repeat("a", 375) + secret}}, Redact: func(s string) string { return strings.ReplaceAll(s, secret, "***") }}
+	res, err := mode.Run(t.Context(), opts, mode.Request{Code: `require("x")`})
+	if !errors.Is(err, mode.ErrModuleNotFound) || res.Error == nil || strings.Contains(res.Error.Message, "private") || !strings.Contains(res.Error.Message, "***") {
+		t.Fatalf("%+v %v", res, err)
+	}
+}
+
 func TestMisuseHintsOnlySuggestVisibleCapabilities(t *testing.T) {
 	reg := mode.NewStaticRegistry(nil)
 	if err := reg.RegisterNative("fs", map[string]any{

@@ -481,14 +481,21 @@ const (
 	esmHint      = ` (hint: ESM import/export syntax is not supported. For imports use CommonJS require("..."). For turn results use return or a final expression. To find modules, ` + discoverHint + `)`
 )
 
+func (r *Runtime) boundedHint(s string, limit int) string {
+	if r.redact != nil {
+		s = r.redact(s)
+	}
+	return trimToUTF8Bytes(s, limit)
+}
+
 func (r *Runtime) requireHint(spec string) string {
 	for _, h := range r.misuseHints {
 		if h.Member == "" && h.Module == spec && h.Message != "" {
-			return trimToUTF8Bytes(h.Message, maxHintBytes)
+			return r.boundedHint(h.Message, maxHintBytes)
 		}
 	}
 	if reason, ok := r.unavailableCaps[spec]; ok {
-		return "unavailable: " + trimToUTF8Bytes(reason, 192) + ". " + discoverHint
+		return "unavailable: " + r.boundedHint(reason, 192) + ". " + discoverHint
 	}
 
 	var candidates []string
@@ -515,7 +522,7 @@ func (r *Runtime) enrichRuntimeError(ev *EvalError) {
 		return
 	}
 	if hint := r.runtimeHint(ev.Message); hint != "" {
-		ev.Message += " (hint: " + trimToUTF8Bytes(hint, maxHintBytes) + ")"
+		ev.Message += " (hint: " + r.boundedHint(hint, maxHintBytes) + ")"
 	}
 }
 
