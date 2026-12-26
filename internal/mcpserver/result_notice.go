@@ -9,7 +9,9 @@ import (
 	"github.com/klarkxy/doro/mode"
 )
 
-var missingHistoryRef = regexp.MustCompile(`^ReferenceError: _[1-9][0-9]* is not defined$`)
+// The VM can append a recovery hint to the same ReferenceError. Preserve the
+// MCP notice as well, since only the caller knows if the window was one-shot.
+var missingHistoryRef = regexp.MustCompile(`^ReferenceError: _[1-9][0-9]* is not defined( \(hint: [^\r\n]+\))?$`)
 
 // Keep the existing MCP envelope. A reference describes the value returned
 // by the script, never the completeness of a file, search, or tool response.

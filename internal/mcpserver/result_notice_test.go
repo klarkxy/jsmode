@@ -90,6 +90,20 @@ func TestMCPResultHistoryEvictionAndDeletion(t *testing.T) {
 	}
 }
 
+func TestMissingHistoryRefWithRuntimeHint(t *testing.T) {
+	for message, want := range map[string]bool{
+		"ReferenceError: _3 is not defined":                            true,
+		"ReferenceError: _3 is not defined (hint: call help())":        true,
+		"ReferenceError: _0 is not defined":                            false,
+		"ReferenceError: otherName is not defined (hint: call help())": false,
+		"ReferenceError: _3 is not defined in some other object":       false,
+	} {
+		if missingHistoryRef.MatchString(message) != want {
+			t.Errorf("incorrect history recovery classification for %q", message)
+		}
+	}
+}
+
 func TestMCPResultIndependentNotices(t *testing.T) {
 	sub := host.SubmitResult{State: host.StateHot, Result: mode.Result{
 		HasResult: true, ResultRef: "_42", Truncated: true, LogsTruncated: true, BackgroundLogsTruncated: true,
