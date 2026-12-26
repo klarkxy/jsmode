@@ -25,7 +25,7 @@ func TestMCPPreviewRedactsWholeKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer srv.Close()
-	for _, code := range []string{
+	for i, code := range []string{
 		`({"fixture-sensitive-field": 1})`,               // only the redacted key exceeds the limit
 		`[{"fixture-sensitive-field": "x".repeat(200)}]`, // conversion stops before a full snapshot
 		`({"fixture-sensitive-field": undefined})`,       // non-JSON formatter
@@ -35,8 +35,13 @@ func TestMCPPreviewRedactsWholeKeys(t *testing.T) {
 			t.Fatalf("code=%s: %+v (%v)", code, out, err)
 		}
 		wire, err := json.Marshal(out)
-		if err != nil || strings.Contains(string(wire), "fixture-sensitive") || !strings.Contains(string(wire), "MASK") {
+		if err != nil || strings.Contains(string(wire), "fixture") {
 			t.Fatalf("unmasked field: %s (%v)", wire, err)
+		}
+		// The complete snapshot must show the replacement. A partial
+		// sample may safely omit an oversized field altogether.
+		if i == 0 && !strings.Contains(string(wire), "MASK") {
+			t.Fatalf("missing snapshot mask: %s", wire)
 		}
 		if data, err := json.Marshal(out.Result); err != nil || len(data) > budget {
 			t.Fatalf("result bytes=%d err=%v", len(data), err)

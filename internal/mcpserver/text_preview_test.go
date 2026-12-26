@@ -53,6 +53,7 @@ func TestMCPTextPreviewMaskedOffsets(t *testing.T) {
 }
 
 func TestMCPEmptyPreviewBudget(t *testing.T) {
+	const emptyError = `Object.assign(new Error(), {toString: () => ""})`
 	for _, budget := range []int{1, 2} {
 		srv, err := New(Config{TrustMode: true, DisableArchive: true, MaxResultBytes: budget,
 			Redact: func(s string) string { return strings.ReplaceAll(s, "undefined", "") }})
@@ -60,7 +61,7 @@ func TestMCPEmptyPreviewBudget(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { srv.Close() })
-		for _, code := range []string{"undefined", `""`, "42"} {
+		for _, code := range []string{"undefined", emptyError, `""`, "42"} {
 			_, out, err := srv.handleRunCode(t.Context(), nil, RunCodeInput{Session: "tiny", Code: code})
 			if err != nil || !out.HasResult || out.IsUndefined != (code == "undefined") {
 				t.Fatalf("budget=%d code=%s: %+v, %v", budget, code, out, err)
@@ -75,8 +76,14 @@ func TestMCPEmptyPreviewBudget(t *testing.T) {
 				if present || !out.Preview || !out.Truncated {
 					t.Fatalf("budget=%d code=%s: %s", budget, code, raw)
 				}
-			} else if !present || len(result) > budget || out.Truncated || out.Preview != out.IsUndefined {
-				t.Fatalf("budget=%d code=%s: %s", budget, code, raw)
+			} else {
+				want := `""`
+				if code == "42" {
+					want = "42"
+				}
+				if !present || string(result) != want || out.Truncated || out.Preview != (out.IsUndefined || code == emptyError) {
+					t.Fatalf("budget=%d code=%s: %s", budget, code, raw)
+				}
 			}
 		}
 	}
