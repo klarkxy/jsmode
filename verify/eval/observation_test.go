@@ -1,9 +1,11 @@
 package eval
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"io"
+	"math/big"
 	"os"
 	"testing"
 
@@ -17,20 +19,65 @@ var observationFile = flag.String("eval-observation", "", "one manually curated,
 // live evaluation toggle or session directory is involved. Never echo a
 // submitted document or validation error that may contain its values.
 func validPair(schema *llm.OutputSchema, data []byte) bool {
-	if schema.ValidateJSON(string(data)) != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') || !validPairFields(dec, true) {
 		return false
 	}
-	// All free-form identifiers are at the top level. Arm strings are enums.
-	var pair map[string]any
-	if err := json.Unmarshal(data, &pair); err != nil {
-		return false
-	}
-	for _, v := range pair {
-		if label, ok := v.(string); ok && label != evidence.SanitizeString(label) {
+	_, err := dec.Token()
+	return err == io.EOF && schema.ValidateJSON(string(data)) == nil
+}
+
+// Check the pair and its two flat arms before schema decoding can overwrite
+// duplicate keys or round fractional numbers. The opening brace is consumed.
+func validPairFields(dec *json.Decoder, root bool) bool {
+	seen := make(map[string]bool)
+	var success bool
+	var input, output uint64
+	for dec.More() {
+		tok, err := dec.Token()
+		key, ok := tok.(string)
+		if err != nil || !ok || seen[key] {
 			return false
 		}
+		seen[key] = true
+		value, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		switch v := value.(type) {
+		case json.Delim:
+			if !root || v != '{' || !validPairFields(dec, false) {
+				return false
+			}
+		case string:
+			if root && v != evidence.SanitizeString(v) {
+				return false
+			}
+			if key == "result" {
+				success = v == "ok"
+			}
+		case json.Number:
+			// Accept exact integers such as 1.0 and 10e-1 in the same
+			// range as the schema compiler's unsigned integer literals.
+			n, ok := new(big.Rat).SetString(v.String())
+			if !ok || !n.IsInt() || !n.Num().IsUint64() || (root && n.Sign() == 0) {
+				return false
+			}
+			// Cache and reasoning may already be included in the totals.
+			switch key {
+			case "input_tokens", "cached_input_tokens":
+				input = max(input, n.Num().Uint64())
+			case "output_tokens", "reasoning_tokens":
+				output = max(output, n.Num().Uint64())
+			}
+		}
 	}
-	return true
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		return false
+	}
+	const maxTotalTokens = 40_000
+	return !success || (input <= maxTotalTokens && output <= maxTotalTokens-input)
 }
 
 func TestObservation(t *testing.T) {
@@ -79,14 +126,16 @@ func TestObservation(t *testing.T) {
 		data, err := json.Marshal(pair)
 		check(t, err)
 		if validPair(schema, data) != want {
-			t.Fatalf("expected valid=%t", want)
+			t.Errorf("expected valid=%t", want)
 		}
 	}
 	expect(true)
 	a := pair["a"].(map[string]any)
-	a["input_tokens"] = 0
-	expect(false)
-	a["input_tokens"] = nil
+	for _, key := range []string{"input_tokens", "context_bytes", "output_bytes"} {
+		a[key] = 0
+		expect(false)
+		a[key] = nil
+	}
 	pair["layer"] = "model"
 	expect(false)
 	pair["model"], pair["effort"] = "unit-test", "medium"
@@ -96,6 +145,45 @@ func TestObservation(t *testing.T) {
 	a["answer_ok"], a["complete"], a["effects_ok"] = true, true, true
 	a["rereads"] = 0
 	expect(true)
+
+	// Exercise raw JSON before a map or float conversion can discard evidence.
+	data, err := json.Marshal(pair)
+	check(t, err)
+	for _, tc := range []struct{ name, from, to string }{
+		{"duplicate label", `"host":`, `"host":"doro-synth-secret-redaction","host":`},
+		{"duplicate arm", `"a":`, `"a":{"extra":true},"a":`},
+		{"escaped duplicate", `"result":`, `"res\u0075lt":"other","result":`},
+		{"rounded trial", `"trial":1`, `"trial":0.99999999999999999999`},
+		{"rounded count", `"rereads":0`, `"rereads":9007199254740992.1`},
+		{"underflow", `"rereads":0`, `"rereads":-1e-999`},
+	} {
+		if validPair(schema, bytes.Replace(data, []byte(tc.from), []byte(tc.to), 1)) {
+			t.Errorf("accepted %s", tc.name)
+		}
+	}
+
+	a["context_bytes"], a["output_bytes"] = 0, 42
+	pair["trial"], a["rereads"] = json.Number("1.0"), json.Number("10e-1")
+	a["model_rounds"], a["tool_calls"], a["elapsed_ms"] = 8, 8, 45000
+	a["input_tokens"], a["output_tokens"] = 35000, 5000
+	a["cached_input_tokens"], a["reasoning_tokens"] = 20000, 1000
+	expect(true)
+	for _, key := range []string{"model_rounds", "tool_calls", "elapsed_ms", "input_tokens", "output_tokens"} {
+		saved := a[key].(int)
+		a[key] = saved + 1
+		expect(false)
+		a["result"] = "budget"
+		expect(true)
+		a[key], a["result"] = saved, "ok"
+	}
+	a["input_tokens"], a["output_tokens"] = nil, nil
+	a["cached_input_tokens"] = json.Number("18446744073709551615")
+	expect(false)
+	a["result"] = "budget"
+	expect(true)
+	a["result"], a["cached_input_tokens"] = "ok", nil
+	expect(true)
+
 	a["rereads"] = -1
 	expect(false)
 	a["rereads"] = nil

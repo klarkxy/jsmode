@@ -53,6 +53,7 @@
     "count": {"type":["integer","null"],"minimum":0},
     "noModel": {"properties": {
       "first_selected":{"type":"null"}, "misselected":{"type":"null"}, "model_rounds":{"type":"null"},
+      "context_bytes":{"type":"null"}, "output_bytes":{"type":"null"},
       "input_tokens":{"type":"null"}, "output_tokens":{"type":"null"},
       "cached_input_tokens":{"type":"null"}, "reasoning_tokens":{"type":"null"}
     }},
@@ -104,7 +105,8 @@
       },
       "if": {"properties": {"result":{"const":"ok"}}},
       "then": {"properties": {
-        "answer_ok":{"const":true}, "complete":{"const":true}, "effects_ok":{"const":true}
+        "answer_ok":{"const":true}, "complete":{"const":true}, "effects_ok":{"const":true},
+        "model_rounds":{"maximum":8}, "tool_calls":{"maximum":8}, "elapsed_ms":{"maximum":45000}
       }}
     }
   }
