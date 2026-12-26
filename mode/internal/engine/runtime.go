@@ -296,6 +296,8 @@ const slotBootstrapJS = `(function(takePendingErr) {
   const uncurryThis = Function.prototype.bind.bind(Function.prototype.call);
   const hasOwn = uncurryThis(Object.prototype.hasOwnProperty);
   const propIsEnum = uncurryThis(Object.prototype.propertyIsEnumerable);
+  const lookupGetter = uncurryThis(Object.prototype.__lookupGetter__);
+  const lookupSetter = uncurryThis(Object.prototype.__lookupSetter__);
   const createObj = Object.create;
   // Keep local require help as long as its function is reachable, even across reloads.
   const requireDocs = new WeakMap();
@@ -501,23 +503,15 @@ const slotBootstrapJS = `(function(takePendingErr) {
     return out;
   }
   function safeGetOwnDesc(obj, key) {
-    const d = getOwnDesc(obj, key);
-    if (!d) return null;
+    // Goja builds descriptors by assignment, which can call prototype
+    // setters. Check ownership first so neither lookup walks a proxy prototype.
+    if (!hasOwn(obj, key)) return null;
     const out = createObj(null);
-    out.enumerable = !!propIsEnum(obj, key);
-    const hasVal = hasOwn(d, "value");
-    const hasGetProp = hasOwn(d, "get");
-    const hasSetProp = hasOwn(d, "set");
-    if (!hasVal && !hasGetProp && !hasSetProp) {
-      out.unreadable = true;
-      return out;
-    }
-    const hasGet = hasGetProp && d.get !== undefined;
-    const hasSet = hasSetProp && d.set !== undefined;
-    out.isAccessor = hasGet || hasSet || (!hasVal && (hasGetProp || hasSetProp));
-    out.hasGet = hasGet;
-    out.hasSet = hasSet;
-    out.value = (!out.isAccessor && hasVal) ? d.value : undefined;
+    out.enumerable = propIsEnum(obj, key);
+    out.hasGet = lookupGetter(obj, key) !== undefined;
+    out.hasSet = lookupSetter(obj, key) !== undefined;
+    out.isAccessor = out.hasGet || out.hasSet;
+    if (!out.isAccessor) out.value = obj[key];
     return out;
   }
   function safeOwnNames(obj, limit) {
@@ -1595,10 +1589,8 @@ func (r *Runtime) recordSyntheticError(err error) {
 	})
 }
 
-// Keep internal JS helpers such as the reload wrapper out of user locations
-// for both synchronous exceptions and rejected promises.
 func (e *EvalError) setStack(frames []StackFrame) {
-	e.Stack = slices.DeleteFunc(frames, func(f StackFrame) bool { return f.Filename == bootstrapFilename })
+	e.Stack = frames
 	for _, f := range e.Stack {
 		if f.Line > 0 {
 			e.Filename, e.Line, e.Column = f.Filename, f.Line, f.Column
@@ -1701,22 +1693,36 @@ func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *Eval
 	return ev
 }
 
+func (r *Runtime) sourceLocation(filename string, line int) (string, int) {
+	// External stacks may contain the same virtual paths. Only unwrap
+	// marked programs, without clamping old closures to a newer source.
+	if id, ok := strings.CutPrefix(filename, cjsSourcePrefix); ok {
+		return id, mapWrapperLine(line, 0)
+	}
+	if count, ok := r.turnLines.Load(filename); ok {
+		return filename, mapWrapperLine(line, count.(int))
+	}
+	return filename, line
+}
+
 func (r *Runtime) mapOneStackFrame(f goja.StackFrame) StackFrame {
 	pos := f.Position()
-	line := pos.Line
-	col := pos.Column
-	if lineCountAny, ok := r.turnLines.Load(pos.Filename); ok {
-		line = mapWrapperLine(line, lineCountAny.(int))
-	}
+	filename, line := r.sourceLocation(pos.Filename, pos.Line)
 	return StackFrame{
 		FuncName: f.FuncName(),
-		Filename: pos.Filename,
+		Filename: filename,
 		Line:     line,
-		Column:   col,
+		Column:   pos.Column,
 	}
 }
 
 func (r *Runtime) mapStackFrames(raw []goja.StackFrame) []StackFrame {
+	// Filter before counting visible frames. Goja owns the original stack,
+	// which may also be formatted later as a promise rejection.
+	internal := func(f goja.StackFrame) bool { return f.SrcName() == bootstrapFilename }
+	if slices.ContainsFunc(raw, internal) {
+		raw = slices.DeleteFunc(slices.Clone(raw), internal)
+	}
 	if len(raw) > maxStackFrames {
 		omitted := len(raw) - stackHeadFrameCount - stackTailFrameCount
 		out := make([]StackFrame, 0, stackHeadFrameCount+1+stackTailFrameCount)
@@ -1775,9 +1781,9 @@ func (r *Runtime) parseJSStackString(stackStr string) []StackFrame {
 		if _, err := fmt.Sscanf(parts[len(parts)-1], "%d", &col); err != nil {
 			continue
 		}
-		fname := strings.Join(parts[:len(parts)-2], ":")
-		if lineCountAny, ok := r.turnLines.Load(fname); ok {
-			ln = mapWrapperLine(ln, lineCountAny.(int))
+		fname, ln := r.sourceLocation(strings.Join(parts[:len(parts)-2], ":"), ln)
+		if fname == bootstrapFilename {
+			continue
 		}
 		frames = append(frames, StackFrame{
 			FuncName: funcName,
