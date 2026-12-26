@@ -81,13 +81,13 @@ func withServer(ctx context.Context, bin, dir string, profile bool, run func(*cl
 	if err != nil {
 		return err
 	}
-	start := time.Now()
+	start := now()
 	if err := cmd.Start(); err != nil {
 		return err
 	}
 	c := &client{in: in, out: bufio.NewReader(out), calls: make(map[string]*Call)}
 	err = c.initialize()
-	c.startupUS = time.Since(start).Microseconds()
+	c.startupUS = now().Sub(start).Microseconds()
 	if err == nil {
 		err = run(c)
 	}
@@ -150,16 +150,16 @@ func (c *client) initialize() error {
 }
 
 func (c *client) send(m *Call, id, method string, params any) error {
-	start := time.Now()
+	start := now()
 	b, err := json.Marshal(frame{"2.0", id, method, params})
 	if err != nil {
 		return err
 	}
 	b = append(b, '\n')
-	encoded := time.Now()
+	encoded := now()
 	n, err := c.in.Write(b)
 	m.EncodeUS += encoded.Sub(start).Microseconds()
-	m.WriteUS += time.Since(encoded).Microseconds()
+	m.WriteUS += now().Sub(encoded).Microseconds()
 	m.Sent += int64(n)
 	if err == nil && n != len(b) {
 		return io.ErrShortWrite
@@ -169,7 +169,7 @@ func (c *client) send(m *Call, id, method string, params any) error {
 
 func (c *client) exchange(m *Call, method string, params any, afterWrite func(*Call) error) (reply, error) {
 	var r reply
-	start := time.Now()
+	start := now()
 	if err := c.send(m, m.ID, method, params); err != nil {
 		return r, err
 	}
@@ -178,16 +178,16 @@ func (c *client) exchange(m *Call, method string, params any, afterWrite func(*C
 			return r, err
 		}
 	}
-	wait := time.Now()
+	wait := now()
 	b, err := c.out.ReadBytes('\n')
-	received := time.Now()
+	received := now()
 	if err != nil {
 		return r, fmt.Errorf("read %s response: %w", method, err)
 	}
 	if err := json.Unmarshal(b, &r); err != nil {
 		return r, errors.New("invalid MCP response")
 	}
-	end := time.Now()
+	end := now()
 	if r.Version != "2.0" || r.ID != m.ID {
 		return r, errors.New("unexpected MCP response ID or version")
 	}
