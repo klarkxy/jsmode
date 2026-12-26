@@ -71,6 +71,47 @@ func TestPreviewLengthFastPaths(t *testing.T) {
 	}
 }
 
+func TestPreviewLengthReleasedAfterFailedTurn(t *testing.T) {
+	for _, kind := range []ErrorKind{ErrKindRuntime, ErrKindInterrupted} {
+		t.Run(string(kind), func(t *testing.T) {
+			r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: 64})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			cached := func() bool {
+				ch := make(chan bool, 1)
+				if !r.loop.RunOnLoop(func(*goja.Runtime) { ch <- r.lastPreviewLength.value != nil }) {
+					t.Fatal("loop closed")
+				}
+				return <-ch
+			}
+			mustEval(t, r, "inputs.text", map[string]any{"text": strings.Repeat("界", 50000)})
+			if !cached() {
+				t.Fatal("expected a cached import")
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			stop := NewSyncFunc("stop", func(context.Context, []any) (any, error) {
+				cancel()
+				return nil, nil
+			})
+			end := `throw Error("failed")`
+			if kind == ErrKindInterrupted {
+				end = `inputs.stop(); await new Promise(() => {})`
+			}
+			_, err = r.Eval(ctx, `globalThis._ = undefined; delete globalThis._1; `+end, map[string]any{"stop": stop})
+			var ev *EvalError
+			if !errors.As(err, &ev) || ev.Kind != kind || ev.Stuck {
+				t.Fatalf("expected %s, got %v", kind, err)
+			}
+			if cached() {
+				t.Fatal("failed turn retained the deleted import")
+			}
+		})
+	}
+}
+
 func TestCancelImportedPreviewKeepsSession(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

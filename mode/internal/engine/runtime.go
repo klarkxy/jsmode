@@ -993,6 +993,11 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 	r.registerScope(scope)
 	r.loop.EnterScope(scopeID)
 	defer func() {
+		// Failed, interrupted and exiting turns bypass sendResult but may
+		// already have dropped the last import from all JS bindings.
+		if r.samplePreviews && (err != nil || result.ExitRequested) {
+			r.loop.RunOnLoop(func(*goja.Runtime) { r.lastPreviewLength = importedPreviewLength{} })
+		}
 		scope.takeSourceWarnings(&result)
 		r.loop.LeaveScope(scopeID)
 		r.unregisterScope(scopeID)
