@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/klarkxy/doro/internal/preset"
@@ -49,6 +50,381 @@ func TestDirPackagesFollowCommonJSBeforeLimit(t *testing.T) {
 	}
 	if names := loader.(mode.PackageLister).ListPackages(); !slices.Equal(names, []string{"main", "z"}) {
 		t.Fatalf("unexpected package list: %v", names)
+	}
+}
+
+func TestDirPackagesSingleFilesInBothLayouts(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{
+		"package.json", "@root/package.json", "@root/file.cjs", "@root/data.json",
+		"node_modules/package.json", "node_modules/nested.js", "node_modules/data.json",
+		"node_modules/@nested/package.json", "node_modules/@nested/file.js", "node_modules/@nested/data.cjs",
+		"node_modules/.hidden.cjs", "node_modules/@nested/.hidden.js", "node_modules/ignored.mjs",
+		"shadow.js", "blocked.js", "node_modules/blocked.js",
+	} {
+		writeLocalModule(t, root, name, "{}")
+	}
+	writeLocalModule(t, root, "node_modules/shadow.js", "visible")
+	loader, err := NewGuardedDirSourceLoader(root, preset.PathGuardConfig{ProtectedPaths: []string{
+		filepath.Join(root, "shadow.js"), filepath.Join(root, "node_modules", "blocked.js"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loader.(*dirSourceLoader).Close()
+	reg := mode.NewStaticRegistry(loader)
+	want := []string{"@nested/data", "@nested/file", "@root/data", "@root/file", "data", "nested", "shadow"}
+	if names := reg.ListSourcePackages(); !slices.Equal(names, want) {
+		t.Errorf("listed %v, want %v", names, want)
+	}
+	for _, name := range want {
+		if !reg.CanResolvePackage(name) {
+			t.Errorf("cannot resolve %q", name)
+		}
+	}
+	if data, err := loader.Load("/node_modules/shadow.js"); err != nil || string(data) != "visible" {
+		t.Errorf("wrong shadow: %q, %v", data, err)
+	}
+	if reg.CanResolvePackage("blocked") {
+		t.Error("fell back to a root file after a denied node_modules read")
+	}
+}
+
+func TestLocalListingCountsVisiblePackagesBeforeCapping(t *testing.T) {
+	dir := t.TempDir()
+	loader, err := NewDirSourceLoader(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loader.(*dirSourceLoader).Close()
+	reg := mode.NewStaticRegistry(loader)
+	for i := range maxScannedModuleNames {
+		name := fmt.Sprintf("a%03d", i)
+		writeLocalModule(t, dir, name+".js", "local")
+		if err := reg.RegisterNative(name, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"common", "@scope/common"} {
+		writeLocalModule(t, dir, name+".cjs", "local")
+		if err := reg.RegisterSource("/node_modules/"+name+".cjs", []byte("module.exports = 42")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeLocalModule(t, dir, "z.js", "local")
+	if got := reg.ListSourcePackages(); !slices.Equal(got, []string{"z"}) {
+		t.Fatalf("hidden names consumed listing slots: %v", got)
+	}
+}
+
+func TestLocalPackageListingHonorsRegistryPrecedence(t *testing.T) {
+	root := t.TempDir()
+	for _, path := range []string{"keep.js", "native.js", "node_modules/@scope/blocked.js", "extra.js"} {
+		writeLocalModule(t, root, path, "module.exports = 1")
+	}
+	loader, err := NewDirSourceLoader(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loader.(*dirSourceLoader).Close()
+	reg := mode.NewStaticRegistry(loader)
+	if err := reg.RegisterNative("native", map[string]any{"value": 42}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterPackage("@scope/blocked", map[string]string{
+		"package.json": `{"exports":{"./other":"./other.js"}}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterPackage("extra", map[string]string{"notes.txt": "notes"}); err != nil {
+		t.Fatal(err)
+	}
+	if names := reg.ListSourcePackages(); !slices.Equal(names, []string{"keep"}) {
+		t.Fatalf("loader-only summary includes a shadowed name: %v", names)
+	}
+	if reg.CanResolvePackage("@scope/blocked") {
+		t.Fatal("fixture must reject the unexported package root")
+	}
+	var visible []string
+	for _, m := range reg.ListAvailable() {
+		visible = append(visible, m.Kind+":"+m.Name)
+	}
+	if !slices.Equal(visible, []string{"package:extra", "package:keep", "native:native"}) {
+		t.Fatalf("available names disagree with resolution: %v", visible)
+	}
+}
+
+func discoveryLoader(t *testing.T, dir string) *dirSourceLoader {
+	t.Helper()
+	loader, err := NewDirSourceLoader(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := loader.(*dirSourceLoader)
+	t.Cleanup(func() { l.Close() })
+	return l
+}
+
+func TestDirDiscoveryUsesMemoryParentBeforeNameLimit(t *testing.T) {
+	dir := t.TempDir()
+	reg := mode.NewStaticRegistry(discoveryLoader(t, dir))
+	for _, scope := range []string{"", "@scope/"} {
+		if err := reg.RegisterSource("/node_modules/"+scope+"package.json", []byte(`{"type":"module"}`)); err != nil {
+			t.Fatal(err)
+		}
+		writeLocalModule(t, dir, scope+"package.json", `{"type":"commonjs"}`)
+		writeLocalModule(t, dir, scope+"blocked.js", "module.exports = 1")
+		if reg.CanResolvePackage(scope + "blocked") {
+			t.Fatalf("expected %sblocked.js to be rejected as ESM", scope)
+		}
+	}
+	// A higher-priority disk .js rejected as ESM also blocks a memory .cjs.
+	writeLocalModule(t, dir, "@scope/mixed.js", "")
+	if err := reg.RegisterSource("/node_modules/@scope/mixed.cjs", nil); err != nil {
+		t.Fatal(err)
+	}
+	for i := range maxScannedModuleNames {
+		writeLocalModule(t, dir, fmt.Sprintf("a%03d.js", i), "")
+	}
+	writeLocalModule(t, dir, "node_modules/@scope/ok.cjs", "")
+	writeLocalModule(t, dir, "z.cjs", "")
+	if got := reg.ListSourcePackages(); !slices.Equal(got, []string{"@scope/ok", "z"}) {
+		t.Errorf("loader names after ESM filtering: %v", got)
+	}
+	for _, m := range reg.ListAvailable() {
+		if !reg.CanResolvePackage(m.Name) {
+			t.Fatalf("advertised unresolvable package %q", m.Name)
+		}
+	}
+}
+
+type recordingDirLoader struct {
+	*dirSourceLoader
+	reads []string
+}
+
+func (l *recordingDirLoader) LoadSourceWithOrigin(p string) ([]byte, string, error) {
+	l.reads = append(l.reads, p)
+	return l.dirSourceLoader.LoadSourceWithOrigin(p)
+}
+
+func TestDirDiscoverySharesManifestBudgetWithMemory(t *testing.T) {
+	dir := t.TempDir()
+	l := &recordingDirLoader{dirSourceLoader: discoveryLoader(t, dir)}
+	reg := mode.NewStaticRegistry(l)
+	for _, name := range []string{"large", "mixed", "shadow"} {
+		if err := reg.RegisterSource("/node_modules/"+name+".cjs", []byte("module.exports = 'memory'")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The oversized manifest must be skipped. The other two cannot both fit.
+	manifest := "{}" + strings.Repeat(" ", maxManifestBytes/2)
+	writeLocalModule(t, dir, "large/package.json", manifest+strings.Repeat(" ", maxManifestBytes/2))
+	writeLocalModule(t, dir, "mixed/package.json", manifest)
+	writeLocalModule(t, dir, "shadow.js", "module.exports = 'disk'")
+	writeLocalModule(t, dir, "z/package.json", manifest)
+	writeLocalModule(t, dir, "z/index.js", "module.exports = 'z'")
+	sess, err := mode.New(mode.Options{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	result, err := sess.Submit(t.Context(), mode.Request{Code: `require.available().join(",")`})
+	if len(l.reads) != 0 {
+		t.Errorf("discovery used explicit reads: %v", l.reads)
+	}
+	if err != nil || result.Value != "mixed,shadow" {
+		t.Errorf("shared manifest budget: %+v, %v", result, err)
+	}
+	result, err = sess.Submit(t.Context(), mode.Request{
+		Code: `[require("large"), require("shadow"), require("z")].join(",")`,
+	})
+	if err != nil || result.Value != "memory,disk,z" {
+		t.Fatalf("explicit require: %+v, %v", result, err)
+	}
+}
+
+func TestDirDiscoverySharesProbesWithMemory(t *testing.T) {
+	dir := t.TempDir()
+	reg := mode.NewStaticRegistry(discoveryLoader(t, dir))
+	// Each memory .cjs needs two disk misses, package.json and .js.
+	const limit = maxModuleProbes / 2
+	for i := range limit + 1 {
+		if err := reg.RegisterSource(fmt.Sprintf("/node_modules/m%04d.cjs", i), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeLocalModule(t, dir, "z.cjs", "")
+	if got := reg.ListAvailable(); len(got) != limit || got[limit-1].Name != fmt.Sprintf("m%04d", limit-1) {
+		t.Fatalf("expected first %d memory candidates, got %d names", limit, len(got))
+	}
+	if !reg.CanResolvePackage("z") {
+		t.Fatal("exhausted discovery probes affected explicit resolution")
+	}
+}
+
+func TestDirDiscoveryWithClosedMount(t *testing.T) {
+	l := discoveryLoader(t, t.TempDir())
+	reg := mode.NewStaticRegistry(l)
+	if err := reg.RegisterPackage("standalone", map[string]string{
+		"package.json": `{"exports":"./entry.cjs"}`, "entry.cjs": "",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterSource("/node_modules/mixed.cjs", nil); err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	if got := reg.ListAvailable(); len(got) != 1 || got[0].Name != "standalone" || reg.CanResolvePackage("mixed") {
+		t.Fatalf("closed mount must deny disk probes and preserve memory-only resolution: %v", got)
+	}
+}
+
+func TestDirPackagesLimitInvalidCandidates(t *testing.T) {
+	root := t.TempDir()
+	writeLocalModule(t, root, "a.cjs", "visible")
+	for i := range maxModuleCandidates - 1 {
+		writeLocalModule(t, root, fmt.Sprintf("bad%03d/package.json", i), "{")
+	}
+	writeLocalModule(t, root, "z.cjs", "available on demand")
+	reg, err := NewDirModuleRegistry(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if names := reg.ListSourcePackages(); !slices.Equal(names, []string{"a"}) {
+		t.Errorf("candidate budget: %v", names)
+	}
+	if !reg.CanResolvePackage("z") {
+		t.Fatal("discovery limit affected explicit resolution")
+	}
+}
+
+func TestDirPackageEntryBudgetSharedAcrossDirectories(t *testing.T) {
+	dir := t.TempDir()
+	writeLocalModule(t, dir, "node_modules/a.js", "a")
+	writeLocalModule(t, dir, "node_modules/b.js", "b")
+	loader, err := NewDirSourceLoader(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := loader.(*dirSourceLoader)
+	defer l.Close()
+	root, err := l.openRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	budget := &moduleScanBudget{entries: 2}
+	for _, name := range []string{".", "node_modules"} {
+		if got := l.readModuleDir(root, name, budget); len(got) != 1 {
+			t.Fatalf("expected one entry from %q, got %v", name, got)
+		}
+	}
+	// File.ReadDir(0) would read the entire directory again.
+	if got := l.readModuleDir(root, "node_modules", budget); len(got) != 0 {
+		t.Fatalf("read past directory budget: %v", got)
+	}
+}
+
+func TestDirPackageProbeBudgetSpansNestedMain(t *testing.T) {
+	dir := t.TempDir()
+	writeLocalModule(t, dir, "pkg/package.json", `{"main":"./sub"}`)
+	writeLocalModule(t, dir, "pkg/sub/package.json", `{"main":"./entry.cjs"}`)
+	writeLocalModule(t, dir, "pkg/sub/entry.cjs", "ok")
+	loader, err := NewDirSourceLoader(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := loader.(*dirSourceLoader)
+	defer l.Close()
+	root, err := l.openRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	// Both manifests and the three extension misses fit, but the entry does not.
+	budget := &moduleScanBudget{probes: 5, manifestBytes: maxManifestBytes}
+	if mode.NewStaticRegistry(l.probeLoader(root, budget)).CanResolvePackage("pkg") || budget.probes != 0 {
+		t.Fatalf("nested main exceeded probe budget: %+v", budget)
+	}
+	if !mode.NewStaticRegistry(l).CanResolvePackage("pkg") {
+		t.Fatal("discovery probes affected explicit nested resolution")
+	}
+}
+
+func TestDirPackagesLimitManifestReads(t *testing.T) {
+	root := t.TempDir()
+	// A manifest that cannot fit should be skipped without reading a prefix.
+	writeLocalModule(t, root, "a/package.json", "{}"+strings.Repeat(" ", maxManifestBytes))
+	writeLocalModule(t, root, "a/index.js", "oversized manifest")
+	writeLocalModule(t, root, "b.cjs", "visible")
+	// Invalid JSON still costs bytes. The next valid manifest fits exactly.
+	writeLocalModule(t, root, "c/package.json", strings.Repeat(" ", maxManifestBytes/2-1)+"{")
+	const manifest = `{"main":"./entry.cjs"}`
+	writeLocalModule(t, root, "d/package.json", manifest+strings.Repeat(" ", maxManifestBytes/2-len(manifest)))
+	writeLocalModule(t, root, "d/entry.cjs", "last verified")
+	writeLocalModule(t, root, "z.cjs", "after budget")
+	reg, err := NewDirModuleRegistry(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if names := reg.ListSourcePackages(); !slices.Equal(names, []string{"b", "d"}) {
+		t.Errorf("manifest budget: %v", names)
+	}
+	if !reg.CanResolvePackage("a") || !reg.CanResolvePackage("z") {
+		t.Fatal("manifest budget affected explicit resolution")
+	}
+}
+
+func TestDirPackageSnapshotIsolatedByGuardAndMount(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "mount")
+	writeLocalModule(t, dir, "pkg/index.js", "ok")
+	writeLocalModule(t, dir, "pkg/package.json", "{}")
+	mount, err := NewModuleMount(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mount.Close()
+	loader, err := mount.Loader(nil, preset.PathGuardConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := loader.(*dirSourceLoader)
+	var clients sync.WaitGroup
+	for range 8 {
+		clients.Go(func() {
+			names := l.ListPackages()
+			if !slices.Equal(names, []string{"pkg"}) {
+				t.Errorf("shared scan: %v", names)
+				return
+			}
+			names[0] = "changed"
+		})
+	}
+	clients.Wait()
+	guarded, err := mount.Loader(nil, preset.PathGuardConfig{ProtectedPaths: []string{"index.js"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if names := guarded.(mode.PackageLister).ListPackages(); len(names) != 0 {
+		t.Errorf("reused snapshot from another guard: %v", names)
+	}
+	// Each long-lived window must see nested manifest changes immediately.
+	writeLocalModule(t, dir, "pkg/package.json", "{")
+	if names := l.ListPackages(); len(names) != 0 {
+		t.Errorf("stale names after nested edit: %v", names)
+	}
+	writeLocalModule(t, dir, "pkg/package.json", "{}")
+	if names := l.ListPackages(); !slices.Equal(names, []string{"pkg"}) {
+		t.Fatalf("refreshed scan: %v", names)
+	}
+	if err := os.Rename(dir, filepath.Join(parent, "old")); err != nil {
+		t.Fatal(err)
+	}
+	writeLocalModule(t, dir, "new.js", "replacement")
+	if names := l.ListPackages(); len(names) != 0 {
+		t.Errorf("returned snapshot or rescanned replaced mount: %v", names)
 	}
 }
 
@@ -166,10 +542,12 @@ func TestDirPackageScanRejectsReplacedRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeLocalModule(t, dir, "node_modules/@scope/new/index.js", "new")
-	if src, _, err := l.load(root, "/node_modules/old.js", false); err != nil || string(src) != "old" {
+	if src, _, err := l.load(root, "/node_modules/old.js", nil); err != nil || string(src) != "old" {
 		t.Fatalf("scan handle lost original source: %q, %v", src, err)
 	}
-	if names := l.listPackages(root); len(names) != 0 {
+	budget := &moduleScanBudget{entries: maxModuleEntries, probes: maxModuleProbes, manifestBytes: maxManifestBytes}
+	reg := mode.NewStaticRegistry(l.probeLoader(root, budget))
+	if names := l.listPackages(root, budget, reg.CanResolvePackage); len(names) != 0 {
 		t.Fatalf("stale scan returned %v", names)
 	}
 	if names := l.ListPackages(); len(names) != 0 {
