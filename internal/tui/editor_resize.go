@@ -197,7 +197,16 @@ func (t *promptTTY) GetKey() (string, error) {
 			if b.Cursor < len(b.Buffer) && b.GetWidthBetween(b.ViewStart, b.Cursor+1) > b.ViewWidth() {
 				b.RepaintAfterPrompt()
 			}
-		case keys.Up, keys.Down, keys.CtrlP, keys.CtrlN, keys.CtrlT:
+		case keys.CtrlT:
+			// In readline v1.16.2 the end-of-line swap records the undo
+			// range starting past the pair. Swapping from the last cell
+			// transposes the same pair and records its actual start.
+			if b.Cursor == len(b.Buffer) && b.Cursor >= 2 {
+				b.Cursor--
+				b.ViewStart = min(b.ViewStart, b.Cursor)
+			}
+			fallthrough
+		case keys.Up, keys.Down, keys.CtrlP, keys.CtrlN:
 			// History always prints at least the last cell. Transposing can
 			// also expand a tab past the edge. Run the edit off-screen and
 			// let redraw fit its result before the first visible paint.

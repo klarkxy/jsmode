@@ -520,3 +520,16 @@ func TestNestedWSLDoesNotAssumeReflow(t *testing.T) {
 		})
 	}
 }
+
+func TestReadlineUndoTransposedTab(t *testing.T) {
+	for _, width := range []int{2, 5, 80} {
+		p := &resizePilot{}
+		p.Width, p.Text = width, []string{"abc\t", keys.CtrlT, keys.CtrlZ, keys.Enter}
+		ed := NewReadlineEditor(ReadlineConfig{Writer: &bytes.Buffer{}, Tty: p})
+		got, err := ed.ReadLine(t.Context(), "user > ")
+		ed.Close()
+		if err != nil || got != "abc\t" {
+			t.Fatalf("width %d: got %q, err=%v", width, got, err)
+		}
+	}
+}
