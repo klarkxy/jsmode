@@ -24,13 +24,19 @@ type plannedCall struct {
 
 // PrepareHost emits the synthetic inputs only on explicit request. One line
 // is one run_code submission. The operator controls host restarts and clocks.
-func PrepareHost(dir string, n, rows int, dst io.Writer) error {
+func PrepareHost(dir string, n, rows int, dst io.Writer) (err error) {
 	if err := validate(n, rows); err != nil {
 		return err
 	}
 	if err := os.Mkdir(dir, 0700); err != nil {
 		return err
 	}
+	// Only a directory created by this attempt belongs to us.
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, os.RemoveAll(dir))
+		}
+	}()
 	if err := fixture(dir, rows); err != nil {
 		return err
 	}

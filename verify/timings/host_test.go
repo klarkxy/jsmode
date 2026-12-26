@@ -3,7 +3,9 @@ package timings
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -68,6 +70,36 @@ func checkPlan(t *testing.T, r *Report) {
 	if err != nil || bytes.Contains(out, []byte("private-")) || bytes.Contains(out, []byte("small.json")) ||
 		bytes.Contains(out, []byte(`"result":`)) || bytes.Contains(out, []byte(`"code":`)) {
 		t.Fatal("leaked raw data")
+	}
+}
+
+// Fail after a complete JSONL line, when the entire fixture already exists.
+type interruptedPlan struct{ bytes.Buffer }
+
+func (w *interruptedPlan) Write(p []byte) (int, error) {
+	if w.Len() != 0 {
+		return 0, io.ErrClosedPipe
+	}
+	return w.Buffer.Write(p)
+}
+
+func TestPrepareHostRetry(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "fixture")
+	var dst interruptedPlan
+	if err := PrepareHost(dir, 1, 1, &dst); !errors.Is(err, io.ErrClosedPipe) || dst.Len() == 0 {
+		t.Fatalf("expected interrupted plan, got %v", err)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed preparation left its directory: %v", err)
+	}
+	if err := PrepareHost(dir, 1, 1, io.Discard); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if err := PrepareHost(dir, 1, 2, io.Discard); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("expected existing directory error, got %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "work", "1.jsonl")); err != nil || string(data) != "{\"n\":1}\n" {
+		t.Fatalf("existing fixture changed: %q, %v", data, err)
 	}
 }
 
