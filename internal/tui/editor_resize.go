@@ -5,10 +5,12 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
 
+	"github.com/clipperhouse/uax29/v2/graphemes"
 	"github.com/nyaosorg/go-readline-ny"
 	"github.com/nyaosorg/go-readline-ny/keys"
 	"github.com/nyaosorg/go-readline-ny/moji"
@@ -32,6 +34,8 @@ type promptTTY struct {
 	clipped   bool
 	buffer    *readline.Buffer
 	inCommand bool
+	quoted    *quotedKey
+	oldPrefix []reflowCell // Non-nil during an off-screen edit, even for an empty prefix.
 
 	mu            sync.Mutex
 	waiting       bool
@@ -40,10 +44,15 @@ type promptTTY struct {
 	resize        func(int, int)
 }
 
+type quotedKey struct {
+	key string
+	err error
+}
+
 func readWithPrompt(ctx context.Context, ed *readline.Editor, prompt string) (string, error) {
 	ed.Init() // Resolve the default TTY and install readline's own render hooks.
 	term := &promptTTY{Tty: ed.Tty, prompt: prompt, columns: int(readline.GetStringWidth(StripANSI(prompt)))}
-	writer, render, after := ed.PromptWriter, ed.OnAfterRender, ed.AfterCommand
+	out, writer, render, after := ed.Out, ed.PromptWriter, ed.OnAfterRender, ed.AfterCommand
 	ed.Tty, ed.PromptWriter = term, term.writePrompt
 	ed.OnAfterRender = func(b *readline.Buffer, available int) {
 		// The initial empty line is drawn before the first GetKey.
@@ -56,12 +65,15 @@ func readWithPrompt(ctx context.Context, ed *readline.Editor, prompt string) (st
 	ed.AfterCommand = func(b *readline.Buffer) {
 		term.buffer = b
 		term.inCommand = false
+		if term.oldPrefix != nil {
+			b.Out = out
+		}
 		if after != nil {
 			after(b)
 		}
 	}
 	defer func() {
-		ed.Tty, ed.PromptWriter = term.Tty, writer
+		ed.Out, ed.Tty, ed.PromptWriter = out, term.Tty, writer
 		ed.OnAfterRender, ed.AfterCommand = render, after
 	}()
 	return ed.ReadLine(ctx)
@@ -154,28 +166,55 @@ func (t *promptTTY) Open(resize func(int, int)) error {
 }
 
 func (t *promptTTY) GetKey() (string, error) {
-	// Quoted insert and incremental search read more keys while holding
-	// readline's command lock. Defer any resize until that command returns.
 	if t.inCommand {
+		if q := t.quoted; q != nil {
+			t.quoted = nil
+			return q.key, q.err
+		}
+		// Incremental search still owns readline's command lock.
 		return t.Tty.GetKey()
 	}
 	t.mu.Lock()
 	t.waiting = true
 	t.redraw()
+	t.oldPrefix = nil
 	t.mu.Unlock()
 
 	key, err := t.Tty.GetKey()
+	// A quoted insert consumes exactly one more key. Wait for it here
+	// while resize can still repaint the original line without deadlock.
+	if err == nil && (key == keys.CtrlV || key == keys.CtrlQ) {
+		t.quoted = &quotedKey{}
+		t.quoted.key, t.quoted.err = t.Tty.GetKey()
+	}
 	t.mu.Lock()
 	t.waiting = false
 	t.mu.Unlock()
 
-	// ForwardChar drops at most two cells when scrolling, and SwapChar
-	// drops just one. Bring the entire next cell into view before either
-	// command writes directly to the terminal.
-	b := t.buffer
-	if b != nil && (key == keys.Right || key == keys.CtrlF || key == keys.CtrlT) &&
-		b.Cursor < len(b.Buffer) && b.GetWidthBetween(b.ViewStart, b.Cursor+1) > b.ViewWidth() {
-		b.RepaintAfterPrompt()
+	if b := t.buffer; b != nil && err == nil {
+		switch cmd := b.LookupCommand(key); cmd {
+		case readline.CmdForwardChar, readline.CmdForwardCharOrAcceptPredict:
+			// ForwardChar drops at most two cells. Bring the entire next
+			// cell into view before the command writes directly.
+			if b.Cursor < len(b.Buffer) && b.GetWidthBetween(b.ViewStart, b.Cursor+1) > b.ViewWidth() {
+				b.RepaintAfterPrompt()
+			}
+		case readline.CmdSwapChar, readline.CmdPreviousHistory, readline.CmdNextHistory,
+			readline.CmdQuotedInsert, readline.CmdUndo:
+			// History can force a wide cell on screen. A tab inserted,
+			// restored or moved may scroll the view before its position
+			// is known. Fit the result before the first visible paint.
+			t.oldPrefix = cursorPrefix(b)
+			b.Out = bufio.NewWriter(io.Discard)
+
+			// In readline v1.16.2 the end-of-line swap records the undo
+			// range starting past the pair. Swapping from the last cell
+			// transposes the same pair and records its actual start.
+			if cmd == readline.CmdSwapChar && b.Cursor == len(b.Buffer) && b.Cursor >= 2 {
+				b.Cursor--
+				b.ViewStart = min(b.ViewStart, b.Cursor)
+			}
+		}
 	}
 	t.inCommand = true
 	return key, err
@@ -230,9 +269,11 @@ func (t *promptTTY) redraw() {
 	}
 	need, changed := t.fitCells()
 	if !resized {
-		// Edits such as transposing a tab can change the visible span
-		// without changing either the widest cell or its clipping.
-		if !changed && need == t.minWidth && b.GetWidthBetween(b.ViewStart, b.Cursor) <= b.ViewWidth() {
+		if !changed && need == t.minWidth {
+			if t.oldPrefix != nil || b.GetWidthBetween(b.ViewStart, b.Cursor) > b.ViewWidth() {
+				b.RepaintAfterPrompt()
+				b.Out.Flush()
+			}
 			return
 		}
 		t.clearPrompt(t.width)
@@ -257,6 +298,48 @@ func (t *promptTTY) redraw() {
 	b.Out.Flush()
 }
 
+// A WSL process can share Windows Terminal's ConPTY. Don't infer reflow
+// from WSL alone or from an inherited session inside another terminal.
+func reflowsCursorLine() bool {
+	return runtime.GOOS == "windows" ||
+		(os.Getenv("WSL_DISTRO_NAME") != "" && os.Getenv("WT_SESSION") != "" &&
+			os.Getenv("TMUX") == "" && os.Getenv("STY") == "" &&
+			os.Getenv("SSH_TTY") == "" && os.Getenv("TERM_PROGRAM") != "vscode")
+}
+
+type reflowCell struct {
+	width int
+	raw   bool
+}
+
+// Snapshot values before an edit can replace cells or reposition tabs in place.
+func cursorPrefix(b *readline.Buffer) []reflowCell {
+	prefix := make([]reflowCell, b.Cursor-b.ViewStart)
+	for i, cell := range b.Buffer[b.ViewStart:b.Cursor] {
+		_, raw := cell.Moji.(moji.RawCodePoint)
+		prefix[i] = reflowCell{int(cell.Moji.Width()), raw}
+	}
+	return prefix
+}
+
+// ConPTY moves a double-width glyph to the next row intact, leaving a gap.
+func (c reflowCell) advance(column, columns int) int {
+	if c.raw && c.width == 2 && column%columns == columns-1 {
+		column++
+	}
+	return column + c.width
+}
+
+func reflowText(s string, columns int) int {
+	column := 0
+	// Prompts are written verbatim, without readline's cell escapes.
+	g := graphemes.FromString(s)
+	for g.Next() {
+		column = reflowCell{DisplayWidth(g.Value()), true}.advance(column, columns)
+	}
+	return column
+}
+
 // ConPTY reflows the old line before delivering a shrink. The cursor may
 // land in the middle of that line, with old input both above and below it.
 // On terminals that truncate instead, only the explicit label row is safe
@@ -271,20 +354,19 @@ func (t *promptTTY) clearPrompt(next int) {
 			up = 1
 		}
 	}
-	if runtime.GOOS == "windows" && next > 0 && next < t.width {
+	if next > 0 && next < t.width && reflowsCursorLine() {
 		cursor := 0
 		if !t.wrapped {
-			cursor = t.columns
+			cursor = reflowText(StripANSI(t.prompt), next)
 		} else if up > 0 {
-			up += (int(readline.GetStringWidth(label)) - 1) / next
+			up += (reflowText(label, next) - 1) / next
 		}
-		for _, cell := range b.Buffer[b.ViewStart:b.Cursor] {
-			width := int(cell.Moji.Width())
-			// ConPTY moves a double-width rune to the next row intact.
-			if _, ok := cell.Moji.(moji.RawCodePoint); ok && width == 2 && cursor%next == next-1 {
-				cursor++
-			}
-			cursor += width
+		prefix := t.oldPrefix
+		if prefix == nil {
+			prefix = cursorPrefix(b)
+		}
+		for _, cell := range prefix {
+			cursor = cell.advance(cursor, next)
 		}
 		up += cursor / next
 	}

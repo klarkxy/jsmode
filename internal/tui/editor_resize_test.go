@@ -237,6 +237,8 @@ func TestReadlineResizeBeforeWideInput(t *testing.T) {
 }
 
 func TestReadlineResizeClearsOldPrompt(t *testing.T) {
+	// A generic Unix terminal may truncate the cursor line, even on WSL.
+	t.Setenv("WT_SESSION", "")
 	const prompt = "user [JS] > "
 	input := strings.Repeat("中", 22)
 	var out bytes.Buffer
@@ -400,5 +402,202 @@ func TestReadlineScrollAfterTransposingTab(t *testing.T) {
 	defer ed.Close()
 	if got, err := ed.ReadLine(t.Context(), "user > "); err != nil || got != "ab\tc!" {
 		t.Fatalf("got %q, err=%v", got, err)
+	}
+}
+
+func TestReadlineHistoryFitsBeforeFirstPaint(t *testing.T) {
+	const entry = "abc\u200b"
+	for _, key := range []string{keys.Up, keys.CtrlP} {
+		var out bytes.Buffer
+		p := &resizePilot{}
+		p.Width, p.Text = 4, []string{key, keys.Down, keys.Up, keys.Enter}
+		p.OnGetKey = func(pilot *auto.Pilot) error {
+			if pilot.Text[0] == keys.Enter {
+				if got := StripANSI(out.String()); strings.Contains(got, "<200B>") || !strings.Contains(got, "bc?") {
+					t.Errorf("history painted outside three columns: %q", out.String())
+				}
+				out.Reset()
+				p.resize(80, 24)
+				if !strings.Contains(StripANSI(out.String()), "abc<200B>") {
+					t.Errorf("history was not restored: %q", out.String())
+				}
+			}
+			return nil
+		}
+		ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+		ed.AddHistory(entry)
+		got, err := ed.ReadLine(t.Context(), "user > ")
+		ed.Close()
+		if err != nil || got != entry {
+			t.Fatalf("got %q, err=%v", got, err)
+		}
+	}
+}
+
+func TestReadlineResizeWhileQuoting(t *testing.T) {
+	const input = "0123456789abcdef"
+	for _, quote := range []string{keys.CtrlV, keys.CtrlQ} {
+		var out bytes.Buffer
+		p := &resizePilot{}
+		p.Width, p.Text = 80, []string{input, keys.Home, quote, keys.CtrlW, keys.Enter}
+		p.OnGetKey = func(pilot *auto.Pilot) error {
+			switch pilot.Text[0] {
+			case keys.CtrlW:
+				out.Reset()
+				p.resize(5, 24)
+			case keys.Enter:
+				got := StripANSI(out.String())
+				if strings.Contains(got, input) || !strings.Contains(got, "^W01") {
+					t.Errorf("quoted insert painted at the old width: %q", out.String())
+				}
+			}
+			return nil
+		}
+		ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+		got, err := ed.ReadLine(t.Context(), "user > ")
+		ed.Close()
+		if err != nil || got != keys.CtrlW+input {
+			t.Fatalf("got %q, err=%v", got, err)
+		}
+	}
+}
+
+func setDirectWSL(t *testing.T) {
+	t.Helper()
+	t.Setenv("WSL_DISTRO_NAME", "Ubuntu")
+	t.Setenv("WT_SESSION", "test")
+	for _, key := range []string{"TMUX", "STY", "TERM_PROGRAM", "SSH_TTY"} {
+		t.Setenv(key, "")
+	}
+}
+
+func TestReadlineResizeDuringOffscreenEdit(t *testing.T) {
+	setDirectWSL(t)
+	for _, tc := range []struct {
+		input, key, want string
+		up               int
+	}{
+		{"", keys.Up, "history", 1},
+		{"abcd中abc", keys.Up, "history", 3},   // A wide glyph leaves a gap.
+		{"abcd\u200b", keys.Up, "history", 3}, // The editor prints <200B>.
+		{"ab\tc", keys.CtrlT, "abc\t", 2},     // Swap also changes the tab width.
+	} {
+		var out bytes.Buffer
+		p := &resizePilot{}
+		p.Width, p.Text = 80, []string{tc.input, tc.key, keys.Enter}
+		ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+		ed.AddHistory("history")
+		ed.editor.AfterCommand = func(*readline.Buffer) {
+			if len(p.Text) == 1 { // Edited buffer, original line still on screen.
+				out.Reset()
+				p.resize(5, 24)
+			}
+		}
+		got, err := ed.ReadLine(t.Context(), "abc> ")
+		ed.Close()
+		clear := fmt.Sprintf("\x1b[%dA\r\x1b[0J", tc.up)
+		if err != nil || got != tc.want || !strings.Contains(out.String(), clear) {
+			t.Errorf("input %q: got %q, err=%v, want %d rows up before clearing: %q", tc.input, got, err, tc.up, out.String())
+		}
+	}
+}
+
+func TestReadlineResizeReflowsWidePrompt(t *testing.T) {
+	// Measured with both native and WSL output in a ConPTY resized to
+	// five columns. Each pair of CJK glyphs leaves a one-column gap.
+	setDirectWSL(t)
+	for _, tc := range []struct {
+		name, prompt, input string
+		width, up           int
+	}{
+		{"inline", "\x1b[36m中文中文中文\x1b[0m> ", "", 80, 3},
+		{"label", "\x1b[36m中文中文中文中\x1b[0m> ", "", 20, 4},
+		{"continue into input", "中文中文中文中", "a中", 80, 4},
+		{"combining label", "\x1b[36mCafe\u0301\x1b[0m> ", "", 16, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			p := &resizePilot{}
+			p.Width, p.Text = tc.width, []string{keys.Enter}
+			if tc.input != "" {
+				p.Text = append([]string{tc.input}, p.Text...)
+			}
+			p.OnGetKey = func(pilot *auto.Pilot) error {
+				if pilot.Text[0] == keys.Enter {
+					out.Reset()
+					p.resize(5, 24)
+					want := fmt.Sprintf("\x1b[%dA\r\x1b[0J", tc.up)
+					if !strings.HasPrefix(out.String(), want) {
+						t.Errorf("want %q before repaint, got %q", want, out.String())
+					}
+				}
+				return nil
+			}
+			ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+			defer ed.Close()
+			if got, err := ed.ReadLine(t.Context(), tc.prompt); err != nil || got != tc.input {
+				t.Fatalf("got %q, err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestNestedWSLDoesNotAssumeReflow(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("WSL uses the Unix build")
+	}
+	t.Setenv("WSL_DISTRO_NAME", "Ubuntu")
+	t.Setenv("WT_SESSION", "inherited")
+	for _, name := range []string{"TMUX", "STY", "SSH_TTY", "TERM_PROGRAM"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, "vscode")
+			if reflowsCursorLine() {
+				t.Errorf("unsafe to move above the label with %s set", name)
+			}
+		})
+	}
+}
+
+func TestReadlineUndoTransposedTab(t *testing.T) {
+	for _, width := range []int{2, 5, 80} {
+		p := &resizePilot{}
+		p.Width, p.Text = width, []string{"abc\t", keys.CtrlT, keys.CtrlZ, keys.Enter}
+		ed := NewReadlineEditor(ReadlineConfig{Writer: &bytes.Buffer{}, Tty: p})
+		got, err := ed.ReadLine(t.Context(), "user > ")
+		ed.Close()
+		if err != nil || got != "abc\t" {
+			t.Fatalf("width %d: got %q, err=%v", width, got, err)
+		}
+	}
+}
+
+func TestReadlineFitTabAfterQuoteOrUndo(t *testing.T) {
+	for _, key := range []string{keys.CtrlV, keys.CtrlQ, keys.CtrlZ, keys.CtrlUnderbar} {
+		var out bytes.Buffer
+		p := &resizePilot{}
+		p.Width, p.Text = 3, []string{"abc\t", keys.CtrlT, key, keys.Enter}
+		if key == keys.CtrlV || key == keys.CtrlQ {
+			p.Width, p.Text = 80, []string{"abc", key, "\t", keys.Enter}
+		}
+		p.OnGetKey = func(pilot *auto.Pilot) error {
+			switch pilot.Text[0] {
+			case "\t":
+				p.resize(3, 24) // Still waiting for the quoted key.
+				fallthrough
+			case keys.CtrlZ, keys.CtrlUnderbar:
+				out.Reset()
+			case keys.Enter:
+				if !strings.Contains(StripANSI(out.String()), "c ") {
+					t.Errorf("key %q: missing two-column suffix before Enter: %q", key, out.String())
+				}
+			}
+			return nil
+		}
+		ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+		got, err := ed.ReadLine(t.Context(), "user > ")
+		ed.Close()
+		if err != nil || got != "abc\t" {
+			t.Fatalf("key %q: got %q, err=%v", key, got, err)
+		}
 	}
 }
