@@ -68,6 +68,7 @@ func TestPackageHelpUsesVisibleEntryAndOwnDataOnly(t *testing.T) {
 	`)
 	for _, replacement := range []map[string]string{
 		{"index.js": "module.exports = function(){}"},
+		{"index.js": source}, // Same bytes, but the new registration revoked help.
 		{"package.json": `{"main":"other.js"}`, "other.js": source},
 	} {
 		reg := modules.NewStaticRegistry(nil)
@@ -217,7 +218,8 @@ type listedHelpRegistry struct {
 	lookups int
 }
 
-func (r *listedHelpRegistry) ListAvailable() []modules.ModuleInfo { return r.infos }
+func (r *listedHelpRegistry) ListAvailable() []modules.ModuleInfo   { return r.infos }
+func (r *listedHelpRegistry) UnwrapModuleSources() modules.Registry { return r.Registry }
 
 func (r *listedHelpRegistry) LookupNative(name string) (*modules.NativeModule, bool) {
 	r.lookups++
@@ -225,10 +227,15 @@ func (r *listedHelpRegistry) LookupNative(name string) (*modules.NativeModule, b
 }
 
 func TestPackageHelpSnapshotAndPublicSummary(t *testing.T) {
-	h := &modules.PackageHelp{Summary: "findme", Detail: "initial notes", Members: map[string]string{"read": "initial member"}}
-	reg := &listedHelpRegistry{Registry: modules.NewStaticRegistry(nil), infos: []modules.ModuleInfo{
+	base := modules.NewStaticRegistry(nil)
+	if err := base.RegisterSourceWithHelp("/node_modules/demo.js", []byte("exports.read = function() {}"),
+		&modules.PackageHelp{Summary: "findme", Detail: "initial notes", Members: map[string]string{"read": "initial member"}}); err != nil {
+		t.Fatal(err)
+	}
+	h := base.ListAvailable()[0].Help
+	reg := &listedHelpRegistry{Registry: base, infos: []modules.ModuleInfo{
 		{Name: "demo", Kind: "package", Help: h},
-		{Name: "other", Kind: "package", Description: "public label", Help: h},
+		{Name: "other", Kind: "package", Description: "public label", Help: &modules.PackageHelp{Summary: "findme"}},
 	}}
 	r, err := NewRuntime(RuntimeOptions{Modules: reg})
 	if err != nil {
@@ -251,8 +258,9 @@ func TestPackageHelpSnapshotAndPublicSummary(t *testing.T) {
 	`, nil); got.Value != true {
 		t.Fatal("help and search must share the original public listing")
 	}
-	if r.modLoader.cachedPackages[0].Help.Members["read"] != "initial member" {
-		t.Fatal("snapshot shares the host's member map")
+	if got := mustEval(t, r, `help(require("demo").read).includes("initial member") &&
+		help("demo").includes("package, loaded")`, nil); got.Value != true {
+		t.Fatal("first load lost the verified snapshot or used the host's updated member map")
 	}
 }
 
@@ -288,5 +296,75 @@ func TestPackageHelpBoundsSummariesAndStopsAtBudget(t *testing.T) {
 	if got := mustEval(t, r, `help.search("mod00").partial && help("mod00").includes("explicit notes") &&
 		help("package:mod00:mod00").includes("explicit notes") && require.list().length === 0`, nil); got.Value != true {
 		t.Fatal("clipped summaries must signal partial search and preserve on-demand notes")
+	}
+}
+
+func TestPackageHelpAliasesShareLoadedEntry(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterSourceWithHelp("/node_modules/demo.js", []byte("module.exports = function() {}"),
+		&modules.PackageHelp{Detail: "shared notes"}); err != nil {
+		t.Fatal(err)
+	}
+	// Advertise "demo.js" as well as "demo". Both resolve to the direct file.
+	if err := reg.RegisterPackage("demo.js", map[string]string{"other.js": ""}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if got := mustEval(t, r, `
+		const alias = require("demo.js");
+		alias === require("demo") && require.list().length === 1 && help(alias).includes("shared notes") &&
+		["demo", "demo.js"].every(name => help(name).includes("package, loaded") &&
+			help().includes(name + " (package) [loaded]"))
+	`, nil); got.Value != true {
+		t.Fatal("aliases of one registered source must share loaded status")
+	}
+}
+
+type foreignHelpRegistry struct{ *modules.StaticRegistry }
+
+func (r foreignHelpRegistry) LoadSourceWithOrigin(path string) ([]byte, string, error) {
+	data, err := r.LoadSource(path)
+	return data, "foreign", err
+}
+
+func TestPackageHelpRequiresOriginalRegistration(t *testing.T) {
+	const path = "/node_modules/demo.js"
+	source := []byte("module.exports = function() {}; module.exports.read = function() {}")
+	for _, kind := range []string{"replaced", "foreign", "unverified"} {
+		t.Run(kind, func(t *testing.T) {
+			base := modules.NewStaticRegistry(nil)
+			notes := &modules.PackageHelp{Detail: "old notes", Members: map[string]string{"read": "old member"}}
+			if err := base.RegisterSourceWithHelp(path, source, notes); err != nil {
+				t.Fatal(err)
+			}
+			var reg modules.Registry = base
+			switch kind {
+			case "foreign":
+				reg = foreignHelpRegistry{base}
+			case "unverified":
+				reg = struct{ *modules.StaticRegistry }{base}
+			}
+			r, err := NewRuntime(RuntimeOptions{Modules: reg})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			if kind == "replaced" {
+				if err := base.RegisterSourceWithHelp(path, source, &modules.PackageHelp{Detail: "new notes"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := mustEval(t, r, `
+				const demo = require("demo");
+				help("demo").includes("startup snapshot only") && help("package:demo:demo").includes("old notes") &&
+				!help(demo).includes("old notes") && !help(demo.read).includes("old member")
+			`, nil); got.Value != true {
+				t.Fatal("an identical copy of the source inherited the original help")
+			}
+		})
 	}
 }

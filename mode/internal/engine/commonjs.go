@@ -190,7 +190,7 @@ func (m *moduleLoader) availableStatus(info modules.ModuleInfo) string {
 		if id == "" || (actual != "" && actual != id) {
 			return "startup snapshot only"
 		}
-		if entry := m.cache[id]; entry != nil && entry.loaded && entry.packageHelp != info.Help {
+		if entry := m.cache[id]; entry != nil && entry.loaded && !modules.SameHelpEntry(entry.packageHelp, info.Help) {
 			return "startup snapshot only"
 		}
 	} else if _, ok := m.lookupLoadedPackage(info.Name); ok {
