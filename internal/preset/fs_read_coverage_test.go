@@ -35,6 +35,16 @@ func TestReadScanStoppedInsideRequestedRange(t *testing.T) {
 	}
 }
 
+func TestReadLineLimitAfterCompleteLine(t *testing.T) {
+	for _, limit := range []int{2, 20} {
+		input := io.MultiReader(strings.NewReader("x\n"), iotest.ErrReader(errLineScanLimit))
+		value, state, err := readRangeCoverage(t.Context(), input, 1, 2, limit, false, NewSecretScrubber("long-private-placeholder"), 0)
+		if err != nil || state != scanClipped || value != "x\n" {
+			t.Fatalf("limit %d: %q state %d error %v", limit, value, state, err)
+		}
+	}
+}
+
 func TestReadReceiptNeedsEvidenceOfOmittedContent(t *testing.T) {
 	check := func(value string, state readCoverage, err error) {
 		t.Helper()

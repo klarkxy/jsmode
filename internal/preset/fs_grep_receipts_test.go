@@ -65,12 +65,33 @@ func TestGrepExcludedLinksDoNotInvalidateSearch(t *testing.T) {
 	}
 }
 
+func TestGrepFilesChecksSizeAfterEarlyHit(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "growth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString("hit\n" + strings.Repeat("x", 8192)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxGrepFileBytes + 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	p := testGrepPage("files", 0)
+	if err := p.scanReader(t.Context(), &grepBuffers{}, f, 1, "growing"); err != nil || !p.oversized || len(p.matches) != 0 || p.seenItems != 0 {
+		t.Fatalf("early hit: %+v, %v", p, err)
+	}
+}
+
 func TestGrepOnlyProbesEligibleDirectories(t *testing.T) {
 	for _, tc := range []struct {
 		pattern, dir string
 		want         bool
 	}{
-		{"*.go", "other/deep", true}, {"/only.go", "other", false},
+		{"src/sub/*.go", `src\sub`, true}, {"*.go", "other/deep", true}, {"/only.go", "other", false},
 		{"src/*.go", "src", true}, {"src/*.go", "src/sub", false},
 		{"src/**/x", "src/sub", true}, {"src/**/x", "other", false},
 		{"{src,app}/*.go", "app", true}, {"docs/", "docs/sub", true},

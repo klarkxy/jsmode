@@ -279,6 +279,16 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 
 			allowed, guardErr := w.guard.checkEntry(full, d)
 			if guardErr != nil {
+				// A readable link may point at a protected name below an
+				// inaccessible parent. Exclusion never grants access.
+				if target, e := readLinkClean(full); e == nil {
+					if !filepath.IsAbs(target) {
+						target = filepath.Join(dir, target)
+					}
+					if w.guard.IsSensitiveForTraversal(filepath.Clean(target)) {
+						continue
+					}
+				}
 				p.ioError = true
 			}
 			if !allowed {
@@ -330,7 +340,7 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 // Prune only anchored prefixes that cannot contain a matching file.
 // A recursive ** or an unanchored basename still warrants a visit.
 func (m *grepGlobMatcher) mayDescend(dir string) bool {
-	parts := splitSlashSegments(dir)
+	parts := splitSlashSegments(strings.TrimPrefix(strings.ReplaceAll(dir, `\`, "/"), "./"))
 patterns:
 	for _, p := range m.patterns {
 		if !p.anchored {
@@ -568,6 +578,18 @@ func (p *grepPage) scanReader(ctx context.Context, buffers *grepBuffers, r io.Re
 		oversized = n != 0
 		if probeErr != nil && !errors.Is(probeErr, io.EOF) {
 			readErr = probeErr
+		}
+	}
+	// A file-name search stops at its first match. Check the open
+	// file itself without draining the rest into the matcher.
+	if p.grepMode == "files" && p.seenItems != before.seenItems && readErr == nil && !oversized {
+		if f, ok := r.(interface{ Stat() (fs.FileInfo, error) }); ok {
+			fi, statErr := f.Stat()
+			if statErr != nil {
+				readErr = statErr
+			} else {
+				oversized = fi.Size() > maxGrepFileBytes
+			}
 		}
 	}
 	if readErr != nil || oversized {
