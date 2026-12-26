@@ -59,7 +59,7 @@ go test -c -o $tool ./verify/eval
 & $tool cents 450
 ```
 
-输出应为 `4.50`。将下面两项作为本次隔离试验的 doro MCP 启动参数，替换为实际绝对路径。直连组使用相同程序和参数分别启动两个 stdio 服务。无需安装、修改 PATH 或写入全局配置。试验后关闭服务，移除这次创建的临时目录。
+输出应为 `4.50`。以 `shopctl` 或 `shopctl.exe` 命名的程序在无参数或传入 `--help`、`-h` 时只显示业务用法。将下面两项作为本次隔离试验的 doro MCP 启动参数，替换为实际绝对路径。直连组使用相同程序和参数分别启动两个 stdio 服务。无需安装、修改 PATH 或写入全局配置。试验后关闭服务，移除这次创建的临时目录。
 
 ```text
 --mcp-server "svc_a=stdio:<shopctl> serve svc_a"
