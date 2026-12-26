@@ -45,7 +45,9 @@ func (p *entryPage) canProbe() bool {
 		return true
 	}
 	if p.probes >= hardListMaxEntries {
-		p.unknown = "lookaheadLimit"
+		if p.unknown == "" {
+			p.unknown = "lookaheadLimit"
+		}
 		return false
 	}
 	p.probes++
@@ -99,8 +101,15 @@ func (p *entryPage) result(source string) mode.HostResult {
 
 // Keep confinement, sensitive paths and link targets out of counts as well
 // as out of the returned data, including while probing for a next page.
-func (w *workspace) enumerationAllowed(path string, d fs.DirEntry) bool {
-	if !w.guard.EntryAllowed(path, d) || w.guard.IsSensitiveForTraversal(path) {
+func (p *entryPage) allowed(w *workspace, path string, d fs.DirEntry) bool {
+	if w.guard.IsSensitiveForTraversal(path) {
+		return false
+	}
+	ok, err := w.guard.checkEntry(path, d)
+	if err != nil {
+		p.unknown = "ioError"
+	}
+	if !ok {
 		return false
 	}
 	if d.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0 {

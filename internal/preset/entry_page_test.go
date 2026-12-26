@@ -137,6 +137,32 @@ func TestEntryPageHardLimitAndUnverifiedLookahead(t *testing.T) {
 	}
 }
 
+func TestEnumerationProbeFailureDoesNotClaimCompleteness(t *testing.T) {
+	root := t.TempDir()
+	w, err := newWorkspace(ApplyOptions{WorkDir: root, ConfineWorkDir: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "child"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &entryPage{limit: 1, items: []any{"one"}, probes: hardListMaxEntries}
+	if p.allowed(w, filepath.Join(filepath.Dir(root), "other"), entries[0]) || p.unknown != "" {
+		t.Fatal("excluded path changed coverage")
+	}
+	// A NUL path makes Lstat fail on all supported OSes, including for root.
+	if p.allowed(w, filepath.Join(root, "bad\x00name"), entries[0]) || p.unknown != "ioError" {
+		t.Fatalf("probe: %+v", p)
+	}
+	if p.canProbe() || p.result("fs.list").SourceWarning.Reason != "ioError" {
+		t.Fatal("lookahead overwrote IO failure")
+	}
+}
+
 func TestEnumerationOptionsAndCancellation(t *testing.T) {
 	w, err := newWorkspace(ApplyOptions{WorkDir: t.TempDir(), ConfineWorkDir: true})
 	if err != nil {

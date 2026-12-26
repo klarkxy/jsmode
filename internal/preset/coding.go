@@ -520,7 +520,7 @@ func (w *workspace) fsList(ctx context.Context, args []any) (any, error) {
 		if !page.canProbe() {
 			return filepath.SkipAll
 		}
-		if shouldSkipDefaultDir(d.Name(), d.IsDir(), includeHidden) || !w.enumerationAllowed(path, d) {
+		if shouldSkipDefaultDir(d.Name(), d.IsDir(), includeHidden) || !page.allowed(w, path, d) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
