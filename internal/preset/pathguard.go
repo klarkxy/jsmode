@@ -44,7 +44,8 @@ func WithCWD(ctx context.Context, dir string) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, cwdContextKey{}, strings.TrimSpace(dir))
+	// A resolved path can legitimately end in whitespace on POSIX.
+	return context.WithValue(ctx, cwdContextKey{}, dir)
 }
 
 // CaptureCWD freezes the live window's directory for an asynchronous
@@ -73,7 +74,7 @@ func CWDFromContext(ctx context.Context) string {
 		return ""
 	}
 	if v, ok := ctx.Value(cwdContextKey{}).(string); ok {
-		return strings.TrimSpace(v)
+		return v
 	}
 	if b, ok := ctx.Value(windowStateCtxKey{}).(*windowBinding); ok {
 		return b.currentCWD()

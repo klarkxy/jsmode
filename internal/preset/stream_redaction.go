@@ -3,33 +3,17 @@ package preset
 import (
 	"bytes"
 	"io"
+	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
-// redactionStream applies the same ordered ReplaceAll passes as Redact.
-// Each pass owns just its unresolved suffix. A single raw lookahead cannot
-// model a chain of overlapping values: a later chunk can change a match
-// which, in turn, changes an earlier match in the following pass.
+// A raw boundary is safe to commit only if every ordered ReplaceAll pass
+// can also stop there. Keep original bytes, never intermediate masks, for
+// the next read: new registrations can change the order of the passes.
 type redactionStream struct {
-	values []string
-	tails  []string
-}
-
-// Values are only added. Carry pending input along with its original pass
-// if a new registration changes the order between reads.
-func (r *redactionStream) sync(vals []string) {
-	if len(vals) == len(r.values) {
-		return
-	}
-	tails := make([]string, len(vals))
-	j := 0
-	for i, v := range vals {
-		if j < len(r.values) && r.values[j] == v {
-			tails[i] = r.tails[j]
-			j++
-		}
-	}
-	r.values, r.tails = vals, tails
+	ends, work []int
+	suppress   bool
 }
 
 type redactionWriter interface {
@@ -44,8 +28,51 @@ func replacement(secret string, preserveLines bool) string {
 	return SecretMask
 }
 
-// writeWindow returns the number of input bytes consumed. Keep the final
-// raw bytes intact until we know whether this is EOF or a hard cutoff.
+// An empty index denotes an unchanged input. Otherwise ends[i] is the raw
+// byte count at the end of output byte i, or -1 inside an indivisible mask.
+func (r *redactionStream) copyEnds(start, end int) {
+	if len(r.ends) > 0 {
+		r.work = append(r.work, r.ends[start:end]...)
+		return
+	}
+	for i := start; i < end; i++ {
+		r.work = append(r.work, i+1)
+	}
+}
+
+// stablePass commits every complete, nonoverlapping match. Of the final
+// unmatched run, only the last len(secret)-1 bytes could still change.
+func (r *redactionStream) stablePass(text, secret string, preserveLines bool) string {
+	at := strings.Index(text, secret)
+	if at < 0 {
+		return text[:max(0, len(text)-len(secret)+1)]
+	}
+	mask := replacement(secret, preserveLines)
+	r.work = slices.Grow(r.work[:0], len(text))
+	var out strings.Builder
+	out.Grow(len(text))
+	start := 0
+	for at >= 0 {
+		end := start + at
+		out.WriteString(text[start:end])
+		r.copyEnds(start, end)
+		out.WriteString(mask)
+		for i := 1; i < len(mask); i++ {
+			r.work = append(r.work, -1)
+		}
+		start = end + len(secret)
+		r.copyEnds(start-1, start)
+		at = strings.Index(text[start:], secret)
+	}
+	end := max(start, len(text)-len(secret)+1)
+	out.WriteString(text[start:end])
+	r.copyEnds(start, end)
+	r.ends, r.work = r.work, r.ends
+	return out.String()
+}
+
+// writeWindow returns the number of original bytes consumed. Hold a raw
+// suffix for hard cutoffs as well as the dependencies of later passes.
 func (r *redactionStream) writeWindow(dst redactionWriter, raw []byte, s *SecretScrubber, preserveLines bool) int {
 	vals, patterns := s.snapshot()
 	if len(vals) == 0 {
@@ -56,49 +83,50 @@ func (r *redactionStream) writeWindow(dst redactionWriter, raw []byte, s *Secret
 	if len(raw) <= keep {
 		return 0
 	}
-	if len(r.values) == 0 {
-		// Most file chunks contain no matches. Bypass the string pipeline
-		// if all passes can commit the prefix unchanged.
-		matched := false
-		safe := len(raw) - keep
-		for _, pattern := range patterns {
-			if bytes.Contains(raw, pattern) {
-				matched = true
-				break
-			}
-			safe -= len(pattern) - 1
-		}
-		if !matched {
-			chunk := truncateUTF8Bytes(raw, safe)
-			dst.Write(chunk)
-			return len(chunk)
+	if r.suppress {
+		dst.WriteString(replacement(string(raw), preserveLines))
+		return len(raw)
+	}
+	// The common no-match case needs neither strings nor an offset index.
+	reserve := keep
+	matched := false
+	for _, pattern := range patterns {
+		reserve += len(pattern) - 1
+		if !matched && bytes.Contains(raw, pattern) {
+			matched = true
 		}
 	}
-
-	r.sync(vals)
-	chunk := truncateUTF8Bytes(raw, len(raw)-keep)
-	text := string(chunk)
-	for i, secret := range vals {
-		text = r.tails[i] + text
-		// All complete, nonoverlapping matches in this pass are final.
-		// Only the unmatched text following the last one can continue.
-		end := 0
-		for {
-			at := strings.Index(text[end:], secret)
-			if at < 0 {
-				break
-			}
-			end += at + len(secret)
-		}
-		cut := end + len(truncateUTF8Bytes(text[end:], len(text)-end-len(secret)+1))
-		r.tails[i] = strings.Clone(text[cut:])
-		text = text[:cut]
-		if end > 0 {
-			text = strings.ReplaceAll(text, secret, replacement(secret, preserveLines))
+	if !matched {
+		chunk := truncateUTF8Bytes(raw, len(raw)-reserve)
+		dst.Write(chunk)
+		return len(chunk)
+	}
+	r.ends = r.ends[:0]
+	text := string(raw[:len(raw)-keep])
+	for _, secret := range vals {
+		text = r.stablePass(text, secret, preserveLines)
+		if len(text) == 0 {
+			break
 		}
 	}
-	dst.WriteString(text)
-	return len(chunk)
+	for cut := len(text); cut > 0; cut-- {
+		used := cut
+		if len(r.ends) > 0 {
+			used = r.ends[cut-1]
+		}
+		if used > 0 && (utf8.RuneStart(raw[used]) || len(truncateUTF8Bytes(raw, used)) == used) {
+			dst.WriteString(text[:cut])
+			return used
+		}
+	}
+	// Literals containing the replacement token can interlock arbitrarily
+	// many masks. Bound retained input even when no raw boundary survives.
+	if len(raw) > max(256<<10, 2*reserve) {
+		r.suppress = true
+		dst.WriteString(replacement(string(raw), preserveLines))
+		return len(raw)
+	}
+	return 0
 }
 
 // finish locates the partial suffix on the original bytes, before a
@@ -106,8 +134,11 @@ func (r *redactionStream) writeWindow(dst redactionWriter, raw []byte, s *Secret
 // through each pass, including complete matches that straddle it.
 func (r *redactionStream) finish(text string, s *SecretScrubber, preserveLines, truncated bool) string {
 	vals, _ := s.snapshot()
-	if len(r.values) > 0 {
-		r.sync(vals)
+	if r.suppress {
+		if text == "" {
+			return ""
+		}
+		return replacement(text, preserveLines)
 	}
 	cut := -1
 	if truncated {
@@ -115,13 +146,7 @@ func (r *redactionStream) finish(text string, s *SecretScrubber, preserveLines, 
 			cut = start
 		}
 	}
-	for i, secret := range vals {
-		if len(r.tails) > 0 {
-			if cut >= 0 {
-				cut += len(r.tails[i])
-			}
-			text = r.tails[i] + text
-		}
+	for _, secret := range vals {
 		if !strings.Contains(text, secret) {
 			continue
 		}

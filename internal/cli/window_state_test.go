@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -39,6 +40,88 @@ func TestWindowCLI_CWDSurvivesReset(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "before.js")); !os.IsNotExist(err) {
 		t.Errorf("session.save unexpectedly used later cwd: %v", err)
+	}
+}
+
+func TestWindowCLIPreservesTrailingSpace(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows normalizes trailing spaces")
+	}
+	root := t.TempDir()
+	for _, name := range []string{"data", "data "} {
+		if err := os.Mkdir(filepath.Join(root, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+		marker := "plain.txt"
+		if name == "data " {
+			marker = "spaced.txt"
+		}
+		if err := os.WriteFile(filepath.Join(root, name, marker), []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script := strings.Join([]string{
+		`cd('data '); (await glob('*.txt')).join(',')`,
+		`await session.save('record.js')`,
+		`session.reset()`,
+		`pwd().endsWith('/data ') && (await fs.read('spaced.txt')).content`,
+	}, "\n") + "\n"
+	app, stdout, stderr := newTestApp(script, emptyEnv)
+	app.WorkDir = root
+	if rc := app.Run([]string{"--no-setup", "--confine-workdir"}); rc != ExitOK {
+		t.Fatalf("exit=%d: %s", rc, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "spaced.txt") || strings.Contains(stdout.String(), "plain.txt") || !strings.Contains(stdout.String(), "fixture") {
+		t.Errorf("wrong cwd: %q %q", stdout.String(), stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(root, "data ", "record.js")); err != nil {
+		t.Error(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "data", "record.js")); !os.IsNotExist(err) {
+		t.Error("save used trimmed directory")
+	}
+}
+
+func TestACPSessionPinsInitialSymlinkTarget(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"initial", "changed"} {
+		if err := os.Mkdir(filepath.Join(root, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, name, "tag.txt"), []byte("target-"+name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(root, "current")
+	if err := os.Symlink(filepath.Join(root, "initial"), link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	client, conn, stop := startCLITestACP(t, []string{"acp", "--preset", "coding"}, emptyEnv, root, runSingleTurnCodeClient(`(await fs.read("tag.txt")).content`))
+	defer func() {
+		if rc, msg := stop(); rc != ExitOK {
+			t.Errorf("exit=%d: %s", rc, msg)
+		}
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	if _, err := conn.Initialize(ctx, acpsdk.InitializeRequest{ProtocolVersion: acpsdk.ProtocolVersionNumber}); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := conn.NewSession(ctx, acpsdk.NewSessionRequest{Cwd: link, McpServers: []acpsdk.McpServer{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "changed"), link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Prompt(ctx, acpsdk.PromptRequest{SessionId: sess.SessionId, Prompt: []acpsdk.ContentBlock{acpsdk.TextBlock("read the workspace tag")}}); err != nil {
+		t.Fatal(err)
+	}
+	if out := client.text(); !strings.Contains(out, "target-initial") || strings.Contains(out, "target-changed") {
+		t.Fatal(out)
 	}
 }
 

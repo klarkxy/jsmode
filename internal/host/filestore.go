@@ -41,6 +41,21 @@ func DefaultArchiveDir() (string, error) {
 	return filepath.Join(home, ".doro", "sessions"), nil
 }
 
+// ResolveWorkspaceDir pins a configured root once, before entering a VM.
+// Leave an absent root empty so that a preset can choose its own default.
+func ResolveWorkspaceDir(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
+	return filepath.Clean(dir)
+}
+
 // NamespaceForWorkspaces derives a deterministic, path-safe namespace identifier from
 // a set of workspace directories so same-name sessions (e.g. "main") in different
 // projects never collide across restarts.
@@ -52,13 +67,7 @@ func NamespaceForWorkspaces(workspaces ...string) string {
 		if s == "" {
 			continue
 		}
-		if abs, err := filepath.Abs(s); err == nil {
-			s = abs
-		}
-		if resolved, err := filepath.EvalSymlinks(s); err == nil {
-			s = resolved
-		}
-		s = filepath.ToSlash(filepath.Clean(s))
+		s = filepath.ToSlash(ResolveWorkspaceDir(s))
 		if runtime.GOOS == "windows" {
 			s = strings.ToLower(s)
 		}
@@ -448,7 +457,7 @@ func (s *FileArchiveStore) Load(ctx context.Context, key SessionKey) (*Persisted
 	}
 
 	_, filePath := s.pathsForKey(key)
-	raw, info, err := s.readArchiveFile(ctx, filePath, "")
+	raw, info, err := s.readArchiveFile(ctx, filePath, nil)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -630,7 +639,7 @@ func (s *FileArchiveStore) listScope(ctx context.Context, scopePath string, want
 			continue
 		}
 		fullPath := filepath.Join(scopePath, f.Name())
-		raw, info, err := s.readArchiveFile(ctx, fullPath, "")
+		raw, info, err := s.readArchiveFile(ctx, fullPath, nil)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()

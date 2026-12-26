@@ -42,6 +42,25 @@ func TestGrepReaderEarlyStop(t *testing.T) {
 	}
 }
 
+func TestGrepPagingDiscardsLateReadFailure(t *testing.T) {
+	for _, offset := range []int{0, 1} {
+		page := testGrepPage("content", 0)
+		page.offset, page.maxMatches = offset, 1
+		var buffers grepBuffers
+		data := "hit one\nhit two\n" + strings.Repeat("filler\n", 32000)
+		bad := io.MultiReader(strings.NewReader(data), iotest.ErrReader(errors.New("late read failure")))
+		if err := page.scanReader(t.Context(), &buffers, bad, int64(len(data)), "a.txt"); err != nil || page.seenItems != 0 || len(page.matches) != 0 || page.truncated {
+			t.Errorf("partial file at offset %d: page=%+v err=%v", offset, page, err)
+			continue
+		}
+		good := strings.NewReader("hit three\nhit four\n")
+		err := page.scanReader(t.Context(), &buffers, good, 20, "b.txt")
+		if (err != nil && !errors.Is(err, errGrepLimitReached)) || len(page.matches) != 1 || page.matches[0].(map[string]any)["line"] != int64(offset+1) {
+			t.Errorf("later file at offset %d: %v, %v", offset, page.matches, err)
+		}
+	}
+}
+
 func TestGrepReaderFailedFileDoesNotConsumePage(t *testing.T) {
 	for _, lines := range []int{0, 2} {
 		p := testGrepPage("content", lines)

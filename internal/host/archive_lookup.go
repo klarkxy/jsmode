@@ -1,8 +1,10 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,6 +33,7 @@ func (s *FileArchiveStore) LookupSessionID(ctx context.Context, namespace, id st
 		return SessionKey{}, false, err
 	}
 	var match SessionKey
+	probe := newArchiveIDProbe(id)
 	now := s.clock()
 	for _, entry := range files {
 		if err := ctx.Err(); err != nil {
@@ -39,7 +42,7 @@ func (s *FileArchiveStore) LookupSessionID(ctx context.Context, namespace, id st
 		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}
-		raw, _, err := s.readArchiveFile(ctx, filepath.Join(dir, entry.Name()), id)
+		raw, _, err := s.readArchiveFile(ctx, filepath.Join(dir, entry.Name()), probe)
 		if err != nil && ctx.Err() != nil {
 			return SessionKey{}, false, ctx.Err()
 		}
@@ -62,23 +65,45 @@ func (s *FileArchiveStore) LookupSessionID(ctx context.Context, namespace, id st
 	return match, match.Name != "", nil
 }
 
-// jsonField positions dec immediately before the requested object field.
-func jsonField(dec *json.Decoder, field string) bool {
-	tok, err := dec.Token()
-	if err != nil || tok != json.Delim('{') {
-		return false
+// An envelope can contain repeated or case-folded keys. Only skip decoding
+// if the requested ID is absent from the entire file. Plain ASCII session
+// IDs can appear literally or via a JSON Unicode escape. Other IDs and all
+// possible matches use the same full validation as Load.
+type archiveIDProbe struct {
+	id  []byte
+	buf []byte
+}
+
+func newArchiveIDProbe(id string) *archiveIDProbe {
+	if len(id) == 0 || len(id) > 1024 {
+		return nil
 	}
-	for dec.More() {
-		key, err := dec.Token()
+	for _, c := range id {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return nil
+		}
+	}
+	return &archiveIDProbe{id: []byte(id), buf: make([]byte, 32<<10)}
+}
+
+func (p *archiveIDProbe) possible(ctx context.Context, r io.Reader) (bool, error) {
+	overlap := max(1, len(p.id)-1)
+	kept := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		n, err := r.Read(p.buf[kept:])
+		part := p.buf[:kept+n]
+		if bytes.Contains(part, p.id) || bytes.Contains(part, []byte(`\u`)) {
+			return true, nil
+		}
+		if err == io.EOF {
+			return false, nil
+		}
 		if err != nil {
-			return false
+			return false, err
 		}
-		if key == field {
-			return true
-		}
-		if skipJSONValue(dec) != nil {
-			return false
-		}
+		kept = copy(p.buf, part[max(0, len(part)-overlap):])
 	}
-	return false
 }

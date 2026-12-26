@@ -433,10 +433,17 @@ func (p *grepPage) scanReader(ctx context.Context, buffers *grepBuffers, r io.Re
 	} else {
 		err = p.scanMatches(ctx, lines, displayPath)
 	}
+	readErr := lines.Err()
+	if readErr == nil && p.grepMode == "content" && errors.Is(err, errGrepLimitReached) {
+		// A later offset can scan farther into the same file. Confirm the
+		// remainder is readable before counting any partial page, without
+		// allocating or matching its remaining lines.
+		_, readErr = io.Copy(io.Discard, buffers.header)
+	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
-	if lines.Err() != nil {
+	if readErr != nil {
 		// As with a failed whole-file read, discard this file's partial
 		// results, including consumed offsets and output budgets.
 		clear(p.matches[len(before.matches):])

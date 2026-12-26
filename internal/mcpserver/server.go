@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -335,15 +334,7 @@ func New(cfg Config) (*Server, error) {
 
 	defaultCWD := ""
 	if len(cfg.WorkDirs) > 0 {
-		if raw := strings.TrimSpace(cfg.WorkDirs[0]); raw != "" {
-			if abs, err := filepath.Abs(raw); err == nil {
-				raw = abs
-			}
-			if resolved, err := filepath.EvalSymlinks(raw); err == nil {
-				raw = resolved
-			}
-			defaultCWD = filepath.Clean(raw)
-		}
+		defaultCWD = host.ResolveWorkspaceDir(strings.TrimSpace(cfg.WorkDirs[0]))
 	}
 
 	store := cfg.ArchiveStore
@@ -805,7 +796,11 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 	notice = appendTruncationHint(notice, subRes)
 
 	out := buildRunCodeOutput(key.Name, subRes.SessionID, subRes.VMGeneration, subRes.Result, rebuilt, notice)
-	if subRes.State == host.StateClosed {
+	if subRes.ResetAfterTurn && subRes.State == host.StateHot {
+		// The previous VM may have been destroyed by a hard interrupt.
+		// Report the availability of the replacement logical session.
+		out.SessionClosed = false
+	} else if subRes.State == host.StateClosed {
 		out.SessionClosed = true
 	}
 	if err != nil {

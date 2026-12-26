@@ -13,6 +13,11 @@ import (
 // foreground HostFuncs and timers see the same state, even across submissions.
 func (spec VMSpec) BindWindow(opts *mode.Options) {
 	bind := preset.BindWindow(spec.CWD, spec.Env, spec.UnsetEnv, spec.onWindowChange)
+	if reg, ok := opts.Modules.(*mode.StaticRegistry); ok && reg != nil {
+		if init := reg.HostContextInitializer(); init != nil {
+			init(bind(context.Background()))
+		}
+	}
 	if prev := opts.WithHostContext; prev != nil {
 		opts.WithHostContext = func(ctx context.Context) context.Context { return bind(prev(ctx)) }
 	} else {
@@ -59,6 +64,9 @@ func (s *logicalSession) publishVMLocked(vm *managedVM) {
 }
 
 func (s *logicalSession) applyWindowChangeLocked(change preset.WindowChange) {
+	if change.InitialCWD != "" || change.Key != "" {
+		s.envCaseFold = change.CaseInsensitive
+	}
 	if change.InitialCWD != "" && s.initialCWD == "" {
 		s.initialCWD = change.InitialCWD
 		if s.cwd == "" {

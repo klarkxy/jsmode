@@ -354,6 +354,10 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 	if err := ctx.Err(); err != nil {
 		return SubmitResult{}, err
 	}
+	if opts.LogicalTurnSeq && (req.MinTurnSeq < 0 || req.MinTurnSeq > min(int64(math.MaxInt), int64(mode.MaxSafeInteger))) {
+		err := &mode.Error{Status: mode.StatusInvalidInput, Message: "turn sequence out of range", Cause: mode.ErrInvalidInput}
+		return SubmitResult{Result: mode.Result{Status: err.Status, Error: err}}, err
+	}
 	if !m.beginInFlight() {
 		return SubmitResult{}, ErrHostClosed
 	}
@@ -446,7 +450,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 		// Number from the logical session, including turns that precede
 		// a reset or cold wake. Beat one and setup scripts do not run here.
 		if opts.LogicalTurnSeq {
-			if s.turnCount == math.MaxInt || req.MinTurnSeq > int64(math.MaxInt) {
+			if s.turnCount == math.MaxInt {
 				preExecErr = fmt.Errorf("%w: turn sequence exceeds host history range", mode.ErrInvalidArgument)
 				return
 			}
@@ -522,6 +526,11 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 				s.turnCount = int(res.TurnSeq)
 			}
 			turnNum = s.turnCount
+			// Nested turns own public numbers but are not separate host
+			// submissions. Preserve the outer receipt and skip those numbers.
+			if opts.LogicalTurnSeq && res.LastTurnSeq > int64(s.turnCount) {
+				s.turnCount = int(min(res.LastTurnSeq, int64(math.MaxInt)))
+			}
 			s.recordTurnLocked(TurnRecord{
 				Turn:          turnNum,
 				VMGeneration:  vmGen,
@@ -997,6 +1006,7 @@ func (m *Manager) Reset(ctx context.Context, key SessionKey) (SessionSnapshot, e
 			now := m.now()
 			s.publishVMLocked(newVM)
 			s.lastArchive = nil
+			s.pendingPersist = nil
 			s.twoBeatPending = false
 			s.twoBeatPrevArchive = nil
 			s.lastActiveAt = now
@@ -1228,15 +1238,15 @@ func (m *Manager) UpdateEnvironment(key SessionKey, cwd *string, envSet map[stri
 				s.env = make(map[string]string, len(envSet))
 			}
 			for _, k := range slices.Sorted(maps.Keys(envSet)) {
-				s.clearEnvOverrideLocked(k, runtime.GOOS == "windows")
+				s.clearEnvOverrideLocked(k, s.envCaseFold)
 				s.env[strings.Clone(k)] = strings.Clone(envSet[k])
 			}
 		}
 		for _, k := range envUnset {
-			s.clearEnvOverrideLocked(k, runtime.GOOS == "windows")
+			s.clearEnvOverrideLocked(k, s.envCaseFold)
 		}
-		if s.state == StateArchived && (cwd != nil || len(envSet)+len(envUnset) > 0) {
-			s.needsPersist = true
+		if m.store != nil && s.state == StateArchived && (cwd != nil || len(envSet)+len(envUnset) > 0) {
+			s.queuePersistLocked()
 		}
 		snap = s.snapshotLocked()
 	})
@@ -1530,9 +1540,9 @@ func (m *Manager) Close() error {
 				s.vm = nil
 			}
 			m.releaseHotSlotLocked(s)
-			if m.store != nil && s.state == StateArchived && s.needsPersist && s.lastArchive != nil {
-				s.needsPersist = false
-				retryPersist = append(retryPersist, s.persistedLocked(*s.lastArchive))
+			if m.store != nil && s.state == StateArchived && s.pendingPersist != nil {
+				retryPersist = append(retryPersist, *s.pendingPersist)
+				s.pendingPersist = nil
 			}
 		}
 		for vm := range m.ephemeralVMs {
@@ -1673,7 +1683,7 @@ func (m *Manager) ensureHotSession(
 			}
 
 			// Not in memory: insert placeholder so concurrent callers coordinate.
-			placeholder := &logicalSession{key: key}
+			placeholder := &logicalSession{key: key, envCaseFold: runtime.GOOS == "windows"}
 			placeholder.startOpLocked(opLoading)
 			if markBusy {
 				placeholder.beginBusyLocked()
@@ -2196,7 +2206,10 @@ func (m *Manager) finishArchive(ctx context.Context, w archiveWork) (SessionSnap
 	m.withLock(func() {
 		if w.session.state == StateArchived {
 			w.session.lastArchive = published
-			w.session.needsPersist = (saveErr != nil)
+			w.session.pendingPersist = nil
+			if saveErr != nil {
+				w.session.queuePersistLocked()
+			}
 		}
 		if w.releaseHotSlot {
 			m.releaseHotSlotLocked(w.session)
@@ -2381,6 +2394,7 @@ func (m *Manager) completeScheduledReset(ctx context.Context, key SessionKey, s 
 		now := m.now()
 		s.publishVMLocked(newVM)
 		s.lastArchive = nil
+		s.pendingPersist = nil
 		s.twoBeatPending = false
 		s.twoBeatPrevArchive = nil
 		s.lastActiveAt = now

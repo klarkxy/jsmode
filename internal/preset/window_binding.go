@@ -4,8 +4,9 @@ import (
 	"context"
 	"maps"
 	"slices"
-	"strings"
 	"sync"
+
+	"github.com/klarkxy/doro/mode"
 )
 
 // WindowChange describes the resolved initial directory, a successful cd,
@@ -34,7 +35,7 @@ type windowBinding struct {
 // BindWindow returns a context decorator for one physical VM. Reuse the
 // decorator across turns and background work, never across VMs.
 func BindWindow(cwd string, env map[string]string, unset []string, changed func(WindowChange)) func(context.Context) context.Context {
-	b := &windowBinding{cwd: strings.TrimSpace(cwd), env: maps.Clone(env), unset: slices.Clone(unset), changed: changed}
+	b := &windowBinding{cwd: cwd, env: maps.Clone(env), unset: slices.Clone(unset), changed: changed}
 	return func(ctx context.Context) context.Context {
 		// Embedders may already supply a dedicated state for this call.
 		if WindowStateFromContext(ctx) != nil {
@@ -42,6 +43,19 @@ func BindWindow(cwd string, env map[string]string, unset []string, changed func(
 		}
 		return context.WithValue(ctx, windowStateCtxKey{}, b)
 	}
+}
+
+// A host operation such as session.save can capture the directory before
+// any preset method runs. Establish a caller-managed window at VM startup
+// instead of using the previous generation's possibly stale directory.
+func (w *workspace) bindRegistry(reg *mode.StaticRegistry) {
+	if !w.externalState {
+		reg.SetHostContextInitializer(nil)
+		return
+	}
+	reg.SetHostContextInitializer(func(ctx context.Context) {
+		w.activeState(ctx)
+	})
 }
 
 func (b *windowBinding) currentCWD() string {
@@ -72,8 +86,15 @@ func (b *windowBinding) resolve(base *WindowState, external bool) *WindowState {
 	initial := state.CWD()
 	b.env, b.unset = nil, nil
 	b.mu.Unlock()
-	if b.cwd == "" && b.changed != nil && initial != "" {
-		b.changed(WindowChange{InitialCWD: initial})
+	if b.changed != nil && initial != "" {
+		change := WindowChange{InitialCWD: initial, CaseInsensitive: state.caseFold}
+		if external {
+			change.CWD = initial
+			if state.guard != nil {
+				change.InitialCWD = state.guard.PrimaryRoot()
+			}
+		}
+		b.changed(change)
 	}
 	return state
 }

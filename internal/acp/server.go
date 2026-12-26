@@ -442,6 +442,7 @@ func (s *Server) NewSession(ctx context.Context, params acpsdk.NewSessionRequest
 		}
 	}
 
+	cwd = host.ResolveWorkspaceDir(cwd)
 	sessionID := s.host.NewUniqueName("acp")
 	key := host.SessionKey{Namespace: "acp", Name: sessionID}
 
@@ -669,7 +670,7 @@ func (s *Server) ListSessions(_ context.Context, params acpsdk.ListSessionsReque
 
 	filterCwd := ""
 	if params.Cwd != nil {
-		filterCwd = strings.TrimSpace(*params.Cwd)
+		filterCwd = host.ResolveWorkspaceDir(strings.TrimSpace(*params.Cwd))
 	}
 
 	var infos []acpsdk.SessionInfo

@@ -144,10 +144,11 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 	}
 
 	opts := cfg.ModeOpts
-	opts.Modules = overlay
 	if cfg.BaseRegistry != nil {
+		opts.Modules = cfg.BaseRegistry
 		cfg.Spec.BindWindow(&opts)
 	}
+	opts.Modules = overlay
 	// Reserve 1 loaded-module slot for the built-in `session` control module so user code
 	// reaching MaxModules cannot block session.archive()/restore()/reset()/close().
 	if isNamed && opts.ModuleLimits.MaxModules > 0 {

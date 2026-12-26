@@ -130,6 +130,7 @@ func (CodingPreset) Apply(_ context.Context, opts ApplyOptions, reg *mode.Static
 	}
 
 	fsExports := ws.fsModule()
+	ws.bindRegistry(reg)
 	execExports := ws.execModule()
 
 	if err := reg.RegisterNativeWithDescription(
@@ -234,9 +235,10 @@ func (w *workspace) activeSecrets(ctx context.Context) *SecretScrubber {
 }
 
 func (w *workspace) withActiveCWD(ctx context.Context) context.Context {
-	ctx = CaptureCWD(ctx)
-	if CWDFromContext(ctx) != "" {
-		return ctx
+	if ctx != nil {
+		if _, captured := ctx.Value(cwdContextKey{}).(string); captured {
+			return ctx
+		}
 	}
 	return WithCWD(ctx, w.activeState(ctx).CWD())
 }

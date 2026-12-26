@@ -64,6 +64,7 @@ type logicalSession struct {
 	cwd           string
 	env           map[string]string
 	unsetEnv      []string
+	envCaseFold   bool
 	history       []TurnRecord
 	historyStart  int // oldest entry once MaxHistoryEntries is full
 	createdAt     time.Time
@@ -78,15 +79,15 @@ type logicalSession struct {
 	twoBeatTurn        int
 	twoBeatPrevArchive *ArchiveRecord
 
-	busy          bool
-	busyDone      chan struct{}
-	submitCancel  func()
-	postTurn      postTurnAction
-	closing       bool
-	pendingDelete bool // true if ArchiveStore.Delete failed during CloseSession; blocks resurrection until retried
-	needsPersist  bool // failed save or archived metadata changed; flushed on Manager.Close
-	opKind        sessionOpKind
-	opDone        chan struct{}
+	busy           bool
+	busyDone       chan struct{}
+	submitCancel   func()
+	postTurn       postTurnAction
+	closing        bool
+	pendingDelete  bool              // true if ArchiveStore.Delete failed during CloseSession; blocks resurrection until retried
+	pendingPersist *PersistedSession // detached retry, never paired with a later VM's shutdown record
+	opKind         sessionOpKind
+	opDone         chan struct{}
 }
 
 func (s *logicalSession) isInitializedLocked() bool {
@@ -196,6 +197,15 @@ func (s *logicalSession) persistedLocked(rec ArchiveRecord) PersistedSession {
 		CreatedAt:    s.createdAt,
 		LastActiveAt: s.lastActiveAt,
 		Archive:      *cloneArchiveRecord(&rec),
+	}
+}
+
+// Keep the payload and metadata from the same generation. A wake followed
+// by a busy shutdown can replace lastArchive without capturing live slots.
+func (s *logicalSession) queuePersistLocked() {
+	if s.lastArchive != nil {
+		snap := s.persistedLocked(*s.lastArchive)
+		s.pendingPersist = &snap
 	}
 }
 

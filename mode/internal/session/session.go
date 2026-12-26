@@ -259,8 +259,11 @@ type Result struct {
 	// TurnSeq is the globally monotonic turn sequence number (1-based) matching turn-N.js.
 	// It is 0 only when Submit failed before sequence allocation (e.g. closed, busy,
 	// invalid input, or pre-canceled context before entering the floor).
-	TurnSeq int64  `json:"turn_seq,omitempty"`
-	Actor   string `json:"actor,omitempty"`
+	TurnSeq int64 `json:"turn_seq,omitempty"`
+	// LastTurnSeq is the highest number reserved by this submission,
+	// including nested public turns. It is host bookkeeping only.
+	LastTurnSeq int64  `json:"-"`
+	Actor       string `json:"actor,omitempty"`
 	// FloorDepth is the 0-based floor stack index at which this turn executed (0 for root
 	// turns, 1+ for nested BorrowFloor turns). Distinct from Session.FloorDepth(), which
 	// returns the current count of active frames on the stack.
@@ -761,11 +764,20 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 		}
 	}
 
+	// Sample after prepareFinish has unwound unawaited children and
+	// before releaseSlot can admit another submission.
+	lastSeq := func() int64 {
+		if effectiveSeq > 0 {
+			return s.rt.LastTurnSeq()
+		}
+		return 0
+	}
 	if err == nil {
 		turnSnap := prepareFinish()
 		res := Result{
 			SessionID:               s.id,
 			TurnSeq:                 effectiveSeq,
+			LastTurnSeq:             lastSeq(),
 			Actor:                   actor,
 			FloorDepth:              depth,
 			Status:                  StatusCompleted,
@@ -794,6 +806,7 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 	}
 
 	res, submitErr := s.mapSubmitError(turnCtx, actor, depth, effectiveSeq, err, bgSnap, prepareFinish)
+	res.LastTurnSeq = lastSeq()
 	emitEnd(res)
 	releaseSlot()
 	return res, submitErr

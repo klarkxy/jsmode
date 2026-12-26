@@ -860,6 +860,9 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 	return r.EvalWithOptions(ctx, code, inputs, EvalOptions{})
 }
 
+// LastTurnSeq includes nested public evaluations completed within a turn.
+func (r *Runtime) LastTurnSeq() int64 { return r.turnSeq.Load() }
+
 // reserveTurn keeps JS _n bindings, filenames and receipts in sync with a
 // logical host that already has history from a previous VM. A nested turn
 // may have advanced the local counter beyond the host's lower bound.

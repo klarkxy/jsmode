@@ -3,7 +3,6 @@ package host
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -20,10 +19,10 @@ func (s *FileArchiveStore) readScopeEntries(dir string) ([]os.DirEntry, error) {
 }
 
 // readArchiveFile returns a consistent file and its identity for conditional
-// cleanup. A nonempty id skips obvious non-matches before reading bulky fields.
+// cleanup. An optional probe skips non-matches without retaining large histories.
 // Save uses atomic replacement. On Windows an open handle may block replacement,
 // so protect only the lifetime of that handle, never decoding or a whole scan.
-func (s *FileArchiveStore) readArchiveFile(ctx context.Context, path, id string) ([]byte, os.FileInfo, error) {
+func (s *FileArchiveStore) readArchiveFile(ctx context.Context, path string, probe *archiveIDProbe) ([]byte, os.FileInfo, error) {
 	if runtime.GOOS == "windows" {
 		s.mu.RLock()
 		defer s.mu.RUnlock()
@@ -36,15 +35,9 @@ func (s *FileArchiveStore) readArchiveFile(ctx context.Context, path, id string)
 		return nil, nil, err
 	}
 	defer f.Close()
-	if id != "" {
-		// Legacy envelopes can have a different field order, or an ID
-		// outside the prefix. In doubt validate the whole file.
-		dec := json.NewDecoder(io.LimitReader(f, 8192))
-		if jsonField(dec, "session") && jsonField(dec, "session_id") {
-			var candidate string
-			if dec.Decode(&candidate) == nil && candidate != id {
-				return nil, nil, nil
-			}
+	if probe != nil {
+		if possible, err := probe.possible(ctx, f); err != nil || !possible {
+			return nil, nil, err
 		}
 		if _, err = f.Seek(0, io.SeekStart); err != nil {
 			return nil, nil, err

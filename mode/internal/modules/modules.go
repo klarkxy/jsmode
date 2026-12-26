@@ -1,6 +1,7 @@
 package modules
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -118,11 +119,12 @@ type PackageLister interface {
 // Importantly, LoadSource never holds StaticRegistry's mutex while invoking an external SourceLoader,
 // so a blocking loader in one session cannot stall another session.
 type StaticRegistry struct {
-	mu         sync.RWMutex
-	native     map[string]map[string]any
-	nativeDesc map[string]string
-	sources    map[string][]byte
-	loader     SourceLoader
+	mu              sync.RWMutex
+	initHostContext func(context.Context)
+	native          map[string]map[string]any
+	nativeDesc      map[string]string
+	sources         map[string][]byte
+	loader          SourceLoader
 }
 
 // NewStaticRegistry creates an empty StaticRegistry with an optional virtual SourceLoader.
@@ -133,6 +135,21 @@ func NewStaticRegistry(loader SourceLoader) *StaticRegistry {
 		sources:    make(map[string][]byte),
 		loader:     loader,
 	}
+}
+
+// SetHostContextInitializer installs an optional Go-side initializer for
+// the registry's shared host state. It is never exposed as a JS export.
+func (r *StaticRegistry) SetHostContextInitializer(init func(context.Context)) {
+	r.mu.Lock()
+	r.initHostContext = init
+	r.mu.Unlock()
+}
+
+// HostContextInitializer snapshots the initializer when binding a VM.
+func (r *StaticRegistry) HostContextInitializer() func(context.Context) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.initHostContext
 }
 
 // RegisterNative registers or replaces a host-provided native module by name.

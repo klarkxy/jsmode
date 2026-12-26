@@ -61,6 +61,20 @@ func (w *redactingStreamWriter) Write(p []byte) (int, error) {
 	complete := truncateUTF8Bytes(raw, len(raw))
 	switch {
 	case utf8.Valid(complete):
+		if runtime.GOOS == "windows" && len(complete) < len(raw) {
+			// A legacy code-page character can also look like valid UTF-8.
+			// If the next rune is incomplete, defer the ambiguous part of
+			// this line until we can distinguish the two encodings.
+			start := bytes.LastIndexByte(complete, '\n') + 1
+			if len(complete)-start < 4096 {
+				for i, b := range complete[start:] {
+					if b >= utf8.RuneSelf {
+						complete = complete[:start+i]
+						break
+					}
+				}
+			}
+		}
 		w.pushDecodedLocked(complete)
 		raw = raw[len(complete):]
 	default:

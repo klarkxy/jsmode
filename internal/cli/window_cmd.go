@@ -129,6 +129,17 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		}
 	}
 
+	// Keep the real directory selected at startup, including on reset.
+	// A symlink used to open the workspace can later point elsewhere.
+	dirs := opts.Common.EffectiveWorkDirs(opts.Effective.WorkDir)
+	for i, dir := range dirs {
+		dirs[i] = host.ResolveWorkspaceDir(dir)
+	}
+	if len(dirs) > 0 {
+		opts.Common.WorkDirs = dirs
+		opts.Common.WorkDir = dirs[0]
+		opts.Effective.WorkDir = dirs[0]
+	}
 	hasCoding := hasCodingPreset(opts.Effective.Presets)
 	var saveFunc func(context.Context, string, []byte) (string, error)
 	if hasCoding && opts.Common.TrustMode {
@@ -147,7 +158,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		HumanActor: "user",
 		BuildModeOptions: func(vmCtx context.Context, spec host.VMSpec) (mode.Options, func() error, error) {
 			genCommon := opts.Common
-			if strings.TrimSpace(spec.InitialCWD) != "" && len(genCommon.WorkDirs) == 0 && strings.TrimSpace(genCommon.WorkDir) == "" {
+			if spec.InitialCWD != "" && len(genCommon.WorkDirs) == 0 && genCommon.WorkDir == "" {
 				genCommon.WorkDir = spec.InitialCWD
 			}
 			initialBuildMu.Lock()

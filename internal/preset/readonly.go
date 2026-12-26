@@ -108,6 +108,7 @@ func (ReadOnlyPreset) Apply(_ context.Context, opts ApplyOptions, reg *mode.Stat
 	}
 
 	fsExports := ws.readOnlyFSModule()
+	ws.bindRegistry(reg)
 	if err := reg.RegisterNativeWithDescription(
 		"fs",
 		"read-only filesystem inspection (read, list, grep, glob, stat) with sensitive-path guardrails",

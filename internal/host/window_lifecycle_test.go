@@ -213,6 +213,11 @@ func TestWindowExternalStateAcrossFactories(t *testing.T) {
 	for _, builder := range []bool{false, true} {
 		t.Run(fmt.Sprintf("builder=%v", builder), func(t *testing.T) {
 			root := windowFixtureRoot(t)
+			for _, dir := range []string{root, filepath.Join(root, "sub")} {
+				if err := os.WriteFile(filepath.Join(dir, "tag.txt"), []byte(filepath.Base(dir)), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			opts := preset.ApplyOptions{WorkDir: root, TrustMode: true, InitialEnv: []string{"EXTERNAL=initial"}}
 			state, err := preset.NewWindowState(opts)
 			if err != nil {
@@ -225,6 +230,13 @@ func TestWindowExternalStateAcrossFactories(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = reg.Close() })
 			options := mode.Options{Modules: reg.Registry}
+			// session.save captures its directory without calling a preset.
+			first := options
+			VMSpec{CWD: filepath.Join(root, "sub")}.BindWindow(&first)
+			saved := preset.CaptureCWD(first.WithHostContext(t.Context()))
+			if got := preset.CWDFromContext(saved); got != root {
+				t.Fatalf("first host capture used %q, want %q", got, root)
+			}
 			factory := ModeVMFactory(options)
 			if builder {
 				factory = ModeVMFactoryWithBuilder(func(context.Context, VMSpec) (mode.Options, func() error, error) { return options, nil, nil })
@@ -254,6 +266,9 @@ func TestWindowExternalStateAcrossFactories(t *testing.T) {
 				t.Fatal(err)
 			}
 			for range 2 {
+				if got := submit(`(await require("fs").read("tag.txt")).content`); got != filepath.Base(root) {
+					t.Errorf("first async read used stale cwd: %v", got)
+				}
 				if got := submit(`require("process").env.EXTERNAL + "|" + require("coding").pwd()`); got != "host|"+filepath.ToSlash(root) {
 					t.Errorf("host changes not visible: %v", got)
 				}

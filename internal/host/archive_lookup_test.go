@@ -56,6 +56,9 @@ func TestFileArchiveLookupByID(t *testing.T) {
 	// session IDs, and put large fields before session_id.
 	write("legacy", fmt.Sprintf(`{"version":%d,"session":{"key":{"name":"legacy","namespace":"space"},"cwd":%q,"session_id":"legacy-id","archive":{"archived_at":%q}}}`, ArchiveSchemaVersion, strings.Repeat("d", 10000), now.Format(time.RFC3339)))
 	lookup("legacy-id", key("legacy"))
+	write("duplicate", fmt.Sprintf(`{"version":%d,"session":{"session_id":"first","key":{"name":"duplicate","namespace":"space"},"cwd":%q,"SESSION_ID":"curr\u0065nt","archive":{"archived_at":%q}}}`, ArchiveSchemaVersion, strings.Repeat("x", 72000), now.Format(time.RFC3339)))
+	lookup("current", key("duplicate"))
+	lookup("first", SessionKey{})
 	write("bad", `{"version":1,"session":{"session_id":"damaged","key":{"name":"bad","namespace":"space"},"history":[`)
 	write("wrong", `{"version":1,"session":{"session_id":"wrong-ns","key":{"name":"wrong","namespace":"other"}}}`)
 	write("wrong-file", `{"version":1,"session":{"session_id":"wrong-path","key":{"name":"elsewhere","namespace":"space"}}}`)

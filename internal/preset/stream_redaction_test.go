@@ -55,6 +55,45 @@ func TestGrepRegistersMultilineAfterProbe(t *testing.T) {
 	}
 }
 
+func TestStreamRechecksPendingRawBytesOnRegistration(t *testing.T) {
+	const first = "12345678abcdefghi"
+	const next = "jkl\n"
+	for _, finalWithData := range []bool{false, true} {
+		for _, mode := range []string{"numbered", "ordinary", "exec"} {
+			scrub := NewSecretScrubber("12345678")
+			tail := strings.NewReader(next)
+			src := io.MultiReader(strings.NewReader(first), testReaderFunc(func(p []byte) (int, error) {
+				scrub.AddValue("abcdefghijkl")
+				n, err := tail.Read(p)
+				if finalWithData && tail.Len() == 0 {
+					err = io.EOF
+				}
+				return n, err
+			}))
+			var got string
+			var cut bool
+			var err error
+			want := "******\n"
+			switch mode {
+			case "numbered":
+				got, cut, err = readLineRange(t.Context(), src, 1, 0, 100, true, scrub, 0)
+				want = "1: " + want
+			case "ordinary":
+				got, cut, err = readRedactedBounded(t.Context(), src, 100, scrub, 0)
+			case "exec":
+				var live strings.Builder
+				w := newRedactingStreamWriter("stdout", 1024, scrub, func(_ string, s string) { live.WriteString(s) })
+				_, err = io.Copy(w, src)
+				w.Flush(false)
+				got = live.String()
+			}
+			if err != nil || cut || got != want {
+				t.Errorf("%s data+EOF=%v: got %q, want %q, cut=%v err=%v", mode, finalWithData, got, want, cut, err)
+			}
+		}
+	}
+}
+
 func TestStreamingRegistrationReordersPasses(t *testing.T) {
 	scrub := NewSecretScrubber("marker-one", "fixture-8")
 	var live strings.Builder
