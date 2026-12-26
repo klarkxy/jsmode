@@ -143,7 +143,7 @@ func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode input
 	}
 	line, err := e.editor.ReadLine(ctx)
 	if toggle && err == nil {
-		return keys.CtrlUnderbar, nil
+		return ".mode toggle", nil
 	}
 	if errors.Is(err, readline.CtrlC) {
 		return "", ErrInterrupted

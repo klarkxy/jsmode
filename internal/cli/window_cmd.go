@@ -214,12 +214,20 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	})
 
 	var ui *tui.TUI
-	userAsker := window.TUIUserAskerWithRequest(func(askCtx context.Context, req window.UserAskRequest) (string, error) {
+	userAsker := func(askCtx context.Context, req window.UserAskRequest) (window.UserAskReply, error) {
 		if ui == nil {
-			return "", window.ErrUnattended
+			return window.UserAskReply{}, window.ErrUnattended
 		}
-		return ui.PromptAskFrom(askCtx, req.FromActor, req.FloorDepth, req.Question, req.Secret)
-	})
+		raw, cls, err := ui.PromptAnswer(askCtx, req.FromActor, req.FloorDepth, req.Question, req.Secret)
+		if err != nil {
+			return window.UserAskReply{}, err
+		}
+		reply := window.UserAskReply{RawInput: raw, EvaluateAsJS: true}
+		if cls.Kind == tui.InputCommentOnly {
+			reply.CommentText = &cls.CommentText
+		}
+		return reply, nil
+	}
 
 	var doroCfg *window.DoroConfig
 	if opts.HasModel && client != nil {

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"errors"
 	"io"
 	"slices"
@@ -103,6 +104,30 @@ func TestInputModeReadline(t *testing.T) {
 	}
 	if _, bound := ed.editor.KeyMap.Lookup(keys.CtrlUnderbar); bound || len(ed.editor.Highlight) == 0 {
 		t.Error("mode-specific key or highlighting leaked out of the submission")
+	}
+}
+
+type cancelEditor struct {
+	LineEditor
+	cancel context.CancelFunc
+}
+
+func (e cancelEditor) ReadLine(context.Context, string) (string, error) {
+	e.cancel()
+	return ".mode ai", nil
+}
+
+func TestCanceledPromptCannotChangeMode(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ed := NewReaderEditor(strings.NewReader(""), io.Discard, false, nil)
+	ui := New(Config{Editor: cancelEditor{ed, cancel}, Stdout: io.Discard, Stderr: io.Discard, HasModel: true})
+	defer ui.Close()
+	if _, _, err := ui.readSubmission(ctx, 1); !errors.Is(err, context.Canceled) || ui.inputMode != jsInput {
+		t.Fatal(err, ui.inputMode)
+	}
+	if aiInput.command("\x1f") != "" {
+		t.Fatal("literal character interpreted as a switch")
 	}
 }
 

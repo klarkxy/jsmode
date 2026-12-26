@@ -5,8 +5,6 @@ import (
 	"errors"
 	"io"
 	"strings"
-
-	"github.com/nyaosorg/go-readline-ny/keys"
 )
 
 // The zero value keeps stream input and confirmation prompts on the original JS
@@ -27,7 +25,7 @@ func (m inputMode) command(line string) inputMode {
 		return jsInput
 	case ".mode ai":
 		return aiInput
-	case ".mode toggle", keys.CtrlUnderbar:
+	case ".mode toggle":
 		if m == aiInput {
 			return jsInput
 		}
@@ -112,20 +110,30 @@ func (m inputMode) readInput(ctx context.Context, ed LineEditor, primary, cont s
 // readSubmission is shared by the top-level prompt and user.ask replies.
 // Confirmation and secret prompts deliberately bypass the mode controls.
 func (t *TUI) readSubmission(ctx context.Context, depth int) (string, InputClassification, error) {
+	t.inputMu.Lock()
+	t.promptGeneration++
+	gen, mode := t.promptGeneration, t.inputMode
+	t.inputMu.Unlock()
 	for {
+		if err := ctx.Err(); err != nil {
+			return "", InputClassification{}, err
+		}
 		label := t.actor
-		if t.inputMode != "" {
-			label += " [" + string(t.inputMode) + "]"
+		if mode != "" {
+			label += " [" + string(mode) + "]"
 		}
 		theme, _, _, _, _, _, _ := t.renderer.snapshot()
 		primary := FormatPromptForRole(label, depth, true, theme)
 		cont := FormatContPrompt(label, depth, theme)
-		text, next, err := t.inputMode.readInput(ctx, t.editor, primary, cont)
+		text, next, err := mode.readInput(ctx, t.editor, primary, cont)
+		if ctx.Err() != nil {
+			return "", InputClassification{}, ctx.Err()
+		}
 		if err != nil {
 			return "", InputClassification{}, err
 		}
 		if next == "" {
-			code, cls := t.inputMode.prepare(text)
+			code, cls := mode.prepare(text)
 			return code, cls, nil
 		}
 		if next == aiInput && !t.cfg.HasModel {
@@ -138,6 +146,12 @@ func (t *TUI) readSubmission(ctx context.Context, depth int) (string, InputClass
 			}
 			continue
 		}
-		t.inputMode = next
+		t.inputMu.Lock()
+		if t.promptGeneration != gen || ctx.Err() != nil {
+			t.inputMu.Unlock()
+			return "", InputClassification{}, context.Canceled
+		}
+		t.inputMode, mode = next, next
+		t.inputMu.Unlock()
 	}
 }

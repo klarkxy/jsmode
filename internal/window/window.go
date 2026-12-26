@@ -1238,6 +1238,9 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		// TUI semantics: comment-only reply -> string; JS expression/script -> live evaluated value!
 		cls := tui.ClassifyInput(reply.RawInput)
 		if cls.Kind == tui.InputCommentOnly {
+			if reply.CommentText != nil {
+				cls.CommentText = *reply.CommentText
+			}
 			seq := w.record.NextSeq()
 			w.record.Append(PublicTurn{
 				TurnSeq:        seq,

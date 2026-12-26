@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/term"
@@ -107,22 +108,24 @@ type Config struct {
 // TUI manages an IPython-style scrolling terminal session (no alt-screen, no
 // fixed bottom input bar or status bar).
 type TUI struct {
-	cfg          Config
-	actor        string
-	stdin        io.Reader
-	stdout       io.Writer
-	stderr       io.Writer
-	interactive  bool
-	inputMode    inputMode
-	plain        bool
-	color        bool
-	ownedEd      bool
-	editor       LineEditor
-	renderer     *Renderer
-	consumer     EventConsumer
-	interrupts   *InterruptController
-	exited       bool
-	lastExitCode int
+	cfg              Config
+	actor            string
+	stdin            io.Reader
+	stdout           io.Writer
+	stderr           io.Writer
+	interactive      bool
+	inputMode        inputMode
+	inputMu          sync.Mutex
+	promptGeneration uint64
+	plain            bool
+	color            bool
+	ownedEd          bool
+	editor           LineEditor
+	renderer         *Renderer
+	consumer         EventConsumer
+	interrupts       *InterruptController
+	exited           bool
+	lastExitCode     int
 }
 
 // New constructs a TUI controller, resolving TTY and NO_COLOR fallback automatically.
@@ -295,7 +298,10 @@ func (t *TUI) Run(ctx context.Context) error {
 				// Idle Ctrl+C clears current input buffer and returns prompt inline.
 				_ = t.interrupts.HandleCtrlC()
 				notice := "^C (input cleared; use exit() or Ctrl+D to quit)"
-				if t.inputMode == aiInput {
+				t.inputMu.Lock()
+				ai := t.inputMode == aiInput
+				t.inputMu.Unlock()
+				if ai {
 					notice = "^C (input cleared; use Ctrl+D to quit or .mode js to enter JS)"
 				}
 				_ = t.consumer.Consume(WindowEvent{
@@ -400,10 +406,22 @@ func (t *TUI) PromptAskFrom(ctx context.Context, fromActor string, floorDepth in
 	if floorDepth < 1 {
 		floorDepth = 1
 	}
+	raw, _, err := t.PromptAnswer(ctx, fromActor, floorDepth, question, secret)
+	return raw, err
+}
+
+// PromptAnswer keeps the original human text alongside its replay-safe JS.
+func (t *TUI) PromptAnswer(ctx context.Context, fromActor string, floorDepth int, question string, secret bool) (string, InputClassification, error) {
+	floorDepth = max(1, floorDepth)
 	if err := t.announceAsk(fromActor, floorDepth, question, secret); err != nil {
-		return "", err
+		return "", InputClassification{}, err
 	}
-	return t.PromptAskInput(ctx, floorDepth, secret)
+	if secret {
+		raw, err := t.PromptAskInput(ctx, floorDepth, true)
+		return raw, InputClassification{}, err
+	}
+	raw, cls, err := t.readSubmission(ctx, floorDepth)
+	return raw, cls, t.nestedInputError(err)
 }
 
 // PromptConfirmation reads the CLI's y/n decision literally in either mode.
