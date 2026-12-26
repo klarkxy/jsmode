@@ -46,7 +46,7 @@ type moduleLoader struct {
 	hasCachedAvailable bool
 	loading            []string
 	moduleCache
-	published *moduleCache // pre-reload view for introspection during initialization
+	reload *reloadAttempt
 }
 
 type moduleCache struct {
@@ -167,8 +167,8 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 }
 
 func (m *moduleLoader) visibleCache() *moduleCache {
-	if m.published != nil {
-		return m.published
+	if m.reload != nil {
+		return &m.reload.published
 	}
 	return &m.moduleCache
 }
@@ -512,13 +512,10 @@ func (m *moduleLoader) loadJSON(vm *goja.Runtime, resolved *modules.ResolvedModu
 
 func (m *moduleLoader) loadJS(vm *goja.Runtime, resolved *modules.ResolvedModule) goja.Value {
 	source := string(resolved.Source)
-	compiled, _, err := compileCJSModule(resolved.ID, source)
+	compiled, err := compileCJSModule(resolved.ID, source)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	// Old and new functions share a virtual filename. Subtract the wrapper
-	// header without clamping an old stack frame to a newer source's length.
-	m.rt.turnLines.Store(resolved.ID, 0)
 
 	fnVal, err := vm.RunProgram(compiled)
 	if err != nil {
@@ -593,17 +590,12 @@ type cjsCacheKey struct {
 	source   string
 }
 
-type cjsCacheEntry struct {
-	prog      *goja.Program
-	lineCount int
-}
-
 var (
 	cjsCacheMu sync.RWMutex
-	cjsCache   = make(map[cjsCacheKey]cjsCacheEntry)
+	cjsCache   = make(map[cjsCacheKey]*goja.Program)
 )
 
-func compileCJSModule(filename, source string) (*goja.Program, int, error) {
+func compileCJSModule(filename, source string) (*goja.Program, error) {
 	cacheable := len(source) <= maxCJSCacheSourceBytes
 	var key cjsCacheKey
 	if cacheable {
@@ -611,7 +603,7 @@ func compileCJSModule(filename, source string) (*goja.Program, int, error) {
 		cjsCacheMu.RLock()
 		if cached, ok := cjsCache[key]; ok {
 			cjsCacheMu.RUnlock()
-			return cached.prog, cached.lineCount, nil
+			return cached, nil
 		}
 		cjsCacheMu.RUnlock()
 	}
@@ -626,12 +618,12 @@ func compileCJSModule(filename, source string) (*goja.Program, int, error) {
 			ev.Cause = fmt.Errorf("%w: %w", modules.ErrUnsupportedFormat, err)
 			ev.Message += ` (hint: ESM import/export syntax is not supported. Use CommonJS require("...") and module.exports. To find modules, ` + discoverHint + ")"
 		}
-		return nil, 0, ev
+		return nil, ev
 	}
 
 	// Guard against unbalanced braces escaping the CommonJS module wrapper.
 	if len(prg.Body) != 1 {
-		return nil, 0, &EvalError{
+		return nil, &EvalError{
 			Kind:     ErrKindSyntax,
 			Message:  "unexpected token (module wrapper boundary violation)",
 			Filename: filename,
@@ -641,7 +633,7 @@ func compileCJSModule(filename, source string) (*goja.Program, int, error) {
 	}
 	exprStmt, ok := prg.Body[0].(*ast.ExpressionStatement)
 	if !ok {
-		return nil, 0, &EvalError{
+		return nil, &EvalError{
 			Kind:     ErrKindSyntax,
 			Message:  "unexpected module structure",
 			Filename: filename,
@@ -654,7 +646,7 @@ func compileCJSModule(filename, source string) (*goja.Program, int, error) {
 		fnLit.ParameterList == nil || len(fnLit.ParameterList.List) != 5 ||
 		int(fnLit.Body.LeftBrace) != len(cjsWrapperHeader)-1 ||
 		int(fnLit.Body.RightBrace) != len(wrapped)-1 {
-		return nil, 0, &EvalError{
+		return nil, &EvalError{
 			Kind:     ErrKindSyntax,
 			Message:  "unexpected token (module wrapper boundary mismatch)",
 			Filename: filename,
@@ -665,17 +657,17 @@ func compileCJSModule(filename, source string) (*goja.Program, int, error) {
 
 	compiled, err := goja.CompileAST(prg, false)
 	if err != nil {
-		return nil, 0, mapCompileError(filename, lineCount, err)
+		return nil, mapCompileError(filename, lineCount, err)
 	}
 	if cacheable {
 		cjsCacheMu.Lock()
 		if len(cjsCache) >= maxCJSCacheEntries {
 			clear(cjsCache)
 		}
-		cjsCache[key] = cjsCacheEntry{prog: compiled, lineCount: lineCount}
+		cjsCache[key] = compiled
 		cjsCacheMu.Unlock()
 	}
-	return compiled, lineCount, nil
+	return compiled, nil
 }
 
 // looksLikeESM performs a lightweight lexical scan skipping comments, strings,

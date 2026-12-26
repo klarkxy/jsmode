@@ -395,6 +395,32 @@ func (l *EventLoop) RunOnLoop(fn func(*goja.Runtime)) bool {
 	return true
 }
 
+func (l *EventLoop) cancelTimerLocked(entry *timerEntry) {
+	entry.canceled = true // also guards callbacks already queued for the loop
+	if entry.timer != nil {
+		entry.timer.Stop()
+	}
+	delete(l.timers, entry.id)
+}
+
+// JS timers, immediates and sleep callbacks are registered synchronously on
+// this loop. No other JS job can allocate IDs during module initialization.
+func (l *EventLoop) timerCheckpoint() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.nextTimerID
+}
+
+func (l *EventLoop) cancelTimersAfter(checkpoint int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for id, entry := range l.timers {
+		if id > checkpoint {
+			l.cancelTimerLocked(entry)
+		}
+	}
+}
+
 // CancelScopeTimers cancels and removes all pending timers/immediates owned by scope,
 // including one-shot timers or immediates already queued behind a running turn.
 // Returns the number of registered timers canceled.
@@ -405,13 +431,9 @@ func (l *EventLoop) CancelScopeTimers(scope int64) int {
 	canceled := 0
 	l.mu.Lock()
 	l.canceledScopes[scope] = struct{}{}
-	for id, entry := range l.timers {
+	for _, entry := range l.timers {
 		if entry.ownerScope == scope {
-			entry.canceled = true
-			if entry.timer != nil {
-				entry.timer.Stop()
-			}
-			delete(l.timers, id)
+			l.cancelTimerLocked(entry)
 			canceled++
 		}
 	}
@@ -553,12 +575,8 @@ func (l *EventLoop) TerminateTimeout(wait time.Duration) bool {
 	if !l.closing {
 		l.closing = true
 		close(l.closingCh)
-		for id, entry := range l.timers {
-			entry.canceled = true
-			if entry.timer != nil {
-				entry.timer.Stop()
-			}
-			delete(l.timers, id)
+		for _, entry := range l.timers {
+			l.cancelTimerLocked(entry)
 		}
 		l.jobs = nil
 		// Interrupt while holding l.mu so ClearInterruptIfActive cannot race and clear it.
@@ -775,11 +793,7 @@ func (l *EventLoop) jsClearTimer(call goja.FunctionCall) goja.Value {
 	}
 	l.mu.Lock()
 	if entry, exists := l.timers[id]; exists {
-		entry.canceled = true
-		if entry.timer != nil {
-			entry.timer.Stop()
-		}
-		delete(l.timers, id)
+		l.cancelTimerLocked(entry)
 	}
 	l.mu.Unlock()
 	return goja.Undefined()
