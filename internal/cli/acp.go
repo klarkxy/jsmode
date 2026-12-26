@@ -292,6 +292,7 @@ func (a *App) runACP(args []string) int {
 	}
 	defer buildRes.Close()
 
+	dynamicSessionWD := common.PrimaryWorkDir("") == "" && (len(common.Presets) > 0 || mount != nil)
 	eff := a.assembleEffectiveConfig(ModeAgent, common, resolvedPresets, buildRes.Modules)
 	if !dynamicSessionWD {
 		eff.taskIndex = preset.CapabilitySummary(buildRes.Registry, a.buildSecretScrubber(secretValues...).Redact)
@@ -299,7 +300,6 @@ func (a *App) runACP(args []string) int {
 		eff.taskIndex = "Capabilities vary by workspace. Use help.search(query) in the current window."
 	}
 	eff.Mode = modeACP
-	dynamicSessionWD := common.PrimaryWorkDir("") == "" && (len(common.Presets) > 0 || mount != nil)
 	if dynamicSessionWD {
 		// Each ACP session/new chooses its own cwd; keep WorkDir unset in prompt
 		// so the system prompt describes per-session scoping instead of the process startup dir.
