@@ -386,7 +386,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			}
 			v, err := r.deliverHostResult(vm, ownerScope, retNode, warning)
 			if err != nil {
-				panic(newJSHostError(vm, name, err))
+				panic(hostError(err))
 			}
 			return v
 		}
@@ -447,7 +447,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			scheduleSettle(func(vm *goja.Runtime) {
 				value, err := r.deliverHostResult(vm, ownerScope, retNode, warning)
 				if err != nil {
-					_ = reject(newJSHostError(vm, name, err))
+					_ = reject(hostError(err))
 					return
 				}
 				_ = resolve(value)
