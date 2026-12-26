@@ -1,13 +1,81 @@
 package timings
 
 import (
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/klarkxy/doro/internal/mcpserver"
 )
+
+func testLogCleanup(t *testing.T, bin string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "work"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(dir, "debug.jsonl")
+	callbackErr := errors.New("callback failed")
+	for _, failure := range []string{"callback", "exit", "join", "retry"} {
+		t.Run(failure, func(t *testing.T) {
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			if failure == "retry" {
+				// Simulate a previous driver being killed before its defer.
+				if err := os.WriteFile(logPath, []byte("stale\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var call *Call
+			err := withServer(ctx, bin, dir, true, func(c *client) error {
+				var err error
+				call, _, err = c.call("smoke", mcpserver.RunCodeInput{Session: failure, Code: "42"}, nil)
+				if err != nil {
+					return err
+				}
+				if info, err := os.Stat(logPath); err != nil || info.Size() == 0 {
+					return errors.New("expected a written raw log before injecting failure")
+				}
+				switch failure {
+				case "callback":
+					return callbackErr
+				case "exit":
+					stop()
+					// Wait for the child to die before withServer closes stdin.
+					_, _ = c.out.ReadByte()
+				case "join":
+					call.Status = "mismatch"
+				}
+				return nil
+			})
+			switch failure {
+			case "callback":
+				if !errors.Is(err, callbackErr) {
+					t.Fatalf("lost callback error: %v", err)
+				}
+			case "exit":
+				if err == nil || !strings.Contains(err.Error(), "doro mcp exit") {
+					t.Fatalf("expected failed exit: %v", err)
+				}
+			case "join":
+				if err == nil || !strings.Contains(err.Error(), "unmatched") {
+					t.Fatalf("expected join failure: %v", err)
+				}
+			case "retry":
+				if err != nil || call.Debug == nil {
+					t.Fatalf("retry did not collect a fresh profile: %v", err)
+				}
+			}
+			if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+				t.Fatalf("raw log survived: %v", err)
+			}
+		})
+	}
+}
 
 func TestRealStdio(t *testing.T) {
 	if testing.Short() {
@@ -23,21 +91,23 @@ func TestRealStdio(t *testing.T) {
 
 	ambient := filepath.Join(t.TempDir(), "ambient.jsonl")
 	t.Setenv("DORO_DEBUG_LOG", ambient)
+	t.Run("log cleanup", func(t *testing.T) { testLogCleanup(t, bin) })
 	for _, profile := range []bool{false, true} {
-		dir := t.TempDir()
-		if err := os.Mkdir(filepath.Join(dir, "work"), 0700); err != nil {
+		dir := filepath.Join(t.TempDir(), "fixture,with,commas")
+		if err := os.MkdirAll(filepath.Join(dir, "work"), 0700); err != nil {
 			t.Fatal(err)
 		}
 		var m *Call
+		var out mcpserver.RunCodeOutput
 		err := withServer(t.Context(), bin, dir, profile, func(c *client) error {
 			var err error
-			m, _, err = c.call("smoke", mcpserver.RunCodeInput{Session: "s", Code: "42"}, nil)
+			m, out, err = c.call("smoke", mcpserver.RunCodeInput{Session: "s", Code: "42"}, nil)
 			return err
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if m.Status != "completed" || (m.Debug != nil) != profile {
+		if m.Status != "completed" || !out.HasResult || out.Result != float64(42) || out.Truncated || (m.Debug != nil) != profile {
 			t.Fatalf("wrong receipt: %+v", m)
 		}
 		for _, path := range []string{ambient, filepath.Join(dir, "debug.jsonl")} {

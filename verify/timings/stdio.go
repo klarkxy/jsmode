@@ -44,19 +44,33 @@ type client struct {
 	calls     map[string]*Call
 }
 
+func removeLog(path string) error {
+	err := os.Remove(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
 // One isolated process per cold start or archive restart. Only the fixture
 // directory is mounted. Never inherit a user's DORO_DEBUG_LOG, keys or config.
-func withServer(ctx context.Context, bin, dir string, profile bool, run func(*client) error) error {
+func withServer(ctx context.Context, bin, dir string, profile bool, run func(*client) error) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	work := filepath.Join(dir, "work")
 	cmd := exec.CommandContext(ctx, bin, "mcp", "--preset", "coding", "--confine-workdir",
-		"--workdir", work, "--archive-dir", filepath.Join(dir, "archive"))
+		"--workdir", ".", "--archive-dir", filepath.Join(dir, "archive"))
 	cmd.Dir = work
 	cmd.Env = []string{"HOME=" + dir, "USERPROFILE=" + dir, "APPDATA=" + dir, "XDG_CONFIG_HOME=" + dir,
 		"TEMP=" + dir, "TMP=" + dir, "TMPDIR=" + dir}
 	logPath := filepath.Join(dir, "debug.jsonl")
 	if profile {
+		// The recorder appends. Discard any stale private log before launch
+		// and clean up after Wait, including failed exchanges and joins.
+		if err := removeLog(logPath); err != nil {
+			return err
+		}
+		defer func() { err = errors.Join(err, removeLog(logPath)) }()
 		cmd.Env = append(cmd.Env, debuglog.EnvDebugLog+"="+logPath)
 	}
 	in, err := cmd.StdinPipe()
@@ -97,12 +111,7 @@ func withServer(ctx context.Context, bin, dir string, profile bool, run func(*cl
 	if err != nil {
 		return errors.New("missing MCP profile: build doro with -tags debug")
 	}
-	err = join(f, cmd.Process.Pid, c.calls)
-	_ = f.Close()
-	if err != nil {
-		return err
-	}
-	return os.Remove(logPath)
+	return errors.Join(join(f, cmd.Process.Pid, c.calls), f.Close())
 }
 
 // The benchmark is single-flight. Use the SDK parameter types but frame

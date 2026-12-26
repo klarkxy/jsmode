@@ -29,6 +29,44 @@ func TestFraming(t *testing.T) {
 	}
 }
 
+func TestDebugProfileValidation(t *testing.T) {
+	const prefix = `{"pid":7,"mode":"mcp","inputs_preview":"{\"timing_id\":\"a\"}","session_id":"s","status":"completed","duration_ms":0,"profile":`
+	check := func(profile string, valid bool) {
+		t.Helper()
+		m := &Call{ID: "a", sessionID: "s", Status: "completed"}
+		err := join(strings.NewReader(prefix+profile+"}"), 7, map[string]*Call{"a": m})
+		if (err == nil) != valid || (m.Debug != nil) != valid {
+			t.Fatalf("profile %s: want valid=%t, got %v, %+v", profile, valid, err, m.Debug)
+		}
+	}
+	for _, p := range []string{
+		`null`, `{}`, `{"lookup_us":0}`, `{"active_us":null}`, `{"active_us":-1}`,
+		`{"active_us":0,"lookup_us":-1}`, `{"active_us":1000}`, `{"active_us":0,"lookup_us":1000}`,
+		`{"active_us":0,"operations":{"unknown":{"calls":1,"total_us":0,"max_us":0}}}`,
+	} {
+		check(p, false)
+	}
+	const op = `{"active_us":10,"operations":{"fs.read":`
+	for _, bad := range []string{
+		`null`, `{}`, `{"total_us":0,"max_us":0}`, `{"calls":1,"max_us":0}`, `{"calls":1,"total_us":0}`,
+		`{"calls":1,"total_us":null,"max_us":0}`, `{"calls":1,"total_us":0,"max_us":null}`,
+		`{"calls":0,"total_us":0,"max_us":0}`, `{"calls":-1,"total_us":0,"max_us":0}`,
+		`{"calls":1,"errors":-1,"total_us":0,"max_us":0}`, `{"calls":1,"pending":-1,"total_us":0,"max_us":0}`,
+		`{"calls":1,"total_us":-1,"max_us":0}`, `{"calls":1,"total_us":0,"max_us":-1}`,
+		`{"calls":1,"pending":2,"total_us":0,"max_us":0}`, `{"calls":1,"errors":2,"total_us":0,"max_us":0}`,
+		`{"calls":2,"errors":1,"pending":2,"total_us":0,"max_us":0}`,
+		`{"calls":1,"pending":1,"total_us":1,"max_us":1}`, `{"calls":1,"total_us":1,"max_us":2}`,
+		`{"calls":2,"total_us":9,"max_us":4}`, `{"calls":2,"total_us":11,"max_us":11}`,
+	} {
+		check(op+bad+"}}", false)
+	}
+	check(`{"active_us":0}`, true)
+	check(op+`{"calls":1,"total_us":0,"max_us":0}}}`, true)
+	check(op+`{"calls":1,"pending":1,"total_us":0,"max_us":0}}}`, true)
+	// Concurrent completions may sum to more than active_us.
+	check(op+`{"calls":3,"errors":1,"pending":1,"total_us":20,"max_us":10}}}`, true)
+}
+
 func TestDebugJoin(t *testing.T) {
 	const a = `{"pid":7,"mode":"mcp","inputs_preview":"{\"timing_id\":\"a\"}","session_id":"private","status":"completed","duration_ms":0,"profile":{"active_us":55},"code":"private","workdir":"private","result_preview":"private"}`
 	b := strings.Replace(strings.Replace(a, `\"a\"`, `\"b\"`, 1), ":55", ":20", 1)
