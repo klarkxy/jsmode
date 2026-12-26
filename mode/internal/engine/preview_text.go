@@ -2,6 +2,7 @@ package engine
 
 import (
 	"math"
+	"reflect"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -82,6 +83,58 @@ func utf16Units(s string) int64 {
 	return units
 }
 
+// Keep one count for consecutive returns of the same live imported string.
+// Only cache pointer-backed Goja imports: comparing their identity never
+// scans the bytes or compares an uncomparable native UTF-16 slice.
+type importedPreviewLength struct {
+	value goja.Value
+	units int64
+}
+
+func (r *Runtime) rememberPreviewLength(v goja.Value, res ExecResult) {
+	r.lastPreviewLength = importedPreviewLength{}
+	if res.ResultRef != "" && res.Coverage.Kind == "string" && reflect.TypeOf(v) == r.hostStringType &&
+		r.hostStringType.Kind() == reflect.Pointer {
+		r.lastPreviewLength = importedPreviewLength{value: v, units: res.Coverage.Total}
+	}
+}
+
+func (r *Runtime) importedPreviewUnits(js goja.String) (int64, bool) {
+	if prev := r.lastPreviewLength; prev.value == js {
+		return prev.units, true
+	}
+	// Once JS has inspected a Go import, Goja has cached its length and
+	// no longer serves its original lazy UTF-8 reader.
+	if _, lazy := js.Reader().(*strings.Reader); !lazy {
+		return int64(js.Length()), true
+	}
+	var scope *evalScope
+	if r.loop != nil {
+		scope = r.getScope(r.loop.CurrentExecScope())
+	}
+	return countImportedUnits(js.String(), func() bool {
+		return r.closed.Load() || scope != nil && scope.aborted.Load()
+	})
+}
+
+// Goja interrupts cannot stop Go code. Check at rune boundaries so a
+// multi-byte character crossing a checkpoint is always counted exactly once.
+func countImportedUnits(s string, canceled func() bool) (int64, bool) {
+	const chunkBytes = 32 << 10
+	var units int64
+	next := 0
+	for i, ch := range s {
+		if i >= next {
+			if canceled() {
+				return 0, false
+			}
+			next = i + chunkBytes
+		}
+		units += int64(utf16.RuneLen(ch))
+	}
+	return units, true
+}
+
 type stringWindow struct {
 	total           int64 // -1 defers imported UTF-8 length accounting to top-level results
 	whole, redacted bool
@@ -91,12 +144,12 @@ type stringWindow struct {
 // Overlapping windows are one bounded field. Opaque redactors must also see a
 // whole field: bound the extra work and suppress larger unverifiable samples.
 func (r *Runtime) stringEdges(js goja.String, limit int) (first, last string, w stringWindow) {
-	direct := hasDirectString(js, r.hostStringType)
 	var n int
-	if direct {
+	if reflect.TypeOf(js) == r.hostStringType {
 		n = len(js.String())
 		w.total = -1
 	} else {
+		// Native ASCII and UTF-16 strings already know their JS length.
 		n = js.Length()
 		w.total = int64(n)
 	}
@@ -116,7 +169,7 @@ func (r *Runtime) stringEdges(js goja.String, limit int) (first, last string, w 
 		w.redacted = true
 		return "", "", w
 	}
-	if direct {
+	if hasDirectString(js, r.hostStringType) {
 		s := js.String()
 		start := n - limit
 		for start < n && !utf8.RuneStart(s[start]) {
@@ -170,7 +223,12 @@ func (r *Runtime) textPreview(js goja.String, maxBytes int) ExecResult {
 	lookahead := min(maxBytes, math.MaxInt-previewRedactSlackBytes) + previewRedactSlackBytes
 	first, last, w := r.stringEdges(js, lookahead)
 	if w.total < 0 {
-		w.total = utf16Units(js.String())
+		var ok bool
+		w.total, ok = r.importedPreviewUnits(js)
+		if !ok {
+			// sendResult discards aborted scopes before publishing history.
+			return ExecResult{}
+		}
 	}
 	c := PreviewCoverage{Kind: "string", Total: w.total, Redacted: w.redacted}
 	room := maxBytes - 2

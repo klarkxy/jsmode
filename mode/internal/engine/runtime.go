@@ -261,6 +261,7 @@ type Runtime struct {
 	onUnhandledRejection func(PromiseRejectionEvent)
 	redact               func(string) string
 	redactPreviewEdge    func(string, bool) (string, bool)
+	lastPreviewLength    importedPreviewLength
 
 	inputLimits     InputLimits
 	maxResultBytes  int
@@ -1237,6 +1238,9 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			// Record live untruncated JS value in _ and _<seq> only after committing completion.
 			if !opts.Internal && v != nil && (r.noResSym == nil || !v.SameAs(r.noResSym)) {
 				res.ResultRef = r.recordTurnResultOnLoop(vm, seq, v)
+			}
+			if r.samplePreviews {
+				r.rememberPreviewLength(v, res)
 			}
 			sendOutcome(outcome{res: res})
 		}
