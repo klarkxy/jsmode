@@ -23,6 +23,7 @@ type ResolvedModule struct {
 	ID          string
 	PackageRoot string
 	Source      []byte
+	Origin      string
 	Native      *NativeModule
 }
 
@@ -197,6 +198,15 @@ func resolveBare(reg Registry, fromPkgRoot, spec string) (*ResolvedModule, error
 	}
 
 	return nil, fmt.Errorf("%w: %q", ErrModuleNotFound, spec)
+}
+
+// ValidCatalogName checks only syntax. It must not read package sources.
+func ValidCatalogName(name string) bool {
+	if name == "" || strings.TrimSpace(name) != name || validateSpecifierSyntax(name) != nil || isRelativeSpecifier(name) {
+		return false
+	}
+	_, _, err := parseBareSpecifier(name)
+	return err == nil
 }
 
 func parseBareSpecifier(spec string) (pkgName, subpath string, err error) {
@@ -445,40 +455,27 @@ func loadExactFile(reg Registry, virtualPath, pkgRoot string, isESMDefault bool)
 		return nil, extErr
 	}
 
-	src, err := reg.LoadSource(virtualPath)
+	src, origin, err := LoadSourceWithOrigin(reg, virtualPath)
 	if err != nil {
 		return nil, err
 	}
 
+	mod := &ResolvedModule{ID: virtualPath, PackageRoot: pkgRoot, Source: src, Origin: origin}
 	ext := strings.ToLower(path.Ext(virtualPath))
 	switch ext {
 	case ".json":
-		return &ResolvedModule{
-			Kind:        KindJSON,
-			ID:          virtualPath,
-			PackageRoot: pkgRoot,
-			Source:      src,
-		}, nil
+		mod.Kind = KindJSON
 	case ".cjs":
-		return &ResolvedModule{
-			Kind:        KindJS,
-			ID:          virtualPath,
-			PackageRoot: pkgRoot,
-			Source:      src,
-		}, nil
+		mod.Kind = KindJS
 	case ".js", "":
 		if isESMDefault {
 			return nil, fmt.Errorf("%w: %q is treated as ESM by package.json \"type\":\"module\" (CommonJS only)", ErrUnsupportedFormat, virtualPath)
 		}
-		return &ResolvedModule{
-			Kind:        KindJS,
-			ID:          virtualPath,
-			PackageRoot: pkgRoot,
-			Source:      src,
-		}, nil
+		mod.Kind = KindJS
 	default:
 		return nil, fmt.Errorf("%w: unsupported extension %q on %q", ErrUnsupportedFormat, ext, virtualPath)
 	}
+	return mod, nil
 }
 
 // resolvePackageExports resolves Node.js package.json "exports" for CommonJS ("require", "node", "default").

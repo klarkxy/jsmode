@@ -15,7 +15,7 @@ import (
 
 func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 	var b strings.Builder
-	b.WriteString("Window Help:\n")
+	b.WriteString("Window Help:\n  help.search(query, offset?) finds capabilities by task. Use help(match.id) for details.\n")
 
 	// 1. Available modules
 	avail := r.modLoader.listAvailableInfos()
@@ -105,6 +105,9 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 	if js, ok := v.(goja.String); ok {
 		text, _ := fitJSString(js, r.importedStringType(vm), math.MaxInt)
 		name := strings.TrimSpace(text)
+		if detail, found := r.describeCapability(js, text); found {
+			return detail
+		}
 		if reason, ok := r.unavailableCaps[name]; ok {
 			return fmt.Sprintf("%s: unavailable — %s", name, reason)
 		}
@@ -137,7 +140,7 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 		return "[Proxy (opaque; traps not invoked)]"
 	}
 	if doc, ok := r.lookupHostDoc(obj); ok {
-		return formatHostDoc(doc)
+		return joinHelp(formatHostDoc(doc), doc.Detail)
 	}
 	if mdoc, ok := r.modDocs[obj]; ok {
 		return r.formatLoadedModuleHelp(vm, obj, mdoc)
@@ -149,6 +152,17 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 	r.writeSafeInspect(vm, &b, v, 0, visiting)
 	out, _ := truncateUTF8(b.String(), maxHelpBytes)
 	return out
+}
+
+// Keep long usage notes out of module lists and recursive value previews.
+func joinHelp(summary, detail string) string {
+	if detail != "" {
+		summary += "\n" + trimToUTF8Bytes(detail, maxHelpBytes)
+	}
+	if out, cut := truncateUTF8(summary, maxHelpBytes-48); cut {
+		return out + "\n[help truncated]"
+	}
+	return summary
 }
 
 func formatHostDoc(doc hostDoc) string {
@@ -168,6 +182,16 @@ func formatHostDoc(doc hostDoc) string {
 	return fmt.Sprintf("%s (%s)", doc.Name, mode)
 }
 
+func hostFunction(value any) *HostFunc {
+	switch fn := value.(type) {
+	case *HostFunc:
+		return fn
+	case HostFunc:
+		return &fn
+	}
+	return nil
+}
+
 func (r *Runtime) formatNativeModuleSpecHelp(nm *modules.NativeModule) string {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("module %q (native)", nm.Name))
@@ -184,7 +208,7 @@ func (r *Runtime) formatNativeModuleSpecHelp(nm *modules.NativeModule) string {
 	for i := range limit {
 		k := keys[i]
 		val := nm.Exports[k]
-		if hf, ok := val.(*HostFunc); ok && hf != nil {
+		if hf := hostFunction(val); hf != nil {
 			mode := "async"
 			if hf.IsSync() {
 				mode = "sync"
@@ -472,94 +496,101 @@ func (r *Runtime) safeTypeSummary(vm *goja.Runtime, v goja.Value) string {
 
 // --- Actionable Misuse Hints ---
 
+const (
+	maxHintBytes = 384
+	discoverHint = `use help.search("") to browse this window or require.available() for module names`
+	esmHint      = ` (hint: ESM import/export syntax is not supported. For imports use CommonJS require("..."). For turn results use return or a final expression. To find modules, ` + discoverHint + `)`
+)
+
+func (r *Runtime) boundedHint(s string, limit int) string {
+	if r.redact != nil {
+		s = r.redact(s)
+	}
+	return trimToUTF8Bytes(s, limit)
+}
+
 func (r *Runtime) requireHint(spec string) string {
 	for _, h := range r.misuseHints {
 		if h.Member == "" && h.Module == spec && h.Message != "" {
-			return "hint: " + h.Message
+			return r.boundedHint(h.Message, maxHintBytes)
 		}
 	}
 	if reason, ok := r.unavailableCaps[spec]; ok {
-		return "unavailable: " + reason
+		return "unavailable: " + r.boundedHint(reason, 192) + ". " + discoverHint
 	}
 
-	hasAvail := func(name string) bool {
-		return r.modLoader != nil && r.modLoader.hasModule(name)
-	}
-
+	var candidates []string
 	switch spec {
 	case "node:fs", "fs/promises", "node:fs/promises":
-		if hasAvail("fs") {
-			return `hint: use require("fs") and call help("fs") for available methods`
-		}
-		if reason, ok := r.unavailableCaps["fs"]; ok {
-			return fmt.Sprintf(`hint: "fs" is unavailable (%s)`, reason)
-		}
+		candidates = []string{"fs"}
 	case "child_process", "node:child_process":
-		if hasAvail("exec") {
-			return `hint: use require("exec") and call help("exec") for available methods`
-		}
-		if reason, ok := r.unavailableCaps["exec"]; ok {
-			return fmt.Sprintf(`hint: "exec" is unavailable (%s)`, reason)
-		}
+		candidates = []string{"exec"}
 	case "http", "https", "node:http", "node:https", "node-fetch":
-		if hasAvail("net") {
-			return `hint: use require("net") and call help("net")`
-		}
-		if hasAvail("fetch") {
-			return `hint: use require("fetch") and call help("fetch")`
-		}
-	case "os", "node:os", "process", "node:process":
-		return `hint: Node.js core modules are not exposed in this sandboxed window; call help() or require.available()`
+		candidates = []string{"net", "fetch"}
+	case "node:process":
+		candidates = []string{"process"}
 	}
-
-	if r.modLoader != nil {
-		avail := r.modLoader.listAvailableInfos()
-		if len(avail) > 0 {
-			names := make([]string, 0, min(len(avail), 8))
-			for i := range min(len(avail), 8) {
-				names = append(names, avail[i].Name)
-			}
-			return fmt.Sprintf("available modules: %s; call help() for details", strings.Join(names, ", "))
+	for _, name := range candidates {
+		if r.modLoader.visibleKind(name) != "" {
+			return fmt.Sprintf(`use require(%q) and call help(%q) for available methods`, name, name)
 		}
 	}
-	return "call help() or require.available() to inspect mounted capabilities"
+	return discoverHint
 }
 
 func (r *Runtime) enrichRuntimeError(ev *EvalError) {
 	if ev == nil || ev.Kind != ErrKindRuntime || ev.Message == "" || strings.Contains(ev.Message, "(hint:") {
 		return
 	}
-	if !strings.HasPrefix(ev.Message, "TypeError:") {
-		return
+	if hint := r.runtimeHint(ev.Message); hint != "" {
+		ev.Message += " (hint: " + r.boundedHint(hint, maxHintBytes) + ")"
 	}
-	member := extractMissingMember(ev.Message)
+}
+
+func (r *Runtime) runtimeHint(message string) string {
+	switch message {
+	case "ReferenceError: fs is not defined":
+		return r.requireHint("node:fs")
+	case "ReferenceError: exec is not defined":
+		return r.requireHint("child_process")
+	case "ReferenceError: process is not defined":
+		return r.requireHint("node:process")
+	}
+	member := extractMissingMember(message)
 	if member == "" {
-		return
+		return ""
 	}
 
-	moduleActive := func(mod string) bool {
-		if mod == "" {
-			return true
-		}
-		return r.modLoader != nil && r.modLoader.hasModule(mod)
-	}
-
-	// 1. Host-registered custom hints take precedence (scoped to active/registered module when specified).
 	for _, h := range r.misuseHints {
-		if h.Member == member && h.Message != "" && moduleActive(h.Module) {
-			ev.Message = fmt.Sprintf("%s (hint: %s)", ev.Message, h.Message)
-			return
+		if h.Member == member && h.Message != "" && (h.Module == "" || r.modLoader.visibleKind(h.Module) != "") {
+			return h.Message
 		}
 	}
-
-	// 2. Built-in common Node.js member misuse hints (only when the target module is registered/available).
-	if h, ok := defaultMemberHints[member]; ok {
-		if moduleActive(h.Module) {
-			ev.Message = fmt.Sprintf("%s (hint: %s)", ev.Message, h.Message)
-		} else if reason, unavail := r.unavailableCaps[h.Module]; unavail {
-			ev.Message = fmt.Sprintf("%s (hint: %q is unavailable: %s)", ev.Message, h.Module, reason)
+	h, ok := defaultMemberHints[member]
+	if !ok {
+		switch member {
+		case "write", "edit", "remove", "mkdir":
+			return discoverHint
 		}
+		return ""
 	}
+	fn := r.modLoader.visibleFunction(h.module, h.method)
+	if fn == nil {
+		return discoverHint
+	}
+	method := h.module + "." + h.method
+	await := "await "
+	if fn.IsSync() {
+		await = ""
+	}
+	hint := fmt.Sprintf(`%s.%s is not available; use %s%s(%s) after const %s = require(%q). See help(%s).`, h.module, member, await, method, h.args, h.module, h.module, method)
+	switch member {
+	case "readFileSync", "readFile":
+		hint += " Use .content for text. If .truncated, continue with smaller startLine/endLine ranges."
+	case "existsSync":
+		hint += " Check the .exists field."
+	}
+	return hint
 }
 
 func extractMissingMember(msg string) string {
