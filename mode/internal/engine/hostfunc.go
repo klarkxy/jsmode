@@ -241,14 +241,16 @@ func (s *evalScope) canSettleHostCall() bool {
 	if s == nil {
 		return true
 	}
-	if s.aborted.Load() {
-		return false
+	if !s.outcomeSent.Load() {
+		cause := s.ctx.Err()
+		if deadline, timed := s.ctx.Deadline(); cause == nil && timed && !time.Now().Before(deadline) {
+			cause = context.DeadlineExceeded
+		}
+		if cause != nil {
+			s.beginInterrupt(cause)
+		}
 	}
-	if s.outcomeSent.Load() {
-		return true
-	}
-	deadline, timed := s.ctx.Deadline()
-	return s.ctx.Err() == nil && (!timed || time.Now().Before(deadline))
+	return !s.aborted.Load()
 }
 
 func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
@@ -286,13 +288,16 @@ func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
 	if isBg {
 		callCtx = context.WithValue(callCtx, bgHostCallKey{}, true)
 	}
-	var stopAfter func() bool
+	var stopAfter, stopFrame func() bool
 	if r.baseCtx != nil && parent != r.baseCtx {
 		stopAfter = context.AfterFunc(r.baseCtx, cancel)
 	}
 	var unregHost func()
 	if ownerScope != nil {
 		unregHost = ownerScope.registerHostCancel(cancel)
+		if ownerScope.frameCtx != nil {
+			stopFrame = context.AfterFunc(ownerScope.frameCtx, cancel)
+		}
 	}
 	cleanup := func() {
 		if unregHost != nil {
@@ -300,6 +305,9 @@ func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
 		}
 		if stopAfter != nil {
 			stopAfter()
+		}
+		if stopFrame != nil {
+			stopFrame()
 		}
 		cancel()
 	}
@@ -393,6 +401,9 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			callCtx = context.WithValue(callCtx, syncHostCallKey{}, true)
 
 			res, err := invokeHostHandler(callCtx, hf, args)
+			if !ownerScope.canSettleHostCall() {
+				return goja.Undefined()
+			}
 			if err != nil {
 				panic(newJSHostError(vm, name, err))
 			}
@@ -414,6 +425,10 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		callCtx, ownerScope, cleanup := r.deriveCallContext()
 		if hf.captureContext != nil {
 			captured, err := decorateHostContext(callCtx, hf.captureContext)
+			if !ownerScope.canSettleHostCall() {
+				cleanup()
+				return goja.Undefined()
+			}
 			if err != nil {
 				cleanup()
 				_ = reject(newJSHostError(vm, name, err))

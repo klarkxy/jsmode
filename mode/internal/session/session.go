@@ -723,9 +723,10 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 	defer releaseSlot()
 
 	execRes, err := s.rt.EvalWithOptions(evalCtx, req.Code, req.Inputs, engine.EvalOptions{
-		Internal:    req.Internal,
-		MinTurnSeq:  req.MinTurnSeq,
-		HostBaseCtx: hostBaseCtx,
+		Internal:     req.Internal,
+		MinTurnSeq:   req.MinTurnSeq,
+		HostBaseCtx:  hostBaseCtx,
+		HostFrameCtx: frame.borrowCtx,
 		OnLogScopeStart: func(scopeID int64) {
 			s.mu.Lock()
 			logScopeID = scopeID
