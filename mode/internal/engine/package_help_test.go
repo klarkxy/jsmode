@@ -234,15 +234,19 @@ func TestPackageHelpAvoidsPrototypeDescriptorHooks(t *testing.T) {
 
 type listedHelpRegistry struct {
 	modules.Registry
-	infos   []modules.ModuleInfo
-	lookups int
+	infos       []modules.ModuleInfo
+	lateLookups int
 }
 
 func (r *listedHelpRegistry) ListAvailable() []modules.ModuleInfo   { return r.infos }
 func (r *listedHelpRegistry) UnwrapModuleSources() modules.Registry { return r.Registry }
 
 func (r *listedHelpRegistry) LookupNative(name string) (*modules.NativeModule, bool) {
-	r.lookups++
+	// Checking each visible package for a shadowing native is required.
+	// A lookup of the final native means we read past the overview budget.
+	if name == "tail" {
+		r.lateLookups++
+	}
 	return r.Registry.LookupNative(name)
 }
 
@@ -307,11 +311,11 @@ func TestPackageHelpBoundsSummariesAndStopsAtBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	before := reg.lookups
+	before := reg.lateLookups
 	got := mustEval(t, r, "help()", nil).Value.(string)
 	if len(got) > maxHelpBytes || !utf8.ValidString(got) || strings.ContainsRune(got, '\uFFFD') ||
-		!strings.Contains(got, "…") || !strings.HasSuffix(got, "[help truncated]") || reg.lookups != before {
-		t.Fatalf("overview: %d bytes, %d late lookups", len(got), reg.lookups-before)
+		!strings.Contains(got, "…") || !strings.HasSuffix(got, "[help truncated]") || reg.lateLookups != before {
+		t.Fatalf("overview: %d bytes, %d late lookups", len(got), reg.lateLookups-before)
 	}
 	if got := mustEval(t, r, `help.search("mod00").partial && help("mod00").includes("explicit notes") &&
 		help("package:mod00:mod00").includes("explicit notes") && require.list().length === 0`, nil); got.Value != true {
