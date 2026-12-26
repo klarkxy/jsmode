@@ -68,3 +68,27 @@ func TestPackageHelpUsesVisibleEntryAndOwnDataOnly(t *testing.T) {
 	}
 	check(`!help("demo").includes("usage notes") && !help("package:demo:demo").includes("usage notes")`)
 }
+
+func TestPackageHelpDoesNotMaterializeErrorStack(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterSourceWithHelp("/node_modules/failure.js", []byte(`
+		globalThis.reads = 0;
+		const err = new TypeError();
+		Object.defineProperty(err, "name", {get() { reads++; return "custom" }});
+		err.retry = function() {};
+		module.exports = err;
+	`), &modules.PackageHelp{Members: map[string]string{"stack": "stack notes", "retry": "retry notes"}}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if got := mustEval(t, r, `const failure = require("failure"); reads`, nil); got.Value != int64(0) {
+		t.Fatalf("binding help read the error name %v times", got.Value)
+	}
+	if got := mustEval(t, r, `help(failure); help(failure.retry).includes("retry notes") && reads === 0`, nil); got.Value != true {
+		t.Fatal("inspecting the error invoked a getter or lost an ordinary member")
+	}
+}
