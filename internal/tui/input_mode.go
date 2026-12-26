@@ -59,6 +59,14 @@ func (m inputMode) prepare(text string) (string, InputClassification) {
 // readInput returns either one complete submission or a mode change. Mode
 // commands are recognized only on the first line and never enter history.
 func (m inputMode) readInput(ctx context.Context, ed LineEditor, primary, cont string) (text string, switchTo inputMode, err error) {
+	text, switchTo, err = m.collect(ctx, ed, primary, cont)
+	if err == nil && ctx.Err() == nil {
+		m.remember(ed, text)
+	}
+	return
+}
+
+func (m inputMode) collect(ctx context.Context, ed LineEditor, primary, cont string) (text string, switchTo inputMode, err error) {
 	rl, _ := ed.(*ReadlineEditor)
 	var buf strings.Builder
 	for first := true; ; first = false {
@@ -96,7 +104,11 @@ func (m inputMode) readInput(ctx context.Context, ed LineEditor, primary, cont s
 		}
 	}
 
-	text = buf.String()
+	return buf.String(), "", nil
+}
+
+func (m inputMode) remember(ed LineEditor, text string) {
+	rl, _ := ed.(*ReadlineEditor)
 	if strings.TrimSpace(text) != "" {
 		if rl != nil && m == aiInput {
 			rl.addHistory(text, rl.aiHistory)
@@ -104,7 +116,6 @@ func (m inputMode) readInput(ctx context.Context, ed LineEditor, primary, cont s
 			ed.AddHistory(text)
 		}
 	}
-	return text, "", nil
 }
 
 // readSubmission is shared by the top-level prompt and user.ask replies.
@@ -125,7 +136,7 @@ func (t *TUI) readSubmission(ctx context.Context, depth int) (string, InputClass
 		theme, _, _, _, _, _, _ := t.renderer.snapshot()
 		primary := FormatPromptForRole(label, depth, true, theme)
 		cont := FormatContPrompt(label, depth, theme)
-		text, next, err := mode.readInput(ctx, t.editor, primary, cont)
+		text, next, err := mode.collect(ctx, t.editor, primary, cont)
 		if ctx.Err() != nil {
 			return "", InputClassification{}, ctx.Err()
 		}
@@ -134,6 +145,16 @@ func (t *TUI) readSubmission(ctx context.Context, depth int) (string, InputClass
 		}
 		if next == "" {
 			code, cls := mode.prepare(text)
+			if mode == aiInput && cls.Kind == InputEmpty {
+				continue
+			}
+			t.inputMu.Lock()
+			if t.promptGeneration != gen || ctx.Err() != nil {
+				t.inputMu.Unlock()
+				return "", InputClassification{}, context.Canceled
+			}
+			mode.remember(t.editor, text)
+			t.inputMu.Unlock()
 			return code, cls, nil
 		}
 		if next == aiInput && !t.cfg.HasModel {

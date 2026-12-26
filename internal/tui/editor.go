@@ -139,6 +139,11 @@ func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode input
 	}
 
 	e.editor.PromptWriter = func(w io.Writer) (int, error) {
+		// go-readline reserves four columns for horizontal scrolling. On a
+		// narrow terminal keep the label, and edit on a fresh line.
+		if width, _, err := e.editor.Tty.Size(); err == nil && width > 0 && width < VisibleDisplayWidth(prompt)+8 {
+			return io.WriteString(w, prompt+"\n")
+		}
 		return io.WriteString(w, prompt)
 	}
 	line, err := e.editor.ReadLine(ctx)

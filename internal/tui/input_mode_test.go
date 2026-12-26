@@ -142,6 +142,23 @@ func TestModeCommandsDoNotAffectRawReads(t *testing.T) {
 	}
 }
 
+type narrowPilot struct{ *auto.Pilot }
+
+func (n narrowPilot) Size() (int, int, error) { return 16, 24, nil }
+
+func TestNarrowNestedAIReply(t *testing.T) {
+	ed := NewReadlineEditor(ReadlineConfig{Writer: io.Discard, Tty: narrowPilot{&auto.Pilot{Text: []string{
+		".mode ai", keys.Enter, "  ", keys.Enter, "B", keys.CtrlA, "A", keys.Enter,
+	}}}})
+	defer ed.Close()
+	ui := New(Config{Editor: ed, Stdout: io.Discard, Stderr: io.Discard, HasModel: true})
+	defer ui.Close()
+	text, err := ui.PromptAskInput(t.Context(), 1, false)
+	if err != nil || text != "// AB" || ed.aiHistory.Len() != 1 {
+		t.Fatalf("answer %q, %v", text, err)
+	}
+}
+
 func TestInputModeIsWindowLocalAndIgnoresSecrets(t *testing.T) {
 	ed := NewReadlineEditor(ReadlineConfig{
 		Writer: io.Discard,
