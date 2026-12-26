@@ -183,6 +183,30 @@ func TestGlobBrokenProtectedLinkIsNotAnotherPage(t *testing.T) {
 	}
 }
 
+func TestGlobIntermediateProtectedLink(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "visible"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, link := range [][2]string{{"visible", ".env"}, {".env", "alias"}, {"alias", "last.txt"}} {
+		if err := os.Symlink(link[0], filepath.Join(root, link[1])); err != nil {
+			t.Skipf("links unavailable: %v", err)
+		}
+	}
+	w, err := newWorkspace(ApplyOptions{WorkDir: root, ConfineWorkDir: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := w.fsGlob(t.Context(), []any{"*.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := raw.(mode.HostResult)
+	if len(res.Value.([]any)) != 0 || res.SourceWarning != nil {
+		t.Fatalf("intermediate rule: %+v", res)
+	}
+}
+
 func TestGlobOffsetSafety(t *testing.T) {
 	w, err := newWorkspace(ApplyOptions{WorkDir: t.TempDir(), ConfineWorkDir: true})
 	if err != nil {

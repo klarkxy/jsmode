@@ -161,6 +161,10 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 		var disp string
 		var hops []string
 		walkRoot, disp, hops, err = w.guard.resolvePathFrom(activeCWD, basePrefix, true)
+		if errors.Is(err, errPathInspection) {
+			page.unknown = "ioError"
+			return nil
+		}
 		if errors.Is(err, syscall.ENOTDIR) {
 			return nil
 		}
@@ -402,17 +406,27 @@ func globMatch(ctx context.Context, pat, path []string, includeHidden, fold bool
 		}
 		if pattern == "**" {
 			for j, name := range path {
+				if j%64 == 0 && ctx.Err() != nil {
+					return false, false, ctx.Err()
+				}
 				if reachable[j] && (includeHidden || !strings.HasPrefix(name, ".")) {
 					reachable[j+1] = true
 				}
 			}
 		} else {
+			if fold {
+				pattern = strings.ToLower(pattern)
+			}
+			runes := []rune(pattern)
 			// Traverse backwards to read the previous row before overwriting it.
 			for j := len(path) - 1; j >= 0; j-- {
+				if j%64 == 0 && ctx.Err() != nil {
+					return false, false, ctx.Err()
+				}
 				name := path[j]
 				reachable[j+1] = reachable[j] &&
 					(includeHidden || !strings.HasPrefix(name, ".") || strings.HasPrefix(pattern, ".")) &&
-					wildcardMatchRunes(pattern, name, fold)
+					wildcardMatchRunes(runes, name, fold)
 			}
 			reachable[0] = false
 			if !slices.Contains(reachable, true) {
@@ -428,12 +442,10 @@ func globMatch(ctx context.Context, pat, path []string, includeHidden, fold bool
 
 // wildcardMatchRunes matches single-segment glob patterns with '*' (0+ runes)
 // and '?' (1 Unicode rune), supporting multi-byte UTF-8 names (e.g. CJK/emoji).
-func wildcardMatchRunes(pattern, text string, fold bool) bool {
+func wildcardMatchRunes(pr []rune, text string, fold bool) bool {
 	if fold {
-		pattern = strings.ToLower(pattern)
 		text = strings.ToLower(text)
 	}
-	pr := []rune(pattern)
 	tr := []rune(text)
 	pi, ti := 0, 0
 	starIdx := -1

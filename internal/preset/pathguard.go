@@ -19,6 +19,8 @@ import (
 // rule or a sensitive path/file guardrail.
 var ErrPathGuardDenied = errors.New("path access denied by guardrail")
 
+var errPathInspection = errors.New("permission or filesystem error")
+
 // PathOp classifies the filesystem operation being validated by PathGuard.
 type PathOp string
 
@@ -753,7 +755,7 @@ func (g *PathGuard) resolveLinksWithinRootsWithHops(candidate, rawPath string) (
 				}
 				return finalPath, hopPaths, nil
 			}
-			return "", nil, fmt.Errorf("access path %q: permission or filesystem error", rawPath)
+			return "", nil, fmt.Errorf("access path %q: %w", rawPath, errPathInspection)
 		}
 
 		if linfo.Mode()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
@@ -771,8 +773,10 @@ func (g *PathGuard) resolveLinksWithinRootsWithHops(candidate, rawPath string) (
 			}
 			target = filepath.Clean(target)
 			hopPaths = append(hopPaths, target)
-			if evalTarget, evalErr := filepath.EvalSymlinks(target); evalErr == nil {
-				target = evalTarget
+			// An in-workspace target can itself be a link. Walk its remaining
+			// components so every intermediate name reaches the guard.
+			if _, inside := g.matchRoot(target); !inside {
+				target = g.canonicalizePrefixToRoot(target)
 			}
 			targetRoot, inAny := g.matchRoot(target)
 			if !inAny {
