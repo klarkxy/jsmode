@@ -156,3 +156,54 @@ func TestPackageHelpDoesNotMaterializeErrorStack(t *testing.T) {
 		t.Fatal("inspecting the error invoked a getter or lost an ordinary member")
 	}
 }
+
+func TestPackageHelpAvoidsPrototypeDescriptorHooks(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterSourceWithHelp("/node_modules/demo.js", []byte(`
+		module.exports = {
+			read() {},
+			get lazy() { globalThis.hits++; throw Error("lazy") },
+			set writeOnly(v) { globalThis.hits++ }
+		};
+		Object.setPrototypeOf(module.exports, new Proxy({}, {
+			get() { globalThis.hits++ },
+			getOwnPropertyDescriptor() { globalThis.hits++ }
+		}));
+	`), &modules.PackageHelp{
+		Detail:  "demo notes",
+		Members: map[string]string{"read": "read notes", "lazy": "lazy notes", "writeOnly": "setter", "missing": "inherited"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	// Install and remove the hooks in one expression to isolate the first
+	// require from the runtime's own top-level binding and history updates.
+	if got := mustEval(t, r, `
+		(() => {
+			globalThis.hits = 0;
+			const fields = ["value", "writable", "enumerable", "configurable", "get", "set"];
+			for (const field of fields) {
+				const hook = Object.create(null);
+				hook.get = hook.set = () => { hits++ };
+				hook.configurable = true;
+				Object.defineProperty(Object.prototype, field, hook);
+			}
+			try {
+				require("demo");
+				return hits;
+			} finally {
+				for (const field of fields) delete Object.prototype[field];
+			}
+		})()
+	`, nil); got.Value != int64(0) {
+		t.Fatalf("binding package help invoked user hooks %v times", got.Value)
+	}
+	if got := mustEval(t, r, `help("demo").includes("demo notes") &&
+		help(require("demo").read).includes("read notes") && hits === 0`, nil); got.Value != true {
+		t.Fatal("lost help for the package or its own data property")
+	}
+}

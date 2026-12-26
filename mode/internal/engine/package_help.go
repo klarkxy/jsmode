@@ -49,9 +49,14 @@ func (m *moduleLoader) bindPackageHelp(vm *goja.Runtime, info modules.ModuleInfo
 	}
 	record(obj, info.Name, info.Description, info.Help.Detail)
 	for member, detail := range info.Help.Members {
-		desc := m.rt.safeOwnPropDesc(vm, obj, member)
-		if desc.exists && !desc.isAccessor {
-			record(desc.value, info.Name+"."+member, "", detail)
+		// Even looking up an accessor on Goja's lazy Error.stack can
+		// read user-defined name and message properties.
+		if member == "stack" && obj.ClassName() == "Error" {
+			continue
+		}
+		value, err := safeCallCallable(m.rt.safeOwnMemberFn, goja.Undefined(), obj, vm.ToValue(member))
+		if err == nil {
+			record(value, info.Name+"."+member, "", detail)
 		}
 	}
 }

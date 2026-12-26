@@ -210,6 +210,7 @@ type Runtime struct {
 	recordErrorFn    goja.Callable
 	listHistoryFn    goja.Callable
 	safeGetOwnDescFn goja.Callable
+	safeOwnMemberFn  goja.Callable
 	safeOwnNamesFn   goja.Callable
 	objectCtor       *goja.Object
 	objectProto      *goja.Object
@@ -288,6 +289,7 @@ const slotBootstrapJS = `(function(takePendingErr) {
   const uncurryThis = Function.prototype.bind.bind(Function.prototype.call);
   const hasOwn = uncurryThis(Object.prototype.hasOwnProperty);
   const propIsEnum = uncurryThis(Object.prototype.propertyIsEnumerable);
+  const lookupGetter = uncurryThis(Object.prototype.__lookupGetter__);
   const createObj = Object.create;
 
   let underscoreVal = undefined;
@@ -481,6 +483,14 @@ const slotBootstrapJS = `(function(takePendingErr) {
     out.len = n;
     return out;
   }
+  // Goja builds descriptor objects by assignment, which may invoke setters
+  // on Object.prototype. For package help we only need callable values.
+  // Check ownership first so lookupGetter never walks a proxy prototype.
+  function safeOwnMember(obj, key) {
+    if (hasOwn(obj, key) && lookupGetter(obj, key) === undefined) {
+      return obj[key]; // A setter-only accessor also yields undefined.
+    }
+  }
   function safeGetOwnDesc(obj, key) {
     const d = getOwnDesc(obj, key);
     if (!d) return null;
@@ -546,6 +556,7 @@ const slotBootstrapJS = `(function(takePendingErr) {
     recordError: recordError,
     listHistory: listHistory,
     safeGetOwnDesc: safeGetOwnDesc,
+    safeOwnMember: safeOwnMember,
     safeOwnNames: safeOwnNames
   };
 })`
@@ -800,6 +811,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 				r.safeGetOwnDescFn = fn
 			}
 		}
+		r.safeOwnMemberFn, _ = goja.AssertFunction(obj.Get("safeOwnMember"))
 		if fnVal := obj.Get("safeOwnNames"); fnVal != nil {
 			if fn, ok := goja.AssertFunction(fnVal); ok {
 				r.safeOwnNamesFn = fn
