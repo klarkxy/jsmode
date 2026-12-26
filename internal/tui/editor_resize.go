@@ -10,9 +10,8 @@ import (
 	"github.com/nyaosorg/go-ttyadapter"
 )
 
-// Reserve a full tab stop (or two CJK cells) beyond readline's scroll margin.
-// Very small or minimized terminals still need a usable logical viewport.
-const minEditWidth = int(readline.ScrollMargin) + 4
+// Even an empty line must allow the next escaped Unicode rune to fit.
+const minEditWidth = int(readline.ScrollMargin) + len("<10FFFF>")
 
 // promptTTY belongs to a single ReadLine. Resize notifications can arrive on a
 // different goroutine, including during startup, editing commands and teardown.
@@ -21,6 +20,9 @@ type promptTTY struct {
 	ttyadapter.Tty
 	prompt    string
 	columns   int
+	width     int // physical terminal width
+	minWidth  int // scroll margin plus the widest display cell
+	ownsTTY   bool
 	wrapped   bool
 	buffer    *readline.Buffer
 	inCommand bool
@@ -46,6 +48,7 @@ func readWithPrompt(ctx context.Context, ed *readline.Editor, prompt string) (st
 		}
 	}
 	ed.AfterCommand = func(b *readline.Buffer) {
+		term.buffer = b
 		term.inCommand = false
 		if after != nil {
 			after(b)
@@ -66,20 +69,13 @@ func (t *promptTTY) Size() (int, int, error) {
 	t.mu.Unlock()
 
 	w, h, err := t.Tty.Size()
-	return t.layout(w), h, err
+	t.width, t.minWidth = w, minEditWidth
+	return t.layout(), h, err
 }
 
-func (t *promptTTY) layout(width int) int {
-	// ResetViewStart includes the cell under the cursor. If even one cell
-	// cannot fit (e.g. a displayed <1F600>), it can scroll past Cursor.
-	need := minEditWidth
-	if t.buffer != nil {
-		for _, cell := range t.buffer.Buffer {
-			need = max(need, int(cell.Moji.Width()+readline.ScrollMargin))
-		}
-	}
-	t.wrapped = width < t.columns+need
-	return max(width, need)
+func (t *promptTTY) layout() int {
+	t.wrapped = t.width < t.columns+t.minWidth
+	return max(t.width, t.minWidth)
 }
 
 func (t *promptTTY) writePrompt(w io.Writer) (int, error) {
@@ -94,8 +90,24 @@ func (t *promptTTY) writePrompt(w io.Writer) (int, error) {
 	return io.WriteString(w, t.prompt+"\r\n")
 }
 
+// Register readline's resize hook even for a caller-owned, already open
+// TTY. An edit can change the required logical width without a resize event.
+func (t *promptTTY) IsOpen() bool { return t.resize != nil }
+
+func (t *promptTTY) Close() error {
+	t.resize = nil
+	if t.ownsTTY {
+		return t.Tty.Close()
+	}
+	return nil
+}
+
 func (t *promptTTY) Open(resize func(int, int)) error {
 	t.resize = resize
+	if t.Tty.IsOpen() {
+		return nil
+	}
+	t.ownsTTY = true
 	return t.Tty.Open(func(w, h int) {
 		if w <= 0 {
 			return
@@ -129,13 +141,25 @@ func (t *promptTTY) GetKey() (string, error) {
 }
 
 func (t *promptTTY) redraw() {
-	if t.pendingWidth <= 0 {
+	// ResetViewStart includes the cell under the cursor. Joined characters
+	// and recalled history can exceed even the largest escaped rune. Check
+	// between commands, before the next edit can scroll past that cell.
+	b := t.buffer
+	if b == nil { // readline skips OnAfterRender for a clipped initial line.
 		return
 	}
+	need := minEditWidth
+	for _, cell := range b.Buffer {
+		need = max(need, int(cell.Moji.Width()+readline.ScrollMargin))
+	}
+	if t.pendingWidth > 0 {
+		t.width, t.pendingWidth = t.pendingWidth, 0
+	} else if need == t.minWidth {
+		return
+	}
+	t.minWidth = need
 	wasWrapped := t.wrapped
-	width := t.layout(t.pendingWidth)
-	t.pendingWidth = 0
-	b := t.buffer
+	width := t.layout()
 	if wasWrapped != t.wrapped {
 		// Only RepaintAll updates readline's cached prompt column. Stage that
 		// change off-screen at the old terminal width, with no text left of

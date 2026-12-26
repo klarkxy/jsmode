@@ -8,6 +8,7 @@ import (
 
 	"github.com/nyaosorg/go-readline-ny"
 	"github.com/nyaosorg/go-readline-ny/keys"
+	"github.com/nyaosorg/go-readline-ny/moji"
 	"github.com/nyaosorg/go-ttyadapter/auto"
 )
 
@@ -87,7 +88,7 @@ func TestReadlineResizeDuringEdit(t *testing.T) {
 					sizes = []int{columns + int(readline.ScrollMargin), 7, 4, 16}
 				case "插":
 					// Grow just enough for an inline label, then back to full width.
-					sizes = []int{columns + 8, 80}
+					sizes = []int{columns + 11, columns + 12, 80}
 				}
 				for _, width := range sizes {
 					pilot.Width = width
@@ -95,7 +96,7 @@ func TestReadlineResizeDuringEdit(t *testing.T) {
 					p.resize(width, 24)
 					redraw := out.String()
 					column := 1
-					if width >= columns+8 {
+					if width >= columns+12 {
 						column = columns + 1
 					}
 					if !strings.Contains(redraw, fmt.Sprintf("\x1b[%dG", column)) {
@@ -151,6 +152,74 @@ func TestReadlineResizeWideCellAndQuotedKey(t *testing.T) {
 	defer ed.Close()
 	if got, err := ed.ReadLine(t.Context(), "user [JS] › "); err != nil || got != "前😀" {
 		t.Fatalf("got %q, err=%v", got, err)
+	}
+}
+
+func TestReadlineResizeBeforeWideInput(t *testing.T) {
+	// Exercise both display modes regardless of the terminal running go test.
+	surrogates, joins := readline.IsSurrogatePairEnabled(), moji.ZeroWidthJoinSequenceOk
+	readline.EnableSurrogatePair(false)
+	moji.ZeroWidthJoinSequenceOk = true
+	t.Cleanup(func() {
+		readline.EnableSurrogatePair(surrogates)
+		moji.ZeroWidthJoinSequenceOk = joins
+	})
+
+	const prompt = "user [JS] > "
+	const prefix = "0123456789abcdef"
+	const joined = "中\u200d中\u200d中\u200d中"
+	t.Run("already open", func(t *testing.T) {
+		var out bytes.Buffer
+		p := &resizePilot{resize: func(int, int) {}}
+		p.Width, p.Text = 12, []string{joined, keys.CtrlA, prefix, keys.Enter}
+		ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+		defer ed.Close()
+		got, err := ed.ReadLine(t.Context(), prompt)
+		if err != nil || got != prefix+joined || !p.IsOpen() {
+			t.Fatalf("got %q, err=%v, open=%t", got, err, p.IsOpen())
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		width   int
+		input   string
+		history bool
+	}{
+		{"escaped rune", len(prompt) + 8, "\U0010ffff", false},
+		{"joined cell", len(prompt) + 12, joined, false},
+		{"history", 7, joined, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			p := &resizePilot{}
+			ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+			defer ed.Close()
+			key := tc.input
+			if tc.history {
+				ed.AddHistory(tc.input)
+				key = keys.Up
+			}
+			p.Width, p.Text = 80, []string{key, keys.CtrlA, prefix, keys.Enter}
+			p.OnGetKey = func(pilot *auto.Pilot) error {
+				switch pilot.Text[0] {
+				case key:
+					// Resize an empty buffer, then edit to the left of a wide cell.
+					p.resize(4, 24)
+					p.resize(tc.width, 24)
+				case keys.Enter:
+					out.Reset()
+					p.resize(80, 24)
+					if !strings.Contains(StripANSI(out.String()), prompt+prefix) {
+						t.Errorf("widening did not restore the prompt and prefix: %q", out.String())
+					}
+				}
+				return nil
+			}
+			if got, err := ed.ReadLine(t.Context(), prompt); err != nil || got != prefix+tc.input {
+				t.Fatalf("got %q, err=%v", got, err)
+			}
+		})
 	}
 }
 
