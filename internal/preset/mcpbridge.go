@@ -264,12 +264,13 @@ func ConnectMCPBridgeWithOptions(ctx context.Context, specs []MCPServerSpec, opt
 			}
 
 			connCtx, cancel := context.WithTimeout(groupCtx, defaultMCPConnectTimeout)
-			index := &toolIndex{changed: make(chan struct{}, 1)}
+			index := &toolIndex{changed: make(chan struct{}, 1), http: p.spec.URL != ""}
 			indices[idx] = index
 			client := mcp.NewClient(&mcp.Implementation{
 				Name:    "doro-mcp-bridge",
 				Version: "v0.1.0",
 			}, &mcp.ClientOptions{ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) { index.invalidate(false) }})
+			client.AddSendingMiddleware(noToolListTTL)
 			cs, err := client.Connect(connCtx, p.transport, nil)
 			cancel()
 			if err != nil {
@@ -277,7 +278,6 @@ func ConnectMCPBridgeWithOptions(ctx context.Context, specs []MCPServerSpec, opt
 				return
 			}
 			sessions[idx] = cs
-			bridge.watchTools(groupCtx, p.spec.Name, mcpServerEntry{session: cs, rawURL: p.spec.URL, redacted: p.redacted, index: index})
 		}(i, item)
 	}
 	wg.Wait()
@@ -304,6 +304,22 @@ func ConnectMCPBridgeWithOptions(ctx context.Context, specs []MCPServerSpec, opt
 	}
 
 	slices.Sort(bridge.names)
+	// Indexing cannot consume a handshake slot. Share one deadline across
+	// all sources, including those waiting for an indexing slot.
+	warm, cancelWarm := context.WithTimeout(ctx, indexTimeout)
+	defer cancelWarm()
+	for _, name := range bridge.names {
+		entry := bridge.sessions[name]
+		wg.Go(func() {
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-warm.Done():
+			}
+			bridge.watchTools(warm, name, entry)
+		})
+	}
+	wg.Wait()
 	return bridge, nil
 }
 
@@ -509,6 +525,9 @@ func (b *MCPBridge) callTool(ctx context.Context, serverName, toolName string, a
 		Arguments: args,
 	})
 	if err != nil {
+		if ctx.Err() == nil && entry.index.http {
+			entry.index.invalidate(false)
+		}
 		return nil, fmt.Errorf("mcp %q tool %q: %s", serverName, toolName, b.redactErrorText(err.Error(), entry.rawURL, entry.redacted))
 	}
 	if res == nil {

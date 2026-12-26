@@ -86,6 +86,34 @@ func TestMCPIndexRefreshVisibilityAndRedaction(t *testing.T) {
 	}
 }
 
+func TestMCPIndexEscapedMetadata(t *testing.T) {
+	const secret = "quote\"\\&private"
+	const endpoint = "https://localhost/service?params=a&token=secret"
+	b := &MCPBridge{secrets: NewSecretScrubber(secret)}
+	meta := map[string]any{secret: []any{endpoint, map[string]any{"description": secret}}}
+	op, ok := b.describeTool("one", mcpServerEntry{rawURL: endpoint}, &mcp.Tool{Name: "quoted\a", Description: secret, InputSchema: meta})
+	if !ok || strings.Contains(op.Detail, "private") || strings.Contains(op.Detail, "token=") || strings.Contains(op.Summary, "private") || !strings.Contains(op.Detail, `call("quoted\u0007", args)`) {
+		t.Fatalf("unsafe metadata %v", op)
+	}
+}
+
+func TestMCPIndexAging(t *testing.T) {
+	x := &toolIndex{http: true}
+	x.publish(x.begin(), []mode.Operation{{Source: "mcp", Name: "recent", Status: "listed"}})
+	x.expires = time.Now().Add(-time.Second)
+	if got := x.snapshot(); len(got) != 2 || got[1].Status != "unverified" {
+		t.Fatal(got)
+	}
+	x.publish(x.begin(), indexNotice("incomplete"))
+	if got := x.snapshot(); len(got) != 2 || got[1].Name != "recent" || got[1].Status != "unverified" {
+		t.Fatal(got)
+	}
+	x.publish(x.begin(), nil)
+	if got := x.snapshot(); len(got) != 0 {
+		t.Fatal(got)
+	}
+}
+
 func TestMCPIndexInvalidationWinsAgainstLateRefresh(t *testing.T) {
 	x := &toolIndex{changed: make(chan struct{}, 1)}
 	stale := x.begin()

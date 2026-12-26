@@ -26,6 +26,8 @@ type toolIndex struct {
 	mu       sync.Mutex
 	revision uint64
 	closed   bool
+	expires  time.Time
+	http     bool
 	data     []mode.Operation
 	changed  chan struct{}
 }
@@ -33,7 +35,21 @@ type toolIndex struct {
 func (x *toolIndex) snapshot() []mode.Operation {
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	if x.http && !x.closed && !x.expires.IsZero() && time.Now().After(x.expires) {
+		return outdated(x.data)
+	}
 	return slices.Clone(x.data)
+}
+
+func outdated(data []mode.Operation) []mode.Operation {
+	result := indexNotice("incomplete")
+	for _, op := range data {
+		if op.Source == "mcp" {
+			op.Status = "unverified"
+			result = append(result, op)
+		}
+	}
+	return result
 }
 
 func (x *toolIndex) begin() uint64 {
@@ -47,7 +63,14 @@ func (x *toolIndex) publish(version uint64, data []mode.Operation) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	if !x.closed && version == x.revision {
-		x.data = data
+		if len(data) == 1 && data[0].Source == "index" && len(x.data) > 0 {
+			x.data = outdated(x.data)
+		} else {
+			x.data = data
+		}
+		if x.http {
+			x.expires = time.Now().Add(5 * time.Minute)
+		}
 	}
 }
 
@@ -63,7 +86,11 @@ func (x *toolIndex) invalidate(offline bool) {
 	if offline {
 		state = "offline"
 	}
-	x.data = indexNotice(state)
+	if offline {
+		x.data = indexNotice(state)
+	} else {
+		x.data = outdated(x.data)
+	}
 	if !offline {
 		select {
 		case x.changed <- struct{}{}:
@@ -73,7 +100,11 @@ func (x *toolIndex) invalidate(offline bool) {
 }
 
 func indexNotice(state string) []mode.Operation {
-	return []mode.Operation{{Source: "index", Name: "tools", Status: state, Summary: "Tool directory " + state + ". Refresh with the module's tools() method or reconnect."}}
+	msg := "Tool directory incomplete. Refresh with the module's tools() method or reconnect."
+	if state == "offline" {
+		msg = "Connection closed. Reconnect to refresh the tool directory."
+	}
+	return []mode.Operation{{Source: "index", Name: "tools", Status: state, Summary: msg}}
 }
 
 // Fetch on a bounded connection path, never from help/search. Notifications
@@ -129,7 +160,7 @@ func (b *MCPBridge) fetchTools(ctx context.Context, name string, entry mcpServer
 			}
 			if !indexOnly {
 				schema, _ := normalizeWireValue(t.InputSchema)
-				tools = append(tools, redactWireValue(map[string]any{"name": t.Name, "description": t.Description, "inputSchema": schema}, b.secrets))
+				tools = append(tools, b.publicMetadata(entry, map[string]any{"name": t.Name, "description": t.Description, "inputSchema": schema}))
 			}
 			if capped {
 				continue
@@ -153,12 +184,46 @@ func (b *MCPBridge) fetchTools(ctx context.Context, name string, entry mcpServer
 			return tools, nil
 		}
 		cursor = res.NextCursor
-		if seen[cursor] {
+		if len(cursor) > 1024 || seen[cursor] {
 			break
 		}
 		seen[cursor] = true
 	}
 	return nil, fmt.Errorf("mcp %q: incomplete directory (repeated cursor or page limit)", name)
+}
+
+// Scrub raw strings (including JSON keys) before escaping or clipping.
+func (b *MCPBridge) publicMetadata(entry mcpServerEntry, v any) any {
+	clean := func(s string) string { return b.redactErrorText(s, entry.rawURL, "[endpoint]") }
+	switch val := v.(type) {
+	case string:
+		return clean(val)
+	case []any:
+		result := make([]any, len(val))
+		for i, el := range val {
+			result[i] = b.publicMetadata(entry, el)
+		}
+		return result
+	case map[string]any:
+		result := make(map[string]any, len(val))
+		for k, el := range val {
+			result[clean(k)] = b.publicMetadata(entry, el)
+		}
+		return result
+	}
+	return v
+}
+
+func noToolListTTL(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		result, err := next(ctx, method, req)
+		// A pre-notification request may finish after the SDK invalidates its
+		// cache. Keep one authoritative cache with generation checks instead.
+		if page, ok := result.(*mcp.ListToolsResult); ok && page != nil {
+			page.TTLMs = 0
+		}
+		return result, err
+	}
 }
 
 func (b *MCPBridge) describeTool(service string, entry mcpServerEntry, t *mcp.Tool) (mode.Operation, bool) {
@@ -168,15 +233,20 @@ func (b *MCPBridge) describeTool(service string, entry mcpServerEntry, t *mcp.To
 	}
 	summary := strings.Clone(truncateUTF8Bytes(strings.Join(strings.Fields(clean(t.Description)), " "), 320))
 	schema := "unknown"
-	if raw, err := json.Marshal(t.InputSchema); err == nil && t.InputSchema != nil {
+	if normalized, err := normalizeWireValue(t.InputSchema); err == nil && normalized != nil {
+		raw, err := json.Marshal(b.publicMetadata(entry, normalized))
+		if err != nil {
+			return mode.Operation{}, false
+		}
 		if len(raw) > 4096 {
 			schema = "large schema; inspect the module's tools() result"
 		} else {
-			schema = clean(string(raw))
+			schema = string(raw)
 		}
 	}
+	jsName, _ := json.Marshal(t.Name)
 	return mode.Operation{
 		Name: t.Name, Source: "mcp", Summary: summary, Status: "listed",
-		Detail: fmt.Sprintf("await require(%q).call(%q, args)\nInput schema (downstream data): %s", "mcp/"+service, t.Name, schema),
+		Detail: fmt.Sprintf("await require(%q).call(%s, args)\nInput schema (downstream data): %s", "mcp/"+service, jsName, schema),
 	}, true
 }
