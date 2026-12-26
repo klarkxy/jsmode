@@ -1341,7 +1341,7 @@ func (a *App) buildModulesAndMount(ctx context.Context, common CommonFlags, hook
 	if len(common.CLI) > 0 {
 		if err := addCLIMetadata(res.Registry, common, preset.NewSecretScrubberFromEnv(os.Environ(), secretValues...)); err != nil {
 			_ = res.Close()
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	if len(mcpSpecs) > 0 {
