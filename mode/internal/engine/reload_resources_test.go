@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dop251/goja"
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
@@ -173,6 +174,38 @@ func TestReloadInterruptKeepsOldModule(t *testing.T) {
 	got := mustEval(t, r, `old === require("demo") && require.reload("demo").version === 2`, nil)
 	if got.Value != true || r.loop.ActiveTimers() != 0 {
 		t.Fatalf("interruption left a candidate behind: %v, timers=%d", got.Value, r.loop.ActiveTimers())
+	}
+}
+
+func TestReloadFiltersWrapperBeforeStackLimit(t *testing.T) {
+	vm := goja.New()
+	if _, err := vm.RunScript(bootstrapFilename, `function reload(fn, n) { fn(n) }`); err != nil {
+		t.Fatal(err)
+	}
+	r := new(Runtime)
+	for _, depth := range []int{maxStackFrames, maxStackFrames + 1} {
+		// One caller plus depth-1 recursive frames, separated by the wrapper.
+		_, err := vm.RunScript("caller.js", fmt.Sprintf(`
+			function fail(n) { if (!n) throw new Error("boom"); fail(n-1) }
+			reload(fail, %d)
+		`, depth-2))
+		var ex *goja.Exception
+		if !errors.As(err, &ex) {
+			t.Fatal(err)
+		}
+		if got := len(ex.Stack()); got != depth+1 {
+			t.Fatalf("got %d raw frames, want %d: %s", got, depth+1, ex.String())
+		}
+		for _, ev := range []*EvalError{r.mapRuntimeError("caller.js", ex), r.mapRejectedReason("caller.js", ex.Value())} {
+			if depth == maxStackFrames {
+				if len(ev.Stack) != depth || ev.Stack[stackHeadFrameCount].Filename != "caller.js" {
+					t.Errorf("wrapper displaced a user frame: %+v", ev.Stack)
+				}
+			} else if len(ev.Stack) != stackHeadFrameCount+1+stackTailFrameCount ||
+				ev.Stack[stackHeadFrameCount] != omittedFramesMarker(depth-stackHeadFrameCount-stackTailFrameCount) {
+				t.Errorf("wrapper affected omission count: %+v", ev.Stack)
+			}
+		}
 	}
 }
 

@@ -1589,10 +1589,8 @@ func (r *Runtime) recordSyntheticError(err error) {
 	})
 }
 
-// Keep internal JS helpers such as the reload wrapper out of user locations
-// for both synchronous exceptions and rejected promises.
 func (e *EvalError) setStack(frames []StackFrame) {
-	e.Stack = slices.DeleteFunc(frames, func(f StackFrame) bool { return f.Filename == bootstrapFilename })
+	e.Stack = frames
 	for _, f := range e.Stack {
 		if f.Line > 0 {
 			e.Filename, e.Line, e.Column = f.Filename, f.Line, f.Column
@@ -1719,6 +1717,12 @@ func (r *Runtime) mapOneStackFrame(f goja.StackFrame) StackFrame {
 }
 
 func (r *Runtime) mapStackFrames(raw []goja.StackFrame) []StackFrame {
+	// Filter before counting visible frames. Goja owns the original stack,
+	// which may also be formatted later as a promise rejection.
+	internal := func(f goja.StackFrame) bool { return f.SrcName() == bootstrapFilename }
+	if slices.ContainsFunc(raw, internal) {
+		raw = slices.DeleteFunc(slices.Clone(raw), internal)
+	}
 	if len(raw) > maxStackFrames {
 		omitted := len(raw) - stackHeadFrameCount - stackTailFrameCount
 		out := make([]StackFrame, 0, stackHeadFrameCount+1+stackTailFrameCount)
@@ -1778,6 +1782,9 @@ func (r *Runtime) parseJSStackString(stackStr string) []StackFrame {
 			continue
 		}
 		fname, ln := r.sourceLocation(strings.Join(parts[:len(parts)-2], ":"), ln)
+		if fname == bootstrapFilename {
+			continue
+		}
 		frames = append(frames, StackFrame{
 			FuncName: funcName,
 			Filename: fname,
