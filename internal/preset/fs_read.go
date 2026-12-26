@@ -275,7 +275,7 @@ func readRangeCoverage(ctx context.Context, r io.Reader, startLine, endLine, max
 			return truncateUTF8Bytes(out.String(), maxBytes), readClipped, nil
 		}
 		if err == errLineScanLimit {
-			return out.String(), readUnverified, nil
+			return truncateUTF8Bytes(out.String(), maxBytes), readUnverified, nil
 		}
 		if continuing {
 			continue
