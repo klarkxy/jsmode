@@ -13,7 +13,7 @@ go test -v ./examples/discovery
 
 | 轮次 | 窗口内操作 | 预期结果 | 宿主读取 | 结果字节 |
 | --- | --- | --- | ---: | ---: |
-| 1 | `discover.js` 先看 `help()`、`require.available()`，再看 `help("library")` | 发现 adjacent、library 和 read | 0 | 102 |
+| 1 | `discover.js` 先看 `help()`、`require.available()`，用 `help.search("article")` 找到模块并复核 `help(match.id)` | 发现 adjacent、library 和 read | 0 | 102 |
 | 2 | `analyze.js` 按段读 forest，用第一组词表分析 | pine 3、brook 1、mist 1 | 4 | 60 |
 | 3 | `recheck.js` 从 `_2` 取第一名，用 `first` 中的段落重算 | pine 3 | 0 | 37 |
 | 4 | `summarize(collect(inputs), inputs.words)` 换用 shore 和第二组词表 | sand 2、boat 1、moon 1 | 4 | 59 |
