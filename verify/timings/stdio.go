@@ -23,18 +23,19 @@ const protocol = "2025-11-25"
 // A Call covers one request, including JSON encoding and receipt decoding.
 // WaitReadUS overlaps server work. Neither it nor its residual is wire latency.
 type Call struct {
-	ID         string `json:"id"`
-	Status     string `json:"status"`
-	ElapsedUS  int64  `json:"elapsed_us"`
-	EncodeUS   int64  `json:"encode_us"`
-	WriteUS    int64  `json:"write_us"`
-	WaitReadUS int64  `json:"wait_read_us"`
-	DecodeUS   int64  `json:"decode_us"`
-	Sent       int64  `json:"sent_bytes"`
-	Received   int64  `json:"received_bytes"`
-	Truncated  bool   `json:"truncated"`
-	sessionID  string
-	Debug      *observation `json:"debug,omitempty"`
+	ID           string `json:"id"`
+	Status       string `json:"status"`
+	ElapsedUS    int64  `json:"elapsed_us"`
+	EncodeUS     int64  `json:"encode_us"`
+	WriteUS      int64  `json:"write_us"`
+	MarkerWaitUS int64  `json:"marker_wait_us,omitempty"`
+	WaitReadUS   int64  `json:"wait_read_us"`
+	DecodeUS     int64  `json:"decode_us"`
+	Sent         int64  `json:"sent_bytes"`
+	Received     int64  `json:"received_bytes"`
+	Truncated    bool   `json:"truncated"`
+	sessionID    string
+	Debug        *observation `json:"debug,omitempty"`
 }
 
 type client struct {
