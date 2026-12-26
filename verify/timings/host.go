@@ -89,14 +89,22 @@ type hostCall struct {
 	Active     *int64 `json:"active_us,omitempty"`
 
 	// Checked against the reference, then discarded before output.
-	Result  *int   `json:"result,omitempty"`
-	Session string `json:"session_id,omitempty"`
+	Result        *int    `json:"result,omitempty"`
+	SessionID     string  `json:"session_id,omitempty"`
+	Session       *string `json:"session,omitempty"`
+	SessionClosed bool    `json:"session_closed,omitempty"`
 }
 
-func (h hostCall) matches(m *Call) bool {
+func (h hostCall) matches(m *Call, session string) bool {
+	// encoding/json replaces invalid UTF-8 and unpaired surrogates with
+	// U+FFFD. Never let distinct damaged IDs collapse to one window.
+	if h.SessionID == "" || strings.ContainsRune(h.SessionID, unicode.ReplacementChar) ||
+		h.SessionClosed || (h.Session != nil && (*h.Session == "" || *h.Session != session)) {
+		return false
+	}
 	return h.Status == m.Status && h.Generation == m.Generation && h.TurnSeq == m.TurnSeq &&
-		h.Session != "" && ((h.Result == nil && m.expected == nil) ||
-		(h.Result != nil && m.expected != nil && *h.Result == *m.expected))
+		((h.Result == nil && m.expected == nil) ||
+			(h.Result != nil && m.expected != nil && *h.Result == *m.expected))
 }
 
 func (h hostCall) validDurations() bool {
@@ -114,7 +122,10 @@ func (h hostCall) validDurations() bool {
 			totalUS += uint64(*us)
 		}
 	}
-	return h.Handler == nil || (*h.Handler >= 0 && totalUS/1000 <= uint64(*h.Handler))
+	// elapsed_us encloses this same call from submission through receipt.
+	// Handler milliseconds are floored. Never multiply a supplied value.
+	return totalUS <= uint64(*h.Elapsed) && (h.Handler == nil ||
+		(*h.Handler >= 0 && *h.Handler <= *h.Elapsed/1000 && totalUS/1000 <= uint64(*h.Handler)))
 }
 
 // Match encoding/json's case-insensitive field lookup, including Unicode
@@ -182,6 +193,9 @@ func decodeHost(src io.Reader, run *hostRun) bool {
 
 // CompareHost accepts whole tasks only. The paired stdio subset always uses
 // the recorder-off variant. Host measurements never fill missing stdio data.
+// Include the receipt's session and session_closed when available. Legacy
+// session_id-only records cannot prove a named window on an isolated call.
+// Keep manual observations without matching turn sequences separate.
 func (r *Report) CompareHost(src io.Reader) error {
 	var run hostRun
 	if !decodeHost(src, &run) {
@@ -207,7 +221,7 @@ func (r *Report) CompareHost(src io.Reader) error {
 	all := series{}
 	hostByLocal := map[string]string{}
 	localByHost := map[string]string{}
-	hasWait := false
+	hasWait, missingName := false, false
 	for _, s := range r.Samples {
 		if s.Profile || byID[s.Calls[0].ID] == nil {
 			continue
@@ -216,17 +230,18 @@ func (r *Report) CompareHost(src io.Reader) error {
 		missing := map[string]bool{}
 		for _, m := range s.Calls {
 			h := byID[m.ID]
-			if h == nil || !h.matches(m) {
+			if h == nil || !h.matches(m, s.session) {
 				return fmt.Errorf("%s: incomplete host task, wrong result or window mismatch", m.ID)
 			}
 			// A window spans phases and both wake beats, but never tasks or trials.
 			host, seenLocal := hostByLocal[m.sessionID]
-			local, seenHost := localByHost[h.Session]
-			if (seenLocal && host != h.Session) || (seenHost && local != m.sessionID) {
+			local, seenHost := localByHost[h.SessionID]
+			if (seenLocal && host != h.SessionID) || (seenHost && local != m.sessionID) {
 				return fmt.Errorf("%s: host window mismatch", m.ID)
 			}
-			hostByLocal[m.sessionID] = h.Session
-			localByHost[h.Session] = m.sessionID
+			hostByLocal[m.sessionID] = h.SessionID
+			localByHost[h.SessionID] = m.sessionID
+			missingName = missingName || h.Session == nil
 			for key, n := range map[string]*int64{
 				"rpc_elapsed_us": h.Elapsed, "host_wait_us": h.Wait, "sent_bytes": h.Sent, "received_bytes": h.Received,
 				"handler_ms": h.Handler, "lookup_us": h.Lookup, "active_us": h.Active,
@@ -240,7 +255,7 @@ func (r *Report) CompareHost(src io.Reader) error {
 				}
 				v[key] += *n
 			}
-			h.Session, h.Result = "", nil
+			h.SessionID, h.Session, h.Result = "", nil, nil
 			delete(byID, m.ID)
 		}
 		// Pair each shared metric on exactly the trials with every beat.
@@ -262,6 +277,9 @@ func (r *Report) CompareHost(src io.Reader) error {
 	}
 	if hasWait {
 		r.Unavailable = slices.DeleteFunc(r.Unavailable, func(k string) bool { return k == "external_host_wait" })
+	}
+	if missingName {
+		r.Unavailable = append(r.Unavailable, "external_host_session_name")
 	}
 	maps.Copy(r.Summary, all.summary())
 	r.Host = &run

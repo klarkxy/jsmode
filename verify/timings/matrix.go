@@ -64,6 +64,8 @@ type Sample struct {
 	StartupUS int64   `json:"startup_us,omitempty"`
 	ElapsedUS int64   `json:"elapsed_us"`
 	Calls     []*Call `json:"calls"`
+
+	session string // Planned name, verified against the stdio receipt.
 }
 
 type window struct {
@@ -104,7 +106,7 @@ func sessionName(rep, index int, profile bool) string {
 }
 
 func (w *window) measure(c *client, task workload, phase, session string, trial int) (Sample, error) {
-	s := Sample{Task: task.name, Phase: phase, Trial: trial}
+	s := Sample{Task: task.name, Phase: phase, Trial: trial, session: session}
 	if phase != "reuse" {
 		s.StartupUS = c.startupUS
 	}

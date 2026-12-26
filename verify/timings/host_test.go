@@ -38,7 +38,7 @@ func checkPlan(t *testing.T, r *Report) {
 			if plan.Task != s.Task || plan.Phase != s.Phase || plan.ID != m.ID || plan.Arguments.Inputs["timing_id"] != m.ID {
 				t.Fatalf("unexpected host plan entry for %s", m.ID)
 			}
-			host.Calls = append(host.Calls, hostCall{ID: m.ID, Session: "private-" + m.sessionID, Status: m.Status,
+			host.Calls = append(host.Calls, hostCall{ID: m.ID, SessionID: "private-" + m.sessionID, Session: &plan.Arguments.Session, Status: m.Status,
 				Generation: m.Generation, TurnSeq: m.TurnSeq, Elapsed: &elapsed, Result: m.expected})
 		}
 	}
@@ -69,7 +69,7 @@ func checkPlan(t *testing.T, r *Report) {
 	}
 	out, err := json.Marshal(r)
 	if err != nil || bytes.Contains(out, []byte("private-")) || bytes.Contains(out, []byte("small.json")) ||
-		bytes.Contains(out, []byte(`"result":`)) || bytes.Contains(out, []byte(`"code":`)) {
+		bytes.Contains(out, []byte(`"session":`)) || bytes.Contains(out, []byte(`"result":`)) || bytes.Contains(out, []byte(`"code":`)) {
 		t.Fatal("leaked raw data")
 	}
 }
@@ -165,7 +165,7 @@ func hostTestReport() *Report {
 	zero := 0
 	m := &Call{ID: "test", Status: "completed", Generation: 1, TurnSeq: 1, expected: &zero, sessionID: "local"}
 	return &Report{Environment: map[string]any{"rows_per_shard": 1}, Summary: map[string]map[string]distribution{},
-		Samples: []Sample{{Task: "noop", Phase: "cold", Calls: []*Call{m}}, {Task: "noop", Phase: "reuse", Calls: []*Call{{ID: "other"}}}}}
+		Samples: []Sample{{Task: "noop", Phase: "cold", session: "b0001-0-a", Calls: []*Call{m}}, {Task: "noop", Phase: "reuse", Calls: []*Call{{ID: "other"}}}}}
 }
 
 func TestHostDuplicateFields(t *testing.T) {
@@ -213,6 +213,60 @@ func TestHostJSONFraming(t *testing.T) {
 	}
 }
 
+func TestHostColdReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name, fields  string
+		valid, legacy bool
+	}{
+		{"named", `"session_id":"private","session":"b0001-0-a","session_closed":false`, true, false},
+		{"legacy alias", `"session_id":"匿名窗口"`, true, true},
+		{"one shot", `"session_id":"private","session_closed":true`, false, false},
+		{"closed named", `"session_id":"private","session":"b0001-0-a","session_closed":true`, false, false},
+		{"empty name", `"session_id":"private","session":""`, false, false},
+		{"wrong task", `"session_id":"private","session":"b0001-1-a"`, false, false},
+		{"wrong trial", `"session_id":"private","session":"b0002-0-a"`, false, false},
+		{"invalid utf8", `"session_id":"private` + "\xff" + `"`, false, false},
+		{"unpaired surrogate", `"session_id":"private\ud800"`, false, false},
+		{"replacement rune", `"session_id":"private\ufffd"`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := hostTestReport()
+			src := strings.Replace(validHostJSON, `"session_id":"private"`, tc.fields, 1)
+			err := r.CompareHost(strings.NewReader(src))
+			if (err == nil) != tc.valid || (err != nil && strings.Contains(err.Error(), "private")) {
+				t.Fatalf("want valid=%t, got %v", tc.valid, err)
+			}
+			if !tc.valid && (r.Host != nil || len(r.Summary) != 0 || len(r.Unavailable) != 0) {
+				t.Fatal("failed import changed the report")
+			}
+			if slices.Contains(r.Unavailable, "external_host_session_name") != tc.legacy {
+				t.Fatalf("unexpected session evidence: %v", r.Unavailable)
+			}
+		})
+	}
+}
+
+func TestHostElapsedBudget(t *testing.T) {
+	for _, tc := range []struct {
+		fields string
+		valid  bool
+	}{
+		{`"elapsed_us":0,"handler_ms":0,"active_us":0`, true},
+		{`"elapsed_us":999,"handler_ms":1`, false},
+		{`"elapsed_us":1000,"handler_ms":1`, true},
+		{`"elapsed_us":1000,"lookup_us":400,"active_us":600`, true},
+		{`"elapsed_us":1000,"lookup_us":400,"active_us":601`, false},
+		{`"elapsed_us":1000,"handler_ms":1,"active_us":1001`, false},
+		{`"elapsed_us":9223372036854775807,"handler_ms":9223372036854775807`, false},
+		{`"elapsed_us":9223372036854775807,"lookup_us":9223372036854775807,"active_us":1`, false},
+	} {
+		src := strings.Replace(validHostJSON, `"elapsed_us":90,"host_wait_us":5`, tc.fields, 1)
+		if err := hostTestReport().CompareHost(strings.NewReader(src)); (err == nil) != tc.valid {
+			t.Errorf("%s: want valid=%t, got %v", tc.fields, tc.valid, err)
+		}
+	}
+}
+
 func TestHostHandlerBudget(t *testing.T) {
 	for _, tc := range []struct {
 		name, fields string
@@ -228,10 +282,11 @@ func TestHostHandlerBudget(t *testing.T) {
 		{"negative phase", `"handler_ms":1,"lookup_us":-1,"active_us":1000`, false},
 		{"negative handler", `"handler_ms":-1`, false},
 		{"large sum", `"handler_ms":18446744073709550,"lookup_us":9223372036854775807,"active_us":9223372036854775807`, false},
-		{"large valid", `"handler_ms":18446744073709551,"lookup_us":9223372036854775807,"active_us":9223372036854775807`, true},
+		{"large valid", `"handler_ms":9223372036854775,"lookup_us":4611686018427387903,"active_us":4611686018427387904`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			src := strings.Replace(validHostJSON, `"result":0`, tc.fields+`,"result":0`, 1)
+			src := strings.Replace(validHostJSON, `"elapsed_us":90`, `"elapsed_us":9223372036854775807`, 1)
+			src = strings.Replace(src, `"result":0`, tc.fields+`,"result":0`, 1)
 			if err := hostTestReport().CompareHost(strings.NewReader(src)); (err == nil) != tc.valid {
 				t.Fatalf("want valid=%t, got %v", tc.valid, err)
 			}
@@ -256,9 +311,9 @@ func TestHostWindowMapping(t *testing.T) {
 		local := sessionName(trial, index, false)
 		id := callID(local, phase, 0)
 		m := &Call{ID: id, sessionID: local, Status: "completed", Generation: 1, TurnSeq: turn, expected: &result}
-		samples = append(samples, Sample{Task: task, Phase: phase, Trial: trial, Calls: []*Call{m}})
+		samples = append(samples, Sample{Task: task, Phase: phase, Trial: trial, session: local, Calls: []*Call{m}})
 		elapsed := int64(50)
-		calls = append(calls, hostCall{ID: id, Session: "private-" + local, Status: m.Status,
+		calls = append(calls, hostCall{ID: id, SessionID: "private-" + local, Session: &local, Status: m.Status,
 			Generation: 1, TurnSeq: turn, Elapsed: &elapsed, Wait: &elapsed, Result: &result})
 	}
 	add("noop", "cold", 1, 0, 0, 1)
@@ -272,14 +327,14 @@ func TestHostWindowMapping(t *testing.T) {
 		session string
 	}{
 		{"changed on reuse", 1, "private-changed"},
-		{"shared across tasks", 2, calls[0].Session},
-		{"shared across trials", 3, calls[0].Session},
+		{"shared across tasks", 2, calls[0].SessionID},
+		{"shared across trials", 3, calls[0].SessionID},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &Report{Environment: map[string]any{"rows_per_shard": 1}, Samples: samples, Unavailable: []string{"external_host_wait"},
 				Summary: map[string]map[string]distribution{"stdio/false/noop/cold": {"rpc_calls": {2, 1, 1}}}}
 			bad := slices.Clone(calls)
-			bad[tc.index].Session = tc.session
+			bad[tc.index].SessionID = tc.session
 			if err := compareReceipts(t, r, bad); err == nil || strings.Contains(err.Error(), "private") {
 				t.Fatalf("expected redacted mismatch, got %v", err)
 			}
@@ -307,13 +362,13 @@ func TestHostSparseMetrics(t *testing.T) {
 		zero := 0
 		exec := &Call{ID: callID(local, "wake", 0), sessionID: local, Status: "completed", Generation: 2,
 			TurnSeq: 3, expected: &zero, Sent: 1, Received: 2}
-		s := Sample{Task: "noop", Phase: "wake", Trial: trial, Calls: []*Call{notice, exec}}
+		s := Sample{Task: "noop", Phase: "wake", Trial: trial, session: local, Calls: []*Call{notice, exec}}
 		r.Samples = append(r.Samples, s)
 		original.add("stdio/false/noop/wake", metrics(s))
 
 		elapsed, sent, received, wait, handler := int64(1200), int64(4), int64(5), int64(0), int64(1)
 		for _, m := range s.Calls {
-			h := hostCall{ID: m.ID, Session: "private-" + local, Status: m.Status, Generation: m.Generation,
+			h := hostCall{ID: m.ID, SessionID: "private-" + local, Session: &local, Status: m.Status, Generation: m.Generation,
 				TurnSeq: m.TurnSeq, Result: m.expected, Elapsed: &elapsed, Sent: &sent, Received: &received,
 				Wait: &wait, Handler: &handler}
 			// Opposite missing beats leave disjoint complete trials for each direction.
@@ -329,7 +384,7 @@ func TestHostSparseMetrics(t *testing.T) {
 	r.Summary = original.summary()
 	slices.Reverse(calls)
 	bad := slices.Clone(calls)
-	bad[0].Session = "private-wrong-wake"
+	bad[0].SessionID = "private-wrong-wake"
 	if err := compareReceipts(t, r, bad); err == nil {
 		t.Fatal("accepted window change during wake")
 	}
@@ -353,7 +408,7 @@ func TestHostSparseMetrics(t *testing.T) {
 func TestHostValidation(t *testing.T) {
 	r := hostTestReport()
 	for _, pair := range [][2]string{
-		{`"result":0`, `"result":1`}, {`"vm_generation":1`, `"vm_generation":2`},
+		{`"result":0`, `"result":1`}, {`"vm_generation":1`, `"vm_generation":2`}, {`"turn_seq":1,`, ``},
 		{`"turn_seq":1`, `"turn_seq":2`}, {`"elapsed_us":90`, `"elapsed_us":null`},
 		{`"host_wait_us":5`, `"host_wait_us":91`}, {`"host_wait_us":5`, `"handler_ms":1,"lookup_us":2000`},
 		{`"host_wait_us":5`, `"sent_bytes":-1`}, {`"host_wait_us":5`, `"code":"private"`},
