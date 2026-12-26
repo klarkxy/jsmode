@@ -1308,9 +1308,9 @@ func (a *App) buildModules(ctx context.Context, common CommonFlags, secretValues
 	return res, err
 }
 
-// Return the startup mount separately so ACP can rebuild workspace rules
+// The build owns the startup mount. ACP borrows it to rebuild workspace rules
 // for each VM without resolving --modules-dir again.
-func (a *App) buildModulesAndMount(ctx context.Context, common CommonFlags, hook func(*preset.ApplyOptions), secretValues ...string) (*preset.BuildResult, *mcpserver.ModuleMount, error) {
+func (a *App) buildModulesAndMount(ctx context.Context, common CommonFlags, hook func(*preset.ApplyOptions), secretValues ...string) (build *preset.BuildResult, shared *mcpserver.ModuleMount, err error) {
 	mcpSpecs, err := preset.ParseMCPServerSpecs(common.MCPServers)
 	if err != nil {
 		return nil, nil, err
@@ -1325,6 +1325,13 @@ func (a *App) buildModulesAndMount(ctx context.Context, common CommonFlags, hook
 		if err != nil {
 			return nil, nil, err
 		}
+		defer func() {
+			if build == nil {
+				_ = mount.Close()
+			} else {
+				build.PrependCleanup(mount.Close)
+			}
+		}()
 	}
 
 	applyOpts := a.applyOptionsForFlags(common, secretValues)
