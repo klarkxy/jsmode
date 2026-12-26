@@ -36,35 +36,40 @@ go run . run --preset readonly --modules-dir examples/basic/modules --inputs '@e
 
 ## 统计目录与 JSONL
 
-用 `coding` 在新的临时目录生成合成请求，再用 `readonly` 递归统计。
-脚本路径从仓库根目录解析，`--workdir` 和 `--confine-workdir` 把文件操作限制在临时目录中。
+用 `coding` 生成合成请求，成功后用 `readonly` 逐层统计。每次都要创建独占的空临时目录，
+并行运行时每个生成进程各用一个目录。脚本只能防止串行重跑时覆盖已有的 `logs`，
+`fs.write` 不支持原子独占创建。生成失败或中断后，丢弃该目录，从创建新目录开始重试。
+
+从仓库根目录执行，`--workdir` 和 `--confine-workdir` 把文件操作限制在临时目录中。
+`--workdir` 用逗号分隔多个目录，请选用路径不含逗号的临时位置。
 
 PowerShell 7.3+
 
 ```powershell
 $dir = [System.IO.Directory]::CreateTempSubdirectory("doro-data-").FullName
-go run . run --preset coding --workdir $dir --confine-workdir examples/analysis/generate.js
-go run . run --preset readonly --workdir $dir --confine-workdir examples/analysis/summarize.js
+go run . run --preset coding --workdir $dir --confine-workdir examples/analysis/generate.js &&
+  go run . run --preset readonly --workdir $dir --confine-workdir examples/analysis/summarize.js
 ```
 
 Bash
 
 ```sh
-dir="$(mktemp -d)"
-go run . run --preset coding --workdir "$dir" --confine-workdir examples/analysis/generate.js
-go run . run --preset readonly --workdir "$dir" --confine-workdir examples/analysis/summarize.js
+dir="$(mktemp -d)" &&
+  go run . run --preset coding --workdir "$dir" --confine-workdir examples/analysis/generate.js &&
+  go run . run --preset readonly --workdir "$dir" --confine-workdir examples/analysis/summarize.js
 ```
 
-[生成器](analysis/generate.js) 返回 `{"generated":2}`。若已有 `logs` 就停止。
-[汇总程序](analysis/summarize.js) 返回以下结果。说明文件也计入文件数，只有
-`.jsonl` 的非空行计入请求数，5xx 计入失败数。
+[生成器](analysis/generate.js) 写完两批数据后写入 `logs/manifest.json`，返回
+`{"generated":2}`。[汇总程序](analysis/summarize.js) 会拒绝缺少完整清单或清单所列
+文件的样本。清单也计入文件数，所有可见 `.jsonl` 中的非空行计入请求数，5xx 计入失败数。
 
 ```json
 {"directories":2,"files":3,"jsonl":2,"requests":5,"failures":2}
 ```
 
-本例适合小数据。超过 100 个可见条目、单文件读取截断（8 KiB）、坏行或状态码错误
-都会停止统计。用完后删除本次新建的临时目录及其中的 `logs`。
+请在统计期间保持目录不变。列出可见子目录失败、全树超过 100 个可见条目、单文件
+读取截断（8 KiB）、坏行或状态码错误都会停止统计。统计范围限于 `fs.list` 返回的条目，
+隐藏或受保护的路径及宿主无法取得元数据的条目可能被跳过。用完后删除本次新建的临时目录。
 
 ## 并行运行三条命令
 
@@ -76,7 +81,8 @@ go run . run --preset readonly --workdir "$dir" --confine-workdir examples/analy
 doro run --preset coding --workdir . --confine-workdir --inputs '@examples/basic/timings.json' examples/automation/batch.js doro
 ```
 
-若从源码开始，先按上一步的第一行创建临时目录并设置 `$dir`，再运行以下两行（Bash 和 PowerShell 7.3+）。
+若从源码开始，先在 Bash 中执行 `dir="$(mktemp -d)"`，或在 PowerShell 7.3+ 中执行上一步
+创建临时目录的第一行。确认目录已创建，再运行以下两行。
 
 ```sh
 go build -o "$dir/doro.exe" .

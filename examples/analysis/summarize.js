@@ -1,15 +1,43 @@
 const files = require("fs");
-const entries = await files.list("logs", { recursive: true, maxEntries: 101 });
-if (entries.length > 100) throw new Error("too many entries for this example");
+
+// List each directory directly so an unreadable child fails the whole scan.
+// Ask for one extra entry, even when the shared budget is exactly exhausted.
+const maxEntries = 100;
+const entries = [];
+const pending = ["logs"];
+while (pending.length) {
+  const children = await files.list(pending.pop(), { maxEntries: maxEntries - entries.length + 1 });
+  entries.push(...children);
+  if (entries.length > maxEntries) throw new Error("too many entries for this example");
+  for (const child of children) {
+    if (child.isDir) pending.push(child.path);
+  }
+}
+
+async function readComplete(path) {
+  const { content, truncated } = await files.read(path, { maxBytes: 8192 });
+  if (truncated) throw new Error("incomplete read: " + path);
+  return content;
+}
 
 const data = entries.filter(item => !item.isDir);
 const logs = data.filter(item => item.name.endsWith(".jsonl"));
-if (!logs.length) throw new Error("no JSONL logs");
+const manifest = "logs/manifest.json";
+if (!data.some(item => item.path === manifest)) throw new Error("incomplete sample: missing manifest");
+const contents = await readComplete(manifest);
+let expected;
+try {
+  expected = JSON.parse(contents);
+} catch {
+  throw new Error("incomplete sample: invalid manifest");
+}
+const found = new Set(logs.map(item => item.path));
+if (!Array.isArray(expected) || !expected.length || expected.some(path => !found.has(path))) {
+  throw new Error("incomplete sample: check the manifest and generated logs");
+}
 
 async function summarize(file) {
-  const { content, truncated } = await files.read(file.path, { maxBytes: 8192 });
-  if (truncated) throw new Error("incomplete read: " + file.path);
-
+  const content = await readComplete(file.path);
   let requests = 0;
   let failures = 0;
   for (const [index, line] of content.split(/\r?\n/).entries()) {
