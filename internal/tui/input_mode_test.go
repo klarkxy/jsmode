@@ -106,13 +106,53 @@ func TestInputModeReadline(t *testing.T) {
 	}
 }
 
-func TestModeCommandsAreLocalToPrimaryInput(t *testing.T) {
+func TestModeCommandsDoNotAffectRawReads(t *testing.T) {
 	for _, line := range []string{".mode ai", ".mode js", ".mode toggle", "\x1f"} {
 		ed := NewReaderEditor(strings.NewReader(line+"\n"), io.Discard, false, nil)
 		got, err := ReadMultiline(t.Context(), ed, "", "")
 		ed.Close()
 		if err != nil || got != line {
-			t.Errorf("stream or nested input %q became %q, err=%v", line, got, err)
+			t.Errorf("stream or confirmation input %q became %q, err=%v", line, got, err)
 		}
+	}
+}
+
+func TestInputModeIsWindowLocalAndIgnoresSecrets(t *testing.T) {
+	ed := NewReadlineEditor(ReadlineConfig{
+		Writer: io.Discard,
+		Tty: &auto.Pilot{Text: []string{
+			".mode ai", keys.Enter, "问题", keys.Enter,
+			".mode js", keys.Enter, // literal secret, never an editor command
+			"exit(9)", keys.Enter,
+			"2 + 2", keys.Enter,
+		}},
+	})
+	defer ed.Close()
+	cfg := Config{Editor: ed, Stdout: io.Discard, Stderr: io.Discard, HasModel: true}
+	first := New(cfg)
+	defer first.Close()
+	for _, tc := range []struct {
+		secret bool
+		want   string
+	}{
+		{false, "// 问题"},
+		{true, ".mode js"},
+		{false, "// exit(9)"},
+	} {
+		got, err := first.PromptAskInput(t.Context(), 1, tc.secret)
+		if err != nil || got != tc.want {
+			t.Fatalf("nested reply = %q, %v, want %q", got, err, tc.want)
+		}
+	}
+	if len(ed.History()) != 0 || ed.aiHistory.Len() != 2 {
+		t.Fatal("secret or mode command entered editor history")
+	}
+
+	// Even reusing the same line editor must not select AI in a new window.
+	second := New(cfg)
+	defer second.Close()
+	code, cls, err := second.readSubmission(t.Context(), 0)
+	if err != nil || code != "2 + 2" || cls.Kind != InputCode {
+		t.Fatalf("second window: code=%q classification=%+v err=%v", code, cls, err)
 	}
 }

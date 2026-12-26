@@ -117,7 +117,7 @@ func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode input
 	}
 
 	if mode == aiInput {
-		// Never recall a raw question as executable JS (or as a nested answer).
+		// Keep raw questions out of executable JS history.
 		highlight := e.editor.Highlight
 		e.editor.History, e.editor.Highlight = e.aiHistory, nil
 		defer func() {
@@ -143,7 +143,7 @@ func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode input
 	}
 	line, err := e.editor.ReadLine(ctx)
 	if toggle && err == nil {
-		return ".mode toggle", nil
+		return keys.CtrlUnderbar, nil
 	}
 	if errors.Is(err, readline.CtrlC) {
 		return "", ErrInterrupted

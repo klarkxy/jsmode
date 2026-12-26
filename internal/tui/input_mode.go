@@ -5,9 +5,11 @@ import (
 	"errors"
 	"io"
 	"strings"
+
+	"github.com/nyaosorg/go-readline-ny/keys"
 )
 
-// The zero value keeps stream input and nested prompts on the original JS
+// The zero value keeps stream input and confirmation prompts on the original JS
 // path, without interpreting editor commands or changing key bindings.
 type inputMode string
 
@@ -25,7 +27,7 @@ func (m inputMode) command(line string) inputMode {
 		return jsInput
 	case ".mode ai":
 		return aiInput
-	case ".mode toggle":
+	case ".mode toggle", keys.CtrlUnderbar:
 		if m == aiInput {
 			return jsInput
 		}
@@ -60,9 +62,8 @@ func (m inputMode) prepare(text string) (string, InputClassification) {
 // commands are recognized only on the first line and never enter history.
 func (m inputMode) readInput(ctx context.Context, ed LineEditor, primary, cont string) (text string, switchTo inputMode, err error) {
 	rl, _ := ed.(*ReadlineEditor)
-	var lines []string
-	for {
-		first := len(lines) == 0
+	var buf strings.Builder
+	for first := true; ; first = false {
 		prompt := primary
 		if !first {
 			prompt = cont
@@ -75,7 +76,7 @@ func (m inputMode) readInput(ctx context.Context, ed LineEditor, primary, cont s
 			line, err = ed.ReadLine(ctx, prompt)
 		}
 		if err != nil {
-			if errors.Is(err, io.EOF) && !first && strings.TrimSpace(text) != "" {
+			if errors.Is(err, io.EOF) && !first && strings.TrimSpace(buf.String()) != "" {
 				break
 			}
 			return "", "", err
@@ -87,15 +88,17 @@ func (m inputMode) readInput(ctx context.Context, ed LineEditor, primary, cont s
 			if strings.TrimSpace(line) == "" {
 				return "", "", nil
 			}
+		} else {
+			buf.WriteByte('\n')
 		}
 		stripped, explicit := StripTrailingLineContinuation(line)
-		lines = append(lines, stripped)
-		text = strings.Join(lines, "\n")
-		if !explicit && (m == aiInput || !IsIncompleteJS(text)) {
+		buf.WriteString(stripped)
+		if !explicit && (m == aiInput || !IsIncompleteJS(buf.String())) {
 			break
 		}
 	}
 
+	text = buf.String()
 	if strings.TrimSpace(text) != "" {
 		if rl != nil && m == aiInput {
 			rl.addHistory(text, rl.aiHistory)
@@ -104,4 +107,37 @@ func (m inputMode) readInput(ctx context.Context, ed LineEditor, primary, cont s
 		}
 	}
 	return text, "", nil
+}
+
+// readSubmission is shared by the top-level prompt and user.ask replies.
+// Confirmation and secret prompts deliberately bypass the mode controls.
+func (t *TUI) readSubmission(ctx context.Context, depth int) (string, InputClassification, error) {
+	for {
+		label := t.actor
+		if t.inputMode != "" {
+			label += " [" + string(t.inputMode) + "]"
+		}
+		theme, _, _, _, _, _, _ := t.renderer.snapshot()
+		primary := FormatPromptForRole(label, depth, true, theme)
+		cont := FormatContPrompt(label, depth, theme)
+		text, next, err := t.inputMode.readInput(ctx, t.editor, primary, cont)
+		if err != nil {
+			return "", InputClassification{}, err
+		}
+		if next == "" {
+			code, cls := t.inputMode.prepare(text)
+			return code, cls, nil
+		}
+		if next == aiInput && !t.cfg.HasModel {
+			if err := t.consumer.Consume(WindowEvent{
+				Type:       EventSystemNotice,
+				FloorDepth: depth,
+				Notice:     "未配置模型，无法切换到 AI。当前仍为 JS 模式。",
+			}); err != nil {
+				return "", InputClassification{}, err
+			}
+			continue
+		}
+		t.inputMode = next
+	}
 }

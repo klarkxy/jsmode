@@ -70,6 +70,8 @@ func (f WindowBackendFunc) HardInterrupt() error {
 type Config struct {
 	// Backend handles submitted turns and hard-interrupt escalation (required for Run).
 	Backend WindowBackend
+	// HasModel enables AI input in the interactive editor. Pipes always read JS.
+	HasModel bool
 	// Actor is the prompt name for the human user (defaults to "user").
 	Actor string
 	// Stdin, Stdout, Stderr default to os.Stdin, os.Stdout, os.Stderr.
@@ -105,16 +107,17 @@ type Config struct {
 // TUI manages an IPython-style scrolling terminal session (no alt-screen, no
 // fixed bottom input bar or status bar).
 type TUI struct {
-	cfg        Config
-	actor       string
-	stdin       io.Reader
-	stdout      io.Writer
-	stderr      io.Writer
-	interactive bool
-	plain       bool
-	color      bool
-	ownedEd    bool
-	editor     LineEditor
+	cfg          Config
+	actor        string
+	stdin        io.Reader
+	stdout       io.Writer
+	stderr       io.Writer
+	interactive  bool
+	inputMode    inputMode
+	plain        bool
+	color        bool
+	ownedEd      bool
+	editor       LineEditor
 	renderer     *Renderer
 	consumer     EventConsumer
 	interrupts   *InterruptController
@@ -202,20 +205,26 @@ func New(cfg Config) *TUI {
 		grace = 0
 	}
 
+	var initialMode inputMode
+	if !plain {
+		initialMode = jsInput
+	}
+
 	return &TUI{
 		cfg:         cfg,
+		inputMode:   initialMode,
 		actor:       actor,
 		stdin:       stdin,
 		stdout:      stdout,
 		stderr:      stderr,
 		interactive: interactive,
 		plain:       plain,
-		color:      color,
-		ownedEd:    ownedEd,
-		editor:     ed,
-		renderer:   renderer,
-		consumer:   consumer,
-		interrupts: NewInterruptController(grace),
+		color:       color,
+		ownedEd:     ownedEd,
+		editor:      ed,
+		renderer:    renderer,
+		consumer:    consumer,
+		interrupts:  NewInterruptController(grace),
 	}
 }
 
@@ -280,17 +289,18 @@ func (t *TUI) Run(ctx context.Context) error {
 			return nil
 		}
 
-		primaryPrompt := t.renderer.FormatPrompt(t.actor, 0)
-		contPrompt := t.renderer.FormatContPrompt(t.actor, 0)
-
-		code, err := ReadMultiline(ctx, t.editor, primaryPrompt, contPrompt)
+		code, classification, err := t.readSubmission(ctx, 0)
 		if err != nil {
 			if errors.Is(err, ErrInterrupted) {
 				// Idle Ctrl+C clears current input buffer and returns prompt inline.
 				_ = t.interrupts.HandleCtrlC()
+				notice := "^C (input cleared; use exit() or Ctrl+D to quit)"
+				if t.inputMode == aiInput {
+					notice = "^C (input cleared; use Ctrl+D to quit or .mode js to enter JS)"
+				}
 				_ = t.consumer.Consume(WindowEvent{
 					Type:   EventSystemNotice,
-					Notice: "^C (input cleared; use exit() or Ctrl+D to quit)",
+					Notice: notice,
 				})
 				continue
 			}
@@ -300,7 +310,6 @@ func (t *TUI) Run(ctx context.Context) error {
 			return err
 		}
 
-		classification := ClassifyInput(code)
 		if classification.Kind == InputEmpty {
 			continue
 		}
@@ -391,21 +400,35 @@ func (t *TUI) PromptAskFrom(ctx context.Context, fromActor string, floorDepth in
 	if floorDepth < 1 {
 		floorDepth = 1
 	}
-	if strings.TrimSpace(question) != "" {
-		if err := t.consumer.Consume(WindowEvent{
-			Type:       EventAskPrompt,
-			Actor:      fromActor,
-			FloorDepth: floorDepth,
-			AskPrompt: &AskPromptEvent{
-				FromActor: fromActor,
-				Question:  question,
-				Secret:    secret,
-			},
-		}); err != nil {
-			return "", err
-		}
+	if err := t.announceAsk(fromActor, floorDepth, question, secret); err != nil {
+		return "", err
 	}
 	return t.PromptAskInput(ctx, floorDepth, secret)
+}
+
+// PromptConfirmation reads the CLI's y/n decision literally in either mode.
+func (t *TUI) PromptConfirmation(ctx context.Context, question string) (string, error) {
+	if err := t.announceAsk("doro", 1, question, false); err != nil {
+		return "", err
+	}
+	raw, err := ReadMultiline(ctx, t.editor, t.renderer.FormatPrompt(t.actor, 1), t.renderer.FormatContPrompt(t.actor, 1))
+	return raw, t.nestedInputError(err)
+}
+
+func (t *TUI) announceAsk(fromActor string, floorDepth int, question string, secret bool) error {
+	if strings.TrimSpace(question) == "" {
+		return nil
+	}
+	return t.consumer.Consume(WindowEvent{
+		Type:       EventAskPrompt,
+		Actor:      fromActor,
+		FloorDepth: floorDepth,
+		AskPrompt: &AskPromptEvent{
+			FromActor: fromActor,
+			Question:  question,
+			Secret:    secret,
+		},
+	})
 }
 
 // PromptAskInput reads the human's answer at a nested FloorDepth without emitting
@@ -417,23 +440,21 @@ func (t *TUI) PromptAskInput(ctx context.Context, floorDepth int, secret bool) (
 	if floorDepth < 1 {
 		floorDepth = 1
 	}
-	primaryPrompt := t.renderer.FormatPrompt(t.actor, floorDepth)
-	var (
-		raw string
-		err error
-	)
 	if secret {
-		raw, err = t.readSecretLine(ctx, primaryPrompt)
-	} else {
-		contPrompt := t.renderer.FormatContPrompt(t.actor, floorDepth)
-		raw, err = ReadMultiline(ctx, t.editor, primaryPrompt, contPrompt)
+		raw, err := t.readSecretLine(ctx, t.renderer.FormatPrompt(t.actor, floorDepth))
+		return raw, t.nestedInputError(err)
 	}
+	raw, _, err := t.readSubmission(ctx, floorDepth)
+	return raw, t.nestedInputError(err)
+}
+
+func (t *TUI) nestedInputError(err error) error {
 	if errors.Is(err, ErrInterrupted) && t.interrupts != nil {
 		// Route nested Ctrl+C into the active turn's InterruptController without
 		// arming the 150ms hard-destroy timer so floor unwind never destroys vars.
 		_ = t.interrupts.SoftInterruptNoTimer()
 	}
-	return raw, err
+	return err
 }
 
 func (t *TUI) readSecretLine(ctx context.Context, prompt string) (string, error) {
