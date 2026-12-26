@@ -8,9 +8,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
+	"unicode/utf16"
 
 	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
@@ -32,6 +34,12 @@ func (l *dirSourceLoader) ListPackages() []string {
 		return nil
 	}
 
+	// Validate names in require order, including shadowing across both
+	// layouts. Only package manifests need their contents read for discovery.
+	reg := mode.NewStaticRegistry(mode.SourceLoaderFunc(func(p string) ([]byte, error) {
+		src, _, err := l.load(p, true)
+		return src, err
+	}))
 	seen := make(map[string]struct{})
 	var names []string
 	add := func(spec string) {
@@ -42,7 +50,9 @@ func (l *dirSourceLoader) ListPackages() []string {
 			return
 		}
 		seen[spec] = struct{}{}
-		names = append(names, spec)
+		if reg.CanResolvePackage(spec) {
+			names = append(names, spec)
+		}
 	}
 
 	scanContainer := func(container string, allowRootFiles bool) {
@@ -86,15 +96,13 @@ func (l *dirSourceLoader) ListPackages() []string {
 						if !ok {
 							continue
 						}
-						if sst, err := os.Stat(sRes); err == nil && sst.IsDir() && l.hasModuleEntry(sRes) {
+						if sst, err := os.Stat(sRes); err == nil && sst.IsDir() {
 							add(name + "/" + sname)
 						}
 					}
 					continue
 				}
-				if l.hasModuleEntry(resolved) {
-					add(name)
-				}
+				add(name)
 				continue
 			}
 			if allowRootFiles && st.Mode().IsRegular() {
@@ -120,20 +128,6 @@ func (l *dirSourceLoader) ListPackages() []string {
 
 	slices.Sort(names)
 	return names
-}
-
-func (l *dirSourceLoader) hasModuleEntry(dir string) bool {
-	for _, cand := range []string{"package.json", "index.js", "index.cjs", "index.json"} {
-		full := filepath.Join(dir, cand)
-		res, ok := l.allowedPath(full)
-		if !ok {
-			continue
-		}
-		if st, err := os.Stat(res); err == nil && st.Mode().IsRegular() {
-			return true
-		}
-	}
-	return false
 }
 
 type dirSourceLoader struct {
@@ -202,6 +196,10 @@ func NewDirModuleRegistry(dir string) (*mode.StaticRegistry, error) {
 // virtual ID. Pin the resolved path too, so retargeting an in-tree link is a
 // source change, while an editor replacing the file at the same path is fine.
 func (l *dirSourceLoader) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
+	return l.load(virtualPath, false)
+}
+
+func (l *dirSourceLoader) load(virtualPath string, probe bool) ([]byte, string, error) {
 	rel := strings.TrimPrefix(virtualPath, "/")
 	if !fs.ValidPath(rel) || !filepath.IsLocal(rel) || strings.ContainsAny(rel, "\\:\x00") {
 		return nil, "", fmt.Errorf("%w: %q", mode.ErrInvalidSpecifier, virtualPath)
@@ -217,7 +215,7 @@ func (l *dirSourceLoader) LoadSourceWithOrigin(virtualPath string) ([]byte, stri
 		}
 		// A regular file may be probed as a package directory first.
 		if _, err := os.Lstat(cand); err != nil {
-			if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
+			if missingModuleCandidate(cand, err) {
 				continue
 			}
 			return nil, "", deniedModuleRead(virtualPath)
@@ -230,7 +228,7 @@ func (l *dirSourceLoader) LoadSourceWithOrigin(virtualPath string) ([]byte, stri
 		if err != nil || !filepath.IsLocal(target) {
 			return nil, "", deniedModuleRead(virtualPath)
 		}
-		src, err := l.readFile(target, virtualPath)
+		src, err := l.readFile(target, virtualPath, probe)
 		if errors.Is(err, mode.ErrModuleNotFound) {
 			continue
 		}
@@ -240,6 +238,17 @@ func (l *dirSourceLoader) LoadSourceWithOrigin(virtualPath string) ([]byte, stri
 		return src, name + "\x00" + filepath.ToSlash(target), nil
 	}
 	return nil, "", mode.ErrModuleNotFound
+}
+
+// Extension probes can exceed the filesystem's component limit even
+// when the package directory itself is valid. Never retry on permission errors.
+func missingModuleCandidate(name string, err error) bool {
+	if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ENAMETOOLONG) {
+		return true
+	}
+	// NTFS also reports ERROR_INVALID_NAME for a component over 255 UTF-16 units.
+	const invalidName = syscall.Errno(123)
+	return runtime.GOOS == "windows" && errors.Is(err, invalidName) && len(utf16.Encode([]rune(filepath.Base(name)))) > 255
 }
 
 func (l *dirSourceLoader) allowedPath(candidate string) (string, bool) {
@@ -257,7 +266,7 @@ func deniedModuleRead(virtualPath string) error {
 	return fmt.Errorf("%w: access denied reading module %q", mode.ErrInvalidSpecifier, virtualPath)
 }
 
-func (l *dirSourceLoader) readFile(target, virtualPath string) ([]byte, error) {
+func (l *dirSourceLoader) readFile(target, virtualPath string, probe bool) ([]byte, error) {
 	root, err := os.OpenRoot(l.realRoot)
 	if err != nil {
 		return nil, deniedModuleRead(virtualPath)
@@ -283,6 +292,9 @@ func (l *dirSourceLoader) readFile(target, virtualPath string) ([]byte, error) {
 	defer f.Close()
 	if st, err := f.Stat(); err != nil || !os.SameFile(info, st) {
 		return nil, deniedModuleRead(virtualPath)
+	}
+	if probe && !strings.HasSuffix(virtualPath, "/package.json") {
+		return nil, nil
 	}
 	data, err := io.ReadAll(io.LimitReader(f, int64(maxModuleFileBytes)+1))
 	if err != nil {

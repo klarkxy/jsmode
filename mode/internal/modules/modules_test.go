@@ -63,6 +63,28 @@ func TestResolveOriginOnlyForOptedInFiles(t *testing.T) {
 	check(reg, "")
 }
 
+type legacyRegistry struct{ *StaticRegistry }
+
+func (r legacyRegistry) LoadSource(p string) ([]byte, error) {
+	if p == "/node_modules/demo.js" {
+		return []byte("legacy"), nil
+	}
+	return r.StaticRegistry.LoadSource(p)
+}
+
+func TestResolveHonorsEmbeddedRegistryOverride(t *testing.T) {
+	base := NewStaticRegistry(originTestLoader{SourceLoaderFunc(func(p string) ([]byte, error) {
+		if p == "/node_modules/demo.js" {
+			return []byte("base"), nil
+		}
+		return nil, ErrModuleNotFound
+	})})
+	mod, err := Resolve(legacyRegistry{base}, "", "", "demo")
+	if err != nil || string(mod.Source) != "legacy" || mod.Origin != "" {
+		t.Fatalf("embedded LoadSource override lost: %+v, %v", mod, err)
+	}
+}
+
 func TestStaticRegistry(t *testing.T) {
 	loader := SourceLoaderFunc(func(p string) ([]byte, error) {
 		if p == "/node_modules/demo/index.js" {
