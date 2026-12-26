@@ -358,7 +358,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		}
 
 		if hf.sync {
-			callCtx, _, cleanup := r.deriveCallContext()
+			callCtx, ownerScope, cleanup := r.deriveCallContext()
 			defer cleanup()
 			callCtx = context.WithValue(callCtx, syncHostCallKey{}, true)
 
@@ -366,11 +366,15 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			if err != nil {
 				panic(newJSHostError(vm, name, err))
 			}
-			retNode, retErr := prepareGoValue(res, r.inputLimits, false, name+" return")
+			retNode, warning, retErr := prepareHostResult(res, r.inputLimits, name)
 			if retErr != nil {
 				panic(newJSHostError(vm, name, retErr))
 			}
-			return r.materializeValue(vm, retNode, nil, false)
+			v, err := r.deliverHostResult(vm, ownerScope, retNode, warning)
+			if err != nil {
+				panic(newJSHostError(vm, name, err))
+			}
+			return v
 		}
 
 		// Default async path: create Promise on the event loop, run business handler
@@ -418,7 +422,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 				return
 			}
 
-			retNode, retErr := prepareGoValue(res, r.inputLimits, false, name+" return")
+			retNode, warning, retErr := prepareHostResult(res, r.inputLimits, name)
 			if retErr != nil {
 				scheduleSettle(func(vm *goja.Runtime) {
 					_ = reject(newJSHostError(vm, name, retErr))
@@ -427,7 +431,12 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			}
 
 			scheduleSettle(func(vm *goja.Runtime) {
-				_ = resolve(r.materializeValue(vm, retNode, nil, false))
+				value, err := r.deliverHostResult(vm, ownerScope, retNode, warning)
+				if err != nil {
+					_ = reject(newJSHostError(vm, name, err))
+					return
+				}
+				_ = resolve(value)
 			})
 		}()
 
