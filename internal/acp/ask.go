@@ -211,6 +211,8 @@ func (s *Server) UserModuleExports(sessionID string) map[string]any {
 	}
 }
 
+const userModuleDescription = "ACP user participant (user.name, user.status(), async user.ask(question, opts?))"
+
 // overlayRegistry overlays a single native module (e.g. "user") on top of an
 // optional base mode.ModuleRegistry without mutating the base registry.
 type overlayRegistry struct {
@@ -236,7 +238,7 @@ func (o *overlayRegistry) LookupNative(name string) (*mode.NativeModule, bool) {
 	if name == o.name {
 		return &mode.NativeModule{
 			Name:        o.name,
-			Description: "ACP user participant (user.name, user.status(), async user.ask(question, opts?))",
+			Description: userModuleDescription,
 			Exports:     o.exports,
 		}, true
 	}
@@ -289,10 +291,18 @@ func (o *overlayRegistry) ListAvailable() []mode.ModuleInfo {
 			}
 		}
 	}
-	seen[o.name] = mode.ModuleInfo{
-		Name:        o.name,
-		Kind:        "native",
-		Description: "ACP user participant (user.name, user.status(), async user.ask(question, opts?))",
+	// LookupNative gives the base module precedence. Keep its public
+	// description (or its omission from ListAvailable) in that case.
+	if seen[o.name].Kind != "native" {
+		var native bool
+		if o.base != nil {
+			_, native = o.base.LookupNative(o.name)
+		}
+		if native {
+			delete(seen, o.name)
+		} else {
+			seen[o.name] = mode.ModuleInfo{Name: o.name, Kind: "native", Description: userModuleDescription}
+		}
 	}
 	out := make([]mode.ModuleInfo, 0, len(seen))
 	for _, info := range seen {
