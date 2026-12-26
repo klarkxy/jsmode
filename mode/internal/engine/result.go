@@ -109,8 +109,11 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 					Value:     val,
 				}
 			}
-			if !r.samplePreviews {
-				preview, _ := truncateUTF8(string(encoded), maxBytes)
+			// Keep the already redacted snapshot. Re-reading an object here
+			// would run getters or proxy traps twice and could reveal raw keys.
+			// Only a top-level string needs the original JS slice coordinates.
+			if _, text := v.(goja.String); !r.samplePreviews || !text {
+				preview, _ := clip(string(encoded), maxBytes)
 				return ExecResult{HasResult: true, Value: preview, Preview: true, Truncated: true}
 			}
 			st.oversized = true
@@ -644,7 +647,14 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 			f.writeStr(", ")
 		}
 		k := keys[i]
-		f.writeStr(k + ": ")
+		name := k
+		if f.rt.samplePreviews && f.rt.redact != nil {
+			// An exact-field redactor cannot recognize a key after formatting.
+			name = f.rt.redact(k)
+		}
+		if !f.writeStr(name + ": ") {
+			return
+		}
 		propVal, pErr := safeGetPropErr(obj, k)
 		if pErr != nil {
 			f.writeStr(fmt.Sprintf("[Getter threw: %v]", pErr))
