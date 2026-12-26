@@ -96,13 +96,12 @@ func snapshotAvailableModules(reg modules.Registry) []modules.ModuleInfo {
 
 func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja.Value {
 	reqVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		if len(call.Arguments) == 0 || !goja.IsString(call.Argument(0)) {
-			panic(vm.NewTypeError("require() expects a non-empty module name string"))
+		var spec string
+		if goja.IsString(call.Argument(0)) {
+			spec = strings.TrimSpace(call.Argument(0).String())
 		}
-		rawSpec := call.Argument(0).String()
-		spec := strings.TrimSpace(rawSpec)
 		if spec == "" {
-			panic(vm.NewTypeError("require() expects a non-empty module name string"))
+			panic(vm.NewTypeError("require() expects a non-empty module name string (hint: " + discoverHint + ")"))
 		}
 		return m.requireFrom(vm, parent, spec)
 	})
@@ -228,30 +227,34 @@ func (m *moduleLoader) listAvailableInfos() []modules.ModuleInfo {
 	return snapshotAvailableModules(m.reg)
 }
 
-func (m *moduleLoader) hasModule(name string) bool {
-	if name == "" {
-		return false
-	}
-	if entry, ok := m.cache["native:"+name]; ok && entry != nil && entry.loaded {
-		return true
-	}
-	if _, ok := m.loadedPackages[name]; ok {
-		return true
-	}
-	if entry, ok := m.cache[name]; ok && entry != nil && entry.loaded {
-		return true
-	}
-	for _, info := range m.listAvailableInfos() {
-		if info.Name == name {
-			return true
+// Hints follow the same visible list as help.search. A loaded module or
+// private overlay may be resolvable without being advertised by the host.
+func (m *moduleLoader) visibleKind(name string) string {
+	if m != nil && modules.ValidCatalogName(name) {
+		for _, info := range m.listAvailableInfos() {
+			if info.Name == name {
+				return info.Kind
+			}
 		}
 	}
-	if m.reg != nil {
-		if _, ok := m.reg.LookupNative(name); ok {
-			return true
-		}
+	return ""
+}
+
+func (m *moduleLoader) visibleFunction(module, member string) *HostFunc {
+	if m.visibleKind(module) != "native" {
+		return nil
 	}
-	return false
+	mod, ok := m.reg.LookupNative(module)
+	if !ok || mod == nil {
+		return nil
+	}
+	switch fn := mod.Exports[member].(type) {
+	case *HostFunc:
+		return fn
+	case HostFunc:
+		return &fn
+	}
+	return nil
 }
 
 func extractPackageNameFromPath(id, pkgRoot string) string {
@@ -398,18 +401,19 @@ func (m *moduleLoader) requireFrom(vm *goja.Runtime, parent *cjsModule, spec str
 }
 
 func (m *moduleLoader) wrapResolveError(vm *goja.Runtime, spec string, err error) *goja.Object {
+	// Specifiers and resolver diagnostics can include private paths or input
+	// values. Preserve the public error categories without repeating either.
+	switch {
+	case errors.Is(err, modules.ErrModuleNotFound):
+		return vm.NewGoError(fmt.Errorf("%w: %w (hint: %s)", ErrCapabilityNotFound, modules.ErrModuleNotFound, m.rt.requireHint(spec)))
+	case errors.Is(err, modules.ErrInvalidSpecifier):
+		return vm.NewGoError(fmt.Errorf("%w: use a virtual CommonJS name (hint: %s)", modules.ErrInvalidSpecifier, discoverHint))
+	case errors.Is(err, modules.ErrUnsupportedFormat):
+		return vm.NewGoError(fmt.Errorf("%w: CommonJS only (hint: %s)", modules.ErrUnsupportedFormat, discoverHint))
+	}
 	chainSuffix := ""
 	if len(m.loading) > 0 {
 		chainSuffix = fmt.Sprintf(" (required from %s)", strings.Join(m.loading, " -> "))
-	}
-	if errors.Is(err, modules.ErrModuleNotFound) {
-		hint := m.rt.requireHint(spec)
-		if hint != "" {
-			return vm.NewGoError(fmt.Errorf("%w: %w: module %q is not registered by host%s (%s)",
-				ErrCapabilityNotFound, err, spec, chainSuffix, hint))
-		}
-		return vm.NewGoError(fmt.Errorf("%w: %w: module %q is not registered by host%s",
-			ErrCapabilityNotFound, err, spec, chainSuffix))
 	}
 	return vm.NewGoError(fmt.Errorf("cannot load module %q%s: %w", spec, chainSuffix, err))
 }
@@ -602,7 +606,7 @@ func compileCJSModule(filename, source string) (*goja.Program, int, error) {
 		ev := mapParseError(filename, lineCount, err)
 		if looksLikeESM(source) {
 			ev.Cause = fmt.Errorf("%w: %w", modules.ErrUnsupportedFormat, err)
-			ev.Message = fmt.Sprintf("%s (ESM import/export syntax is not supported; CommonJS only)", ev.Message)
+			ev.Message += ` (hint: ESM import/export syntax is not supported. Use CommonJS require("...") and module.exports. To find modules, ` + discoverHint + ")"
 		}
 		return nil, 0, ev
 	}
