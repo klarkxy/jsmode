@@ -98,7 +98,7 @@ func TestReloadFailureKeepsCacheAndLimits(t *testing.T) {
 	mustEval(t, r, `const next = require.reload("a"); require("extra")`, nil)
 	files["a.js"] = strings.Repeat(" ", 128-len(files["extra.js"]))
 	mustEval(t, r, `for (let i=0; i<10; ++i) require.reload("a")`, nil)
-	if m := r.modLoader; m.totalBytes != 128 || m.loadedCount != 2 || len(r.nativeHostDocs) != docs+4 {
+	if m := r.modLoader; m.totalBytes != 128 || m.loadedCount != 2 || len(r.nativeHostDocs) != docs {
 		t.Fatalf("unexpected accounting: bytes=%d modules=%d docs=%d", m.totalBytes, m.loadedCount, len(r.nativeHostDocs))
 	}
 	files["a.js"] = `require("third")`
@@ -135,5 +135,81 @@ func TestReloadRestrictedSources(t *testing.T) {
 	}
 	if mustEval(t, r, `require("demo") === demo`, nil).Value != true {
 		t.Fatal("package change displaced the cached module")
+	}
+}
+
+func TestReloadHelpDoesNotReadModuleAccessors(t *testing.T) {
+	files := reloadFiles{
+		"pkg/index.js": `exports.main = true`,
+		"pkg/sub.js": `Object.defineProperty(module, "exports", {
+			get() { globalThis.reads++; return {sub: true} }
+		})`,
+	}
+	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})
+	got := mustEval(t, r, `
+		globalThis.reads = 0
+		require("pkg")
+		require("pkg/sub")
+		help("pkg/sub").includes("[Getter]") && help("pkg").includes("main") && reads === 1
+	`, nil)
+	if got.Value != true {
+		t.Fatal("subpath help read the export getter or inspected the package entry")
+	}
+	files["pkg/sub.js"] = `module.exports = {fresh: true}`
+	if mustEval(t, r, `require.reload("pkg/sub"); help("pkg/sub").includes("fresh") && reads === 1`, nil).Value != true {
+		t.Fatal("subpath help did not follow the replacement's data property")
+	}
+}
+
+func TestReloadRetainedLocalRequireHelp(t *testing.T) {
+	files := reloadFiles{"pkg/index.js": `module.exports = require`, "pkg/data.json": `42`}
+	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})
+	permanent := len(r.nativeHostDocs)
+	got := mustEval(t, r, `
+		const old = require("pkg")
+		const functions = [old, old.list, old.available, old.reload]
+		const docs = functions.map(fn => help(fn))
+		WeakMap.prototype.get = WeakMap.prototype.set = () => { throw Error("modified WeakMap") }
+		for (let i = 0; i < 5; i++) require.reload("pkg")
+		const fresh = require("pkg")
+		old !== fresh && old("./data") === 42 && old.reload("./data") === 42 &&
+			docs.every((doc, i) => doc.startsWith("require") && help(functions[i]) === doc) &&
+			help(fresh.reload) === docs[3]
+	`, nil)
+	if got.Value != true {
+		t.Fatal("retained local require functions lost their behavior or help")
+	}
+	if len(r.nativeHostDocs) != permanent {
+		t.Fatal("module-local functions must not be kept alive by the permanent help table")
+	}
+}
+
+func TestReloadPromiseCallbackObservesPublishedCache(t *testing.T) {
+	files := reloadFiles{"a.js": `exports.version = 1`}
+	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})
+	mustEval(t, r, `const old = require("a")`, nil)
+	files["a.js"] = `
+		exports.version = 2
+		Promise.resolve().then(() => { globalThis.observed = require("a") })
+		throw Error("failed candidate")
+	`
+	got := mustEval(t, r, `
+		const failure = await Promise.resolve("a").then(require.reload).catch(e => e.message)
+		failure === "failed candidate" && observed === old && require("a") === old
+	`, nil)
+	if got.Value != true {
+		t.Fatal("a queued microtask saw the discarded candidate")
+	}
+
+	files["a.js"] = `
+		exports.version = 3
+		Promise.resolve().then(() => { globalThis.observed = require("a") })
+	`
+	got = mustEval(t, r, `
+		const fresh = await Promise.resolve("a").then(require.reload)
+		observed === fresh && fresh === require("a") && fresh !== old
+	`, nil)
+	if got.Value != true || len(r.modLoader.cycles) != 0 {
+		t.Fatal("a queued microtask ran before commit")
 	}
 }

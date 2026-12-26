@@ -60,3 +60,36 @@ func TestMisuseHintsOnlySuggestVisibleCapabilities(t *testing.T) {
 		}
 	}
 }
+
+func TestReloadResolveErrorsAreRedacted(t *testing.T) {
+	reg := mode.NewStaticRegistry(nil)
+	for _, tc := range []struct {
+		code string
+		want error
+	}{
+		{`require.reload("private-missing")`, mode.ErrModuleNotFound},
+		{`await Promise.resolve().then(() => require.reload("private-missing"))`, mode.ErrModuleNotFound},
+		{`require.reload("/private/path")`, mode.ErrInvalidSpecifier},
+		{`require.reload("private/sub.mjs")`, mode.ErrUnsupportedFormat},
+	} {
+		res, err := mode.Run(t.Context(), mode.Options{Modules: reg}, mode.Request{Code: tc.code})
+		if !errors.Is(err, tc.want) || res.Error == nil {
+			t.Fatalf("%s: got %+v, %v, want %v", tc.code, res.Error, err, tc.want)
+		}
+		if res.Error.Filename != "turn-1.js" || res.Error.Line != 1 {
+			t.Errorf("expected the caller location, got %+v", res.Error)
+		}
+		for _, frame := range res.Error.Stack {
+			if frame.Filename == "<doro-bootstrap>" {
+				t.Errorf("internal reload frame in public stack: %+v", res.Error.Stack)
+			}
+		}
+		if tc.want == mode.ErrModuleNotFound && !errors.Is(err, mode.ErrCapabilityNotFound) {
+			t.Errorf("missing module lost capability error: %v", err)
+		}
+		if msg := res.Error.Message; strings.Contains(msg, "private") || strings.Contains(err.Error(), "private") ||
+			!strings.Contains(msg, `help.search("")`) || !strings.Contains(msg, "require.available()") {
+			t.Errorf("%s: unexpected diagnostic %q (%v)", tc.code, msg, err)
+		}
+	}
+}

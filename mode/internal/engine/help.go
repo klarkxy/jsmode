@@ -117,12 +117,17 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 				return r.formatNativeModuleSpecHelp(nm)
 			}
 			if mod, ok := r.modLoader.lookupLoadedPackage(name); ok && mod.moduleObj != nil {
-				if expVal, ok := safeGetProp(mod.moduleObj, "exports"); ok && expVal != nil {
-					if expObj, ok := expVal.(*goja.Object); ok {
-						return r.formatLoadedModuleHelp(vm, expObj, moduleDoc{Name: name}, "package, loaded")
-					}
-					return fmt.Sprintf("module %q (package, loaded): %s", name, r.safeTypeSummary(vm, expVal))
+				exp := r.safeOwnPropDesc(vm, mod.moduleObj, "exports")
+				switch {
+				case exp.readErr != nil || !exp.exists:
+					return fmt.Sprintf("module %q (package, loaded): [Unreadable]", name)
+				case exp.isAccessor:
+					return fmt.Sprintf("module %q (package, loaded): %s", name, exp.accessorLabel)
 				}
+				if obj, ok := exp.value.(*goja.Object); ok {
+					return r.formatLoadedModuleHelp(vm, obj, moduleDoc{Name: name}, "package, loaded")
+				}
+				return fmt.Sprintf("module %q (package, loaded): %s", name, r.safeTypeSummary(vm, exp.value))
 			}
 			for _, info := range r.modLoader.listAvailableInfos() {
 				if info.Name == name {

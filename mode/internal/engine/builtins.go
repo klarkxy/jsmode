@@ -130,6 +130,12 @@ func (r *Runtime) lookupHostDoc(obj *goja.Object) (hostDoc, bool) {
 	if doc, ok := r.inputHostDocs[obj]; ok {
 		return doc, true
 	}
+	if _, callable := goja.AssertFunction(obj); callable && r.getRequireDoc != nil {
+		if v, err := r.getRequireDoc(goja.Undefined(), obj); err == nil && !goja.IsUndefined(v) {
+			doc, ok := v.Export().(hostDoc)
+			return doc, ok
+		}
+	}
 	return hostDoc{}, false
 }
 

@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -23,7 +22,7 @@ func (m *moduleLoader) reloadFrom(vm *goja.Runtime, key resolveKey) goja.Value {
 	}
 	resolved, err := modules.Resolve(m.reg, key.fromID, key.fromPkgRoot, key.spec)
 	if err != nil {
-		panic(vm.NewGoError(fmt.Errorf("require.reload(%q): %w", key.spec, err)))
+		panic(m.wrapResolveError(vm, key.spec, err))
 	}
 	if resolved.Kind == modules.KindNative {
 		panic(vm.NewTypeError("require.reload() does not support native module %q", key.spec))
@@ -66,8 +65,7 @@ func (m *moduleLoader) replaceModule(vm *goja.Runtime, key resolveKey, resolved 
 		loadedCount:    before.loadedCount - 1,
 		totalBytes:     before.totalBytes - old.sourceBytes,
 	}
-	// A candidate may bind new native exports and module-local require
-	// functions. Discard their help metadata alongside the candidate on error.
+	// Discard newly bound native exports' help alongside a failed candidate.
 	hostDocs, modDocs := m.rt.nativeHostDocs, m.rt.modDocs
 	m.rt.nativeHostDocs = maps.Clone(hostDocs)
 	m.rt.modDocs = maps.Clone(modDocs)
@@ -81,7 +79,6 @@ func (m *moduleLoader) replaceModule(vm *goja.Runtime, key resolveKey, resolved 
 	}()
 
 	exports := m.loadResolved(vm, key, resolved)
-	m.forgetRequireDocs(old)
 	committed = true
 	return exports
 }

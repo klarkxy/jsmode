@@ -27,7 +27,6 @@ type cjsModule struct {
 	loaded      bool
 	origin      string
 	sourceBytes int
-	requireDocs []*goja.Object
 }
 
 type resolveKey struct {
@@ -105,11 +104,13 @@ func snapshotAvailableModules(reg modules.Registry) []modules.ModuleInfo {
 }
 
 func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja.Value {
-	builtin := func(name, description string, fn func(goja.FunctionCall) goja.Value) *goja.Object {
+	builtin := func(name, description string, fn any) *goja.Object {
 		obj := vm.ToValue(fn).ToObject(vm)
-		m.rt.recordHostDoc(obj, hostDoc{Name: name, Description: description, Sync: true, Builtin: true})
-		if parent != nil {
-			parent.requireDocs = append(parent.requireDocs, obj)
+		doc := hostDoc{Name: name, Description: description, Sync: true, Builtin: true}
+		if parent == nil {
+			m.rt.recordHostDoc(obj, doc)
+		} else if _, err := m.rt.setRequireDoc(goja.Undefined(), obj, vm.ToValue(doc)); err != nil {
+			panic(err)
 		}
 		return obj
 	}
@@ -149,22 +150,18 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 			}
 			return vm.NewArray(elems...)
 		})
-	reload := builtin("require.reload(name)", "Reinitialize one loaded local module in this window. Old references and cached dependencies stay unchanged. Failure keeps the cache without retrying. External effects cannot be undone.",
-		func(call goja.FunctionCall) goja.Value {
-			return m.reloadFrom(vm, key(call, "require.reload"))
-		})
+	nativeReload := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		return m.reloadFrom(vm, key(call, "require.reload"))
+	})
+	wrapped, err := m.rt.wrapReload(goja.Undefined(), nativeReload)
+	if err != nil {
+		panic(err)
+	}
+	reload := builtin("require.reload(name)", "Reinitialize one loaded local module in this window. Old references and cached dependencies stay unchanged. Failure keeps the cache without retrying. External effects cannot be undone.", wrapped)
 	_ = req.DefineDataProperty("list", list, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
 	_ = req.DefineDataProperty("available", available, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
 	_ = req.DefineDataProperty("reload", reload, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
 	return req
-}
-
-// The runtime's permanent help table must not keep discarded module closures alive.
-func (m *moduleLoader) forgetRequireDocs(entry *cjsModule) {
-	for _, obj := range entry.requireDocs {
-		delete(m.rt.nativeHostDocs, obj)
-	}
-	entry.requireDocs = nil
 }
 
 func (m *moduleLoader) visibleCache() *moduleCache {
@@ -543,7 +540,6 @@ func (m *moduleLoader) loadJS(vm *goja.Runtime, resolved *modules.ResolvedModule
 			m.loading = m.loading[:len(m.loading)-1]
 		}
 		if !succeeded {
-			m.forgetRequireDocs(entry)
 			delete(m.cache, resolved.ID)
 			m.loadedCount--
 			m.totalBytes -= len(resolved.Source)
