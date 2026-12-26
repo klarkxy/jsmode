@@ -6,6 +6,24 @@ import (
 	"testing"
 )
 
+func TestPreviewSkipsGetterWhenKeyExceedsBudget(t *testing.T) {
+	for _, sample := range []bool{false, true} {
+		r, err := NewRuntime(RuntimeOptions{SamplePreviews: sample, MaxResultBytes: 64})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		got := mustEval(t, r, `let reads=0; const key="k".repeat(256);
+			({get [key]() { return ++reads }})`, nil)
+		if !got.Preview || !got.Truncated || got.ResultRef != "_1" {
+			t.Fatalf("sample=%v: %+v", sample, got)
+		}
+		if v := mustEval(t, r, `[reads, _1[key], reads].join("|")`, nil); v.Value != "0|1|1" {
+			t.Fatalf("sample=%v: only the explicit read should run the getter: %+v", sample, v)
+		}
+	}
+}
+
 func TestPreviewUsesFirstEncodedSnapshot(t *testing.T) {
 	for _, tc := range []struct {
 		name, code string
