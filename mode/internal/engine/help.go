@@ -15,7 +15,7 @@ import (
 
 func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 	var b strings.Builder
-	b.WriteString("Window Help:\n")
+	b.WriteString("Window Help:\n  help.search(query, offset?) finds capabilities by task. Use help(match.id) for details.\n")
 
 	// 1. Available modules
 	avail := r.modLoader.listAvailableInfos()
@@ -105,6 +105,9 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 	if js, ok := v.(goja.String); ok {
 		text, _ := fitJSString(js, r.importedStringType(vm), math.MaxInt)
 		name := strings.TrimSpace(text)
+		if detail, found := r.describeCapability(name); found {
+			return detail
+		}
 		if reason, ok := r.unavailableCaps[name]; ok {
 			return fmt.Sprintf("%s: unavailable — %s", name, reason)
 		}
