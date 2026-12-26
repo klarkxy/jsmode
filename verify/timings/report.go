@@ -47,6 +47,10 @@ func metrics(s Sample) map[string]int64 {
 			v["module_calls"] += int64(d.Operations["fs.read"].Calls)
 		}
 	}
+	v["window_reuses"] = v["executions"]
+	if s.Phase != "reuse" {
+		v["window_reuses"]--
+	}
 	return v
 }
 
@@ -75,6 +79,7 @@ func (all series) summary() map[string]map[string]distribution {
 type Report struct {
 	Environment map[string]any                     `json:"environment"`
 	Unavailable []string                           `json:"unavailable"`
+	Checks      []Check                            `json:"checks"`
 	Samples     []Sample                           `json:"samples"`
 	Summary     map[string]map[string]distribution `json:"summary"`
 }
@@ -125,6 +130,17 @@ func Run(ctx context.Context, binary string, n, rows int, paired bool) (*Report,
 				r.Samples = append(r.Samples, samples...)
 			}
 		}
+	}
+	// Exercise interruptions and output limits on a separate process.
+	for _, profile := range []bool{false, true} {
+		if profile && !paired {
+			break
+		}
+		verified, err := checks(ctx, bin, profile)
+		if err != nil {
+			return nil, fmt.Errorf("checks profile=%t: %w", profile, err)
+		}
+		r.Checks = append(r.Checks, verified...)
 	}
 	r.Summary = all.summary()
 	return r, nil
