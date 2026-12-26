@@ -71,6 +71,32 @@ type SourceLoader interface {
 	Load(virtualPath string) ([]byte, error)
 }
 
+// OriginLoader is an optional SourceLoader or Registry extension. A non-empty
+// origin opts a file into explicit reload. It must identify the same source
+// across edits, and distinguish different backing files for one virtual path.
+// The origin is opaque to the engine and is never exposed to JavaScript.
+type OriginLoader interface {
+	LoadSourceWithOrigin(virtualPath string) (source []byte, origin string, err error)
+}
+
+// LoadSourceWithOrigin preserves the source identity across registry overlays.
+// Legacy registries can still load files but cannot opt them into reload.
+func LoadSourceWithOrigin(reg Registry, virtualPath string) ([]byte, string, error) {
+	if reg == nil {
+		return nil, "", ErrModuleNotFound
+	}
+	// Keep the origin method private on StaticRegistry. Otherwise embedding
+	// it would silently opt legacy LoadSource overrides into origin dispatch.
+	if r, ok := reg.(*StaticRegistry); ok {
+		return r.loadSourceWithOrigin(virtualPath)
+	}
+	if loader, ok := reg.(OriginLoader); ok {
+		return loader.LoadSourceWithOrigin(virtualPath)
+	}
+	src, err := reg.LoadSource(virtualPath)
+	return src, "", err
+}
+
 // SourceLoaderFunc adapts a function to the SourceLoader interface.
 type SourceLoaderFunc func(virtualPath string) ([]byte, error)
 
@@ -245,12 +271,19 @@ func (r *StaticRegistry) LookupNative(name string) (*NativeModule, bool) {
 // LoadSource loads virtual CommonJS source bytes from registered in-memory sources
 // or, on miss, via the configured SourceLoader WITHOUT holding StaticRegistry's lock.
 func (r *StaticRegistry) LoadSource(virtualPath string) ([]byte, error) {
+	src, _, err := r.loadSourceWithOrigin(virtualPath)
+	return src, err
+}
+
+// loadSourceWithOrigin only forwards reload support for an actual loader hit.
+// An in-memory source shadowing a local file is still an in-memory source.
+func (r *StaticRegistry) loadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
 	if r == nil {
-		return nil, ErrModuleNotFound
+		return nil, "", ErrModuleNotFound
 	}
 	cleaned, err := cleanRegisteredVirtualPath(virtualPath)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	r.mu.RLock()
@@ -258,15 +291,19 @@ func (r *StaticRegistry) LoadSource(virtualPath string) ([]byte, error) {
 		copied := make([]byte, len(src))
 		copy(copied, src)
 		r.mu.RUnlock()
-		return copied, nil
+		return copied, "", nil
 	}
 	loader := r.loader
 	r.mu.RUnlock()
 
 	if loader == nil {
-		return nil, ErrModuleNotFound
+		return nil, "", ErrModuleNotFound
 	}
-	return loader.Load(cleaned)
+	if withOrigin, ok := loader.(OriginLoader); ok {
+		return withOrigin.LoadSourceWithOrigin(cleaned)
+	}
+	src, err := loader.Load(cleaned)
+	return src, "", err
 }
 
 // ListNative returns the sorted names of all registered native modules.
@@ -282,6 +319,36 @@ func (r *StaticRegistry) ListNative() []string {
 	r.mu.RUnlock()
 	slices.Sort(names)
 	return names
+}
+
+// ListSourcePackages reports only names advertised by the configured loader,
+// keeping local module discovery separate from in-memory preset packages.
+func (r *StaticRegistry) ListSourcePackages() []string {
+	if r == nil {
+		return nil
+	}
+	pl, ok := r.loader.(PackageLister)
+	if !ok {
+		return nil
+	}
+	var names []string
+	for _, raw := range pl.ListPackages() {
+		if name := strings.TrimSpace(raw); isValidPackageName(name) {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// CanResolvePackage checks a top-level require without initializing the module.
+// Resolution can call the source loader, including for package.json metadata.
+func (r *StaticRegistry) CanResolvePackage(name string) bool {
+	if r == nil || !isValidPackageName(name) || name != strings.TrimSpace(name) {
+		return false
+	}
+	_, err := Resolve(r, "", "", name)
+	return err == nil
 }
 
 // ListAvailable returns the sorted list of all loadable native modules and virtual
@@ -313,13 +380,12 @@ func (r *StaticRegistry) ListAvailable() []ModuleInfo {
 	for pkg := range pkgSet {
 		candidatePkgs = append(candidatePkgs, pkg)
 	}
-	loader := r.loader
 	r.mu.RUnlock()
 
 	// Verify each in-memory candidate package actually resolves via CommonJS rules
 	// (avoiding advertising .txt-only, ESM-only, or broken-exports packages).
 	for _, pkg := range candidatePkgs {
-		if _, err := Resolve(r, "", "", pkg); err == nil {
+		if r.CanResolvePackage(pkg) {
 			seen[pkg] = ModuleInfo{
 				Name: pkg,
 				Kind: "package",
@@ -327,17 +393,9 @@ func (r *StaticRegistry) ListAvailable() []ModuleInfo {
 		}
 	}
 
-	if pl, ok := loader.(PackageLister); ok {
-		for _, rawPkg := range pl.ListPackages() {
-			pkg := strings.TrimSpace(rawPkg)
-			if isValidPackageName(pkg) {
-				if _, exists := seen[pkg]; !exists {
-					seen[pkg] = ModuleInfo{
-						Name: pkg,
-						Kind: "package",
-					}
-				}
-			}
+	for _, pkg := range r.ListSourcePackages() {
+		if _, exists := seen[pkg]; !exists {
+			seen[pkg] = ModuleInfo{Name: pkg, Kind: "package"}
 		}
 	}
 
