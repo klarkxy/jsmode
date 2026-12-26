@@ -3,6 +3,7 @@ package tui
 import (
 	"bytes"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -187,6 +188,7 @@ func TestReadlineResizeBeforeWideInput(t *testing.T) {
 		history bool
 	}{
 		{"escaped rune", len(prompt) + 8, "\U0010ffff", false},
+		{"clipped rune", 4, "\U0010ffff", false},
 		{"joined cell", len(prompt) + 12, joined, false},
 		{"history", 7, joined, true},
 	} {
@@ -207,12 +209,23 @@ func TestReadlineResizeBeforeWideInput(t *testing.T) {
 					// Resize an empty buffer, then edit to the left of a wide cell.
 					p.resize(4, 24)
 					p.resize(tc.width, 24)
+				case keys.CtrlA:
+					if tc.width <= 7 && !strings.Contains(StripANSI(out.String()), "?") {
+						t.Errorf("missing narrow display fallback: %q", out.String())
+					}
 				case keys.Enter:
 					out.Reset()
 					p.resize(80, 24)
-					if !strings.Contains(StripANSI(out.String()), prompt+prefix) {
-						t.Errorf("widening did not restore the prompt and prefix: %q", out.String())
+					display := joined
+					if tc.input != joined {
+						display = "<10FFFF>"
 					}
+					if !strings.Contains(StripANSI(out.String()), prompt+prefix+display) {
+						t.Errorf("widening did not restore the full line: %q", out.String())
+					}
+					// Submit with the fallback visible. The result must still
+					// contain the original cell, including every joining rune.
+					p.resize(4, 24)
 				}
 				return nil
 			}
@@ -220,6 +233,45 @@ func TestReadlineResizeBeforeWideInput(t *testing.T) {
 				t.Fatalf("got %q, err=%v", got, err)
 			}
 		})
+	}
+}
+
+func TestReadlineResizeClearsOldPrompt(t *testing.T) {
+	const prompt = "user [JS] > "
+	input := strings.Repeat("中", 22)
+	var out bytes.Buffer
+	p := &resizePilot{}
+	p.Width, p.Text = 80, []string{input, keys.CtrlA, keys.Enter}
+	p.OnGetKey = func(pilot *auto.Pilot) error {
+		if pilot.Text[0] == input {
+			return nil
+		}
+		out.Reset()
+		p.resize(5, 24)
+		// ConPTY puts the cursor 13 rows below the prompt at the end
+		// (double-width runes wrap intact) and 2 rows below at Home.
+		want := "\r\x1b[0J>\r\n"
+		if runtime.GOOS == "windows" {
+			up := 13
+			if pilot.Text[0] == keys.Enter {
+				up = 2
+			}
+			want = fmt.Sprintf("\x1b[%dA", up) + want
+		}
+		if !strings.HasPrefix(out.String(), want) {
+			t.Errorf("shrink: want prefix %q, got %q", want, out.String())
+		}
+		out.Reset()
+		p.resize(80, 24)
+		if !strings.HasPrefix(out.String(), "\x1b[1A\r\x1b[0J\r"+prompt) {
+			t.Errorf("widen: expected to replace the single label row: %q", out.String())
+		}
+		return nil
+	}
+	ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+	defer ed.Close()
+	if got, err := ed.ReadLine(t.Context(), prompt); err != nil || got != input {
+		t.Fatalf("got %q, err=%v", got, err)
 	}
 }
 
