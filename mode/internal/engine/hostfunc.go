@@ -343,11 +343,11 @@ func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path valu
 func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNative bool) goja.Value {
 	name := hf.displayName(path)
 	hostError := func(err error) *goja.Object {
-		var hint string
 		if errors.Is(err, ErrInvalidArgument) {
-			hint = r.argumentHint(hf)
+			msg := r.argumentDiagnostic(hf, name, "failed", err)
+			return vm.NewGoError(&argumentFailure{message: msg, cause: err})
 		}
-		return vm.NewGoError(fmt.Errorf("host function %q failed: %w%s", name, err, hint))
+		return vm.NewGoError(fmt.Errorf("host function %q failed: %w", name, err))
 	}
 	fnVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		args, valErr := extractJSArgs(vm, r.objectProto, call.Arguments, r.inputLimits)
@@ -362,7 +362,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		}
 
 		if valErr != nil {
-			jsErr := vm.NewTypeError(fmt.Sprintf("host function %q invalid argument: %s%s", name, argumentMessage(valErr), r.argumentHint(hf)))
+			jsErr := vm.NewTypeError("%s", r.argumentDiagnostic(hf, name, "invalid argument", valErr))
 			if hf.sync {
 				panic(jsErr)
 			}

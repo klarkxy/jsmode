@@ -39,6 +39,36 @@ func argumentMessage(err error) string {
 	return err.Error()
 }
 
+// Goja makes the GoError's value and its exported methods callable from JS.
+// Keep the cause private until mapRejectedReason returns it to the host.
+type argumentFailure struct {
+	message string
+	cause   error
+}
+
+func (e *argumentFailure) Error() string { return e.message }
+
+// Reserve space for Goja's longer error prefix and the complete help call.
+// Redact unquoted fields first so escaping or clipping cannot split a secret.
+func (r *Runtime) argumentDiagnostic(fn *HostFunc, name, action string, err error) string {
+	const budget = 512 - len("TypeError: ")
+	body := argumentMessage(err)
+	if r.redact != nil {
+		name = r.redact(name)
+		body = r.redact(body)
+	}
+	hint := r.argumentHint(fn, name)
+	name, _ = truncateUTF8(strings.ToValidUTF8(name, "\uFFFD"), 96)
+	quoted := strconv.Quote(name)
+	// Escape sequences can expand even a short name beyond its share.
+	if len(quoted) > 128 {
+		quoted = strconv.Quote(trimToUTF8Bytes(name, 24) + "…")
+	}
+	prefix := "host function " + quoted + " " + action + ": "
+	body, _ = truncateUTF8(strings.ToValidUTF8(body, "\uFFFD"), budget-len(prefix)-len(hint))
+	return prefix + body + hint
+}
+
 func (s *jsExtractState) addBytes(n int, path valuePath) error {
 	if s.limits.MaxBytes < 0 {
 		return nil

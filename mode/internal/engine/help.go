@@ -549,16 +549,25 @@ func (r *Runtime) enrichRuntimeError(ev *EvalError) {
 
 // A diagnostic name alone need not identify a public export. Only link to a
 // catalog entry when it is the same callable, including calls via a facade.
-func (r *Runtime) argumentHint(fn *HostFunc) string {
-	name := fn.Name()
+func (r *Runtime) argumentHint(fn *HostFunc, name string) string {
+	const fallback = " (hint: pass the called function to help() to inspect its arguments)"
 	module, member, ok := strings.Cut(name, ".")
-	if ok && len(name) <= 64 && r.modLoader.visibleFunction(module, member) == fn {
-		id := jsStringLiteral("function:" + module + ":" + member)
-		if len(id) <= maxHintBytes-64 {
-			return " (hint: check arguments with help(" + id + "))"
+	if !ok || name != fn.Name() || len(name) > 64 || r.modLoader.visibleFunction(module, member) != fn {
+		return fallback
+	}
+	id := "function:" + module + ":" + member
+	quoted := jsStringLiteral(id)
+	if len(quoted) > 192 || (r.redact != nil && r.redact(quoted) != quoted) {
+		return fallback
+	}
+	// A callable export can be missing from a partial catalog. Use the same
+	// bounded view as help(id), including the budget spent by other modules.
+	for _, c := range r.modLoader.capabilities() {
+		if c.ID == id {
+			return " (hint: check arguments with help(" + quoted + "))"
 		}
 	}
-	return " (hint: pass the called function to help() to inspect its arguments)"
+	return fallback
 }
 
 func (r *Runtime) historyHint() string {

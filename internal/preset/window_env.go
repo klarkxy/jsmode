@@ -207,16 +207,16 @@ func (s *WindowState) EnvSet(key, val string) error {
 
 func (s *WindowState) envSet(ctx context.Context, key, val string) error {
 	if key == "" || strings.ContainsRune(key, '=') || strings.ContainsRune(key, '\x00') {
-		return fmt.Errorf("%w: invalid environment variable name %q", mode.ErrInvalidArgument, key)
+		return fmt.Errorf("%w: invalid environment variable name", mode.ErrInvalidArgument)
 	}
 	if strings.ContainsRune(val, '\x00') {
-		return fmt.Errorf("%w: environment variable value for %q contains NUL byte", mode.ErrInvalidArgument, key)
+		return fmt.Errorf("%w: environment variable value contains NUL byte", mode.ErrInvalidArgument)
 	}
 	if IsSecretEnvVar(key) {
-		return fmt.Errorf("%w: refusing to set reserved secret environment variable %q", mode.ErrInvalidArgument, key)
+		return fmt.Errorf("%w: refusing to set reserved secret environment variable", mode.ErrInvalidArgument)
 	}
 	if s.secrets != nil && !isProtectedInternalEnvVar(key) && s.secrets.MatchesValue(val) {
-		return fmt.Errorf("%w: refusing to store registered secret value in environment variable %q", mode.ErrInvalidArgument, key)
+		return fmt.Errorf("%w: refusing to store registered secret value in environment variable", mode.ErrInvalidArgument)
 	}
 	ck := canonicalEnvKey(key, s.caseFold)
 	s.mu.Lock()

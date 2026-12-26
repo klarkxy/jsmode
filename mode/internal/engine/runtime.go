@@ -1678,6 +1678,9 @@ func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *Eval
 			}
 		}
 	}
+	if failure, ok := ev.Cause.(*argumentFailure); ok {
+		ev.Cause = failure.cause
+	}
 	r.enrichRuntimeError(ev)
 	return ev
 }

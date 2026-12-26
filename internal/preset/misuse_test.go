@@ -10,6 +10,30 @@ import (
 	"github.com/klarkxy/doro/mode"
 )
 
+func TestProcessEnvArgumentDiagnostics(t *testing.T) {
+	const secret = "registered-test-secret"
+	opts := ApplyOptions{WorkDir: t.TempDir(), InitialEnv: []string{}, SecretValues: []string{secret}}
+	for _, tc := range []struct {
+		key, value, reason string
+	}{
+		{"private=" + strings.Repeat("名", 125), "ok", "invalid environment variable name"},
+		{"private" + strings.Repeat("x", 4000), "bad\x00value", "NUL byte"},
+		{"DORO_API_KEY", "ok", "reserved secret"},
+		{"private", secret, "registered secret"},
+	} {
+		res, err := runBootstrappedCodingScript(t, opts, `process.env[inputs.key] = inputs.value`,
+			map[string]any{"key": tc.key, "value": tc.value})
+		if !errors.Is(err, mode.ErrInvalidArgument) || res.Error == nil {
+			t.Fatalf("%s: %v", tc.reason, err)
+		}
+		msg := res.Error.Message
+		if !strings.Contains(msg, tc.reason) || !strings.Contains(msg, "help(") || len(msg) > 512 ||
+			strings.Contains(msg, "private") || strings.Contains(msg, "DORO_API_KEY") || strings.Contains(msg, secret) {
+			t.Errorf("%s: unsafe diagnostic (%d bytes): %.180q", tc.reason, len(msg), msg)
+		}
+	}
+}
+
 func TestFileMisuseRecovery(t *testing.T) {
 	for _, name := range []string{CodingPresetName, ReadOnlyPresetName} {
 		t.Run(name, func(t *testing.T) {
