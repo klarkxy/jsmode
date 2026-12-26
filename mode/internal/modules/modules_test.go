@@ -29,6 +29,40 @@ func TestResolveVirtualPath(t *testing.T) {
 	}
 }
 
+type originTestLoader struct{ SourceLoader }
+
+func (l originTestLoader) LoadSourceWithOrigin(p string) ([]byte, string, error) {
+	source, err := l.Load(p)
+	return source, "local:demo.js", err
+}
+
+func TestResolveOriginOnlyForOptedInFiles(t *testing.T) {
+	load := SourceLoaderFunc(func(p string) ([]byte, error) {
+		if p == "/node_modules/demo.js" {
+			return []byte("exports.ok = true"), nil
+		}
+		return nil, ErrModuleNotFound
+	})
+	check := func(reg Registry, want string) {
+		t.Helper()
+		mod, err := Resolve(reg, "", "", "demo")
+		if err != nil || mod.Origin != want {
+			t.Fatalf("Resolve(demo) = %+v, %v, want origin %q", mod, err, want)
+		}
+	}
+	check(NewStaticRegistry(load), "")
+	reg := NewStaticRegistry(originTestLoader{load})
+	check(reg, "local:demo.js")
+	if err := reg.RegisterSource("/node_modules/demo.js", []byte("exports.memory = true")); err != nil {
+		t.Fatal(err)
+	}
+	check(reg, "")
+	if err := reg.RegisterNative("demo", nil); err != nil {
+		t.Fatal(err)
+	}
+	check(reg, "")
+}
+
 func TestStaticRegistry(t *testing.T) {
 	loader := SourceLoaderFunc(func(p string) ([]byte, error) {
 		if p == "/node_modules/demo/index.js" {

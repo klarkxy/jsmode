@@ -323,8 +323,8 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	var virtualModules []string
-	if hasLocalModules && strings.TrimSpace(cfg.ModulesDir) != "" {
-		virtualModules = ScanDirModuleNames(cfg.ModulesDir)
+	if local, ok := reg.(*mode.StaticRegistry); hasLocalModules && ok {
+		virtualModules = local.ListSourcePackages()
 	}
 
 	ns := strings.TrimSpace(cfg.Namespace)

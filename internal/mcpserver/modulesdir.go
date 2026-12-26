@@ -1,13 +1,18 @@
 package mcpserver
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
+	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -16,25 +21,14 @@ const (
 	maxScannedModuleNames = 64
 )
 
-// ScanDirModuleNames safely discovers top-level virtual module specifiers inside dir
-// (both direct `<dir>/<name>` and `<dir>/node_modules/<name>` layouts, including scoped
-// `@scope/<pkg>` packages). Host OS paths are never returned, and symlinks escaping dir
-// are strictly skipped.
-func ScanDirModuleNames(dir string) []string {
-	dir = strings.TrimSpace(dir)
-	if dir == "" {
+// ListPackages checks the same read rules as Load, including before scanning
+// a scoped package or the optional node_modules directory.
+func (l *dirSourceLoader) ListPackages() []string {
+	realRoot := l.realRoot
+	if st, err := os.Stat(realRoot); err != nil || !os.SameFile(l.rootInfo, st) {
 		return nil
 	}
-	absDir, err := filepath.Abs(dir)
-	if err != nil {
-		return nil
-	}
-	realRoot, err := filepath.EvalSymlinks(absDir)
-	if err != nil {
-		return nil
-	}
-	info, err := os.Stat(realRoot)
-	if err != nil || !info.IsDir() {
+	if _, ok := l.allowedPath(realRoot); !ok {
 		return nil
 	}
 
@@ -65,8 +59,8 @@ func ScanDirModuleNames(dir string) []string {
 				continue
 			}
 			full := filepath.Join(container, name)
-			resolved, err := filepath.EvalSymlinks(full)
-			if err != nil || !isWithinDir(realRoot, resolved) {
+			resolved, ok := l.allowedPath(full)
+			if !ok {
 				continue
 			}
 			st, err := os.Stat(resolved)
@@ -88,17 +82,17 @@ func ScanDirModuleNames(dir string) []string {
 							continue
 						}
 						sFull := filepath.Join(resolved, sname)
-						sRes, err := filepath.EvalSymlinks(sFull)
-						if err != nil || !isWithinDir(realRoot, sRes) {
+						sRes, ok := l.allowedPath(sFull)
+						if !ok {
 							continue
 						}
-						if sst, err := os.Stat(sRes); err == nil && sst.IsDir() && hasModuleEntry(realRoot, sRes) {
+						if sst, err := os.Stat(sRes); err == nil && sst.IsDir() && l.hasModuleEntry(sRes) {
 							add(name + "/" + sname)
 						}
 					}
 					continue
 				}
-				if hasModuleEntry(realRoot, resolved) {
+				if l.hasModuleEntry(resolved) {
 					add(name)
 				}
 				continue
@@ -118,7 +112,7 @@ func ScanDirModuleNames(dir string) []string {
 
 	scanContainer(realRoot, true)
 	nmDir := filepath.Join(realRoot, "node_modules")
-	if nmRes, err := filepath.EvalSymlinks(nmDir); err == nil && isWithinDir(realRoot, nmRes) {
+	if nmRes, ok := l.allowedPath(nmDir); ok {
 		if st, err := os.Stat(nmRes); err == nil && st.IsDir() {
 			scanContainer(nmRes, false)
 		}
@@ -128,11 +122,11 @@ func ScanDirModuleNames(dir string) []string {
 	return names
 }
 
-func hasModuleEntry(realRoot, dir string) bool {
+func (l *dirSourceLoader) hasModuleEntry(dir string) bool {
 	for _, cand := range []string{"package.json", "index.js", "index.cjs", "index.json"} {
 		full := filepath.Join(dir, cand)
-		res, err := filepath.EvalSymlinks(full)
-		if err != nil || !isWithinDir(realRoot, res) {
+		res, ok := l.allowedPath(full)
+		if !ok {
 			continue
 		}
 		if st, err := os.Stat(res); err == nil && st.Mode().IsRegular() {
@@ -144,14 +138,13 @@ func hasModuleEntry(realRoot, dir string) bool {
 
 type dirSourceLoader struct {
 	realRoot string
+	rootInfo os.FileInfo
+	guard    *preset.PathGuard
 }
 
 func (l *dirSourceLoader) Load(virtualPath string) ([]byte, error) {
-	return loadVirtualFileFromDir(l.realRoot, virtualPath)
-}
-
-func (l *dirSourceLoader) ListPackages() []string {
-	return ScanDirModuleNames(l.realRoot)
+	src, _, err := l.LoadSourceWithOrigin(virtualPath)
+	return src, err
 }
 
 // NewDirSourceLoader validates dir and returns a read-only virtual CommonJS
@@ -159,6 +152,12 @@ func (l *dirSourceLoader) ListPackages() []string {
 // paths are never exposed in virtual IDs or errors, and symlinks escaping dir
 // are strictly rejected.
 func NewDirSourceLoader(dir string) (mode.SourceLoader, error) {
+	return NewGuardedDirSourceLoader(dir, preset.PathGuardConfig{})
+}
+
+// NewGuardedDirSourceLoader treats the explicitly mounted directory as its
+// own read boundary, independently of the current window's mutable cwd.
+func NewGuardedDirSourceLoader(dir string, cfg preset.PathGuardConfig) (mode.SourceLoader, error) {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
 		return nil, fmt.Errorf("modules-dir path is empty")
@@ -180,7 +179,11 @@ func NewDirSourceLoader(dir string) (mode.SourceLoader, error) {
 		return nil, fmt.Errorf("evaluate modules-dir symlinks: %w", err)
 	}
 
-	return &dirSourceLoader{realRoot: realRoot}, nil
+	guard, err := preset.NewPathGuard([]string{realRoot}, true, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &dirSourceLoader{realRoot: realRoot, rootInfo: info, guard: guard}, nil
 }
 
 // NewDirModuleRegistry mounts a host local directory as a read-only virtual
@@ -195,69 +198,100 @@ func NewDirModuleRegistry(dir string) (*mode.StaticRegistry, error) {
 	return mode.NewStaticRegistry(loader), nil
 }
 
-func loadVirtualFileFromDir(realRoot, virtualPath string) ([]byte, error) {
+// LoadSourceWithOrigin distinguishes the two layouts even when they share a
+// virtual ID. Pin the resolved path too, so retargeting an in-tree link is a
+// source change, while an editor replacing the file at the same path is fine.
+func (l *dirSourceLoader) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
 	rel := strings.TrimPrefix(virtualPath, "/")
-	if rel == "" || strings.ContainsRune(rel, '\x00') || strings.Contains(rel, `\`) {
-		return nil, fmt.Errorf("%w: %q", mode.ErrInvalidSpecifier, virtualPath)
+	if !fs.ValidPath(rel) || !filepath.IsLocal(rel) || strings.ContainsAny(rel, "\\:\x00") {
+		return nil, "", fmt.Errorf("%w: %q", mode.ErrInvalidSpecifier, virtualPath)
 	}
-
-	// Support both <modules-dir>/node_modules/<pkg>/... and direct <modules-dir>/<pkg>/... layouts.
-	candidates := []string{
-		filepath.Join(realRoot, filepath.FromSlash(rel)),
-	}
+	candidates := []string{rel}
 	if trimmed, ok := strings.CutPrefix(rel, "node_modules/"); ok && trimmed != "" {
-		candidates = append(candidates, filepath.Join(realRoot, filepath.FromSlash(trimmed)))
+		candidates = append(candidates, trimmed)
 	}
-
-	for _, cand := range candidates {
-		if !isWithinDir(realRoot, cand) {
-			return nil, fmt.Errorf("%w: path %q escapes configured modules directory", mode.ErrInvalidSpecifier, virtualPath)
+	for _, name := range candidates {
+		cand := filepath.Join(l.realRoot, filepath.FromSlash(name))
+		if !isWithinDir(l.realRoot, cand) {
+			return nil, "", fmt.Errorf("%w: %q", mode.ErrInvalidSpecifier, virtualPath)
 		}
-
-		// Check Lstat first to detect broken or escaping symlinks before returning not-found.
-		linfo, err := os.Lstat(cand)
-		if err != nil {
-			if os.IsNotExist(err) {
+		// A regular file may be probed as a package directory first.
+		if _, err := os.Lstat(cand); err != nil {
+			if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
 				continue
 			}
-			return nil, mode.ErrModuleNotFound
+			return nil, "", deniedModuleRead(virtualPath)
 		}
-
-		resolved, err := filepath.EvalSymlinks(cand)
-		if err != nil {
-			if linfo.Mode()&os.ModeSymlink != 0 {
-				return nil, fmt.Errorf("%w: unresolvable symlink at %q", mode.ErrInvalidSpecifier, virtualPath)
-			}
+		resolved, ok := l.allowedPath(cand)
+		if !ok {
+			return nil, "", deniedModuleRead(virtualPath)
+		}
+		target, err := filepath.Rel(l.realRoot, resolved)
+		if err != nil || !filepath.IsLocal(target) {
+			return nil, "", deniedModuleRead(virtualPath)
+		}
+		src, err := l.readFile(target, virtualPath)
+		if errors.Is(err, mode.ErrModuleNotFound) {
 			continue
 		}
-		if !isWithinDir(realRoot, resolved) {
-			return nil, fmt.Errorf("%w: symlink at %q escapes configured modules directory", mode.ErrInvalidSpecifier, virtualPath)
-		}
-
-		info, err := os.Stat(resolved)
-		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		if info.Size() > int64(maxModuleFileBytes) {
-			return nil, fmt.Errorf("%w: module file %q exceeds maximum allowed file size", mode.ErrModuleLimitExceeded, virtualPath)
-		}
-
-		f, err := os.Open(resolved)
 		if err != nil {
-			return nil, mode.ErrModuleNotFound
+			return nil, "", err
 		}
-		data, readErr := io.ReadAll(io.LimitReader(f, int64(maxModuleFileBytes)+1))
-		_ = f.Close()
-		if readErr != nil {
-			return nil, mode.ErrModuleNotFound
-		}
-		if len(data) > maxModuleFileBytes {
-			return nil, fmt.Errorf("%w: module file %q exceeds maximum allowed file size", mode.ErrModuleLimitExceeded, virtualPath)
-		}
-		return data, nil
+		return src, name + "\x00" + filepath.ToSlash(target), nil
 	}
+	return nil, "", mode.ErrModuleNotFound
+}
 
-	return nil, mode.ErrModuleNotFound
+func (l *dirSourceLoader) allowedPath(candidate string) (string, bool) {
+	resolved, display, hops, err := l.guard.ResolvePathWithHopsCtx(context.Background(), candidate, true)
+	if err != nil || !isWithinDir(l.realRoot, resolved) {
+		return "", false
+	}
+	err = l.guard.CheckOperationWithHops(preset.PathOpRead, candidate, resolved, display, hops)
+	return resolved, err == nil
+}
+
+// Never propagate OS errors or guard configuration (including absolute paths)
+// to the VM. A denied read is terminal, not a reason to try the other layout.
+func deniedModuleRead(virtualPath string) error {
+	return fmt.Errorf("%w: access denied reading module %q", mode.ErrInvalidSpecifier, virtualPath)
+}
+
+func (l *dirSourceLoader) readFile(target, virtualPath string) ([]byte, error) {
+	root, err := os.OpenRoot(l.realRoot)
+	if err != nil {
+		return nil, deniedModuleRead(virtualPath)
+	}
+	defer root.Close()
+	if st, err := root.Stat("."); err != nil || !os.SameFile(l.rootInfo, st) {
+		return nil, deniedModuleRead(virtualPath)
+	}
+	info, err := root.Stat(target)
+	if err != nil {
+		return nil, deniedModuleRead(virtualPath)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, mode.ErrModuleNotFound
+	}
+	if info.Size() > int64(maxModuleFileBytes) {
+		return nil, fmt.Errorf("%w: module file %q exceeds maximum allowed file size", mode.ErrModuleLimitExceeded, virtualPath)
+	}
+	f, err := root.Open(target)
+	if err != nil {
+		return nil, deniedModuleRead(virtualPath)
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err != nil || !os.SameFile(info, st) {
+		return nil, deniedModuleRead(virtualPath)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, int64(maxModuleFileBytes)+1))
+	if err != nil {
+		return nil, deniedModuleRead(virtualPath)
+	}
+	if len(data) > maxModuleFileBytes {
+		return nil, fmt.Errorf("%w: module file %q exceeds maximum allowed file size", mode.ErrModuleLimitExceeded, virtualPath)
+	}
+	return data, nil
 }
 
 func isWithinDir(root, candidate string) bool {

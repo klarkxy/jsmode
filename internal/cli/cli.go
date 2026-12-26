@@ -1312,7 +1312,7 @@ func (a *App) buildModulesWithApplyHook(ctx context.Context, common CommonFlags,
 
 	var loader mode.SourceLoader
 	if strings.TrimSpace(common.ModulesDir) != "" {
-		loader, err = mcpserver.NewDirSourceLoader(common.ModulesDir)
+		loader, err = mcpserver.NewGuardedDirSourceLoader(common.ModulesDir, common.Guardrails)
 		if err != nil {
 			return nil, err
 		}

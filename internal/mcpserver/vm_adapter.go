@@ -37,6 +37,10 @@ func (r *vmOverlayRegistry) LookupNative(name string) (*mode.NativeModule, bool)
 	return nil, false
 }
 
+func (r *vmOverlayRegistry) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
+	return mode.LoadSourceWithOrigin(r.base, virtualPath)
+}
+
 func (r *vmOverlayRegistry) LoadSource(virtualPath string) ([]byte, error) {
 	if r.base != nil {
 		return r.base.LoadSource(virtualPath)

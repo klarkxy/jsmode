@@ -309,15 +309,6 @@ func (a *App) runACP(args []string) int {
 	systemPrompt := a.buildAgentSystemPromptWithConfig(eff, resolvedSystemPrompt, "")
 	bootstrapScripts := a.presetRegistry().BootstrapScripts(eff.Presets)
 
-	var loader mode.SourceLoader
-	if strings.TrimSpace(common.ModulesDir) != "" {
-		loader, err = mcpserver.NewDirSourceLoader(common.ModulesDir)
-		if err != nil {
-			fmt.Fprintf(a.stderr(), "acp: %v\n", err)
-			return 1
-		}
-	}
-
 	// Build per-session mode.Options so NewSession.Cwd takes effect on presets
 	// when --workdir / user workdirs were not explicitly pinned, preserving
 	// ConfineWorkDir, guardrails, explicit config/archive protections, SecretValues,
@@ -369,6 +360,15 @@ func (a *App) runACP(args []string) int {
 			}
 			if len(sessProtected) > 0 {
 				sessCommon.Guardrails.ProtectedPaths = appendUniqueStrings(sessCommon.Guardrails.ProtectedPaths, sessProtected...)
+			}
+
+			var loader mode.SourceLoader
+			if strings.TrimSpace(sessCommon.ModulesDir) != "" {
+				var err error
+				loader, err = mcpserver.NewGuardedDirSourceLoader(sessCommon.ModulesDir, sessCommon.Guardrails)
+				if err != nil {
+					return mode.Options{}, nil, err
+				}
 			}
 
 			perSessRes, buildErr := a.presetRegistry().Build(buildCtx, pinnedPresets, a.applyOptionsForFlags(sessCommon, baseSecrets), loader)
