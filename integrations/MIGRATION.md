@@ -9,7 +9,8 @@ A Skill rename requires no changes to stored sessions.
 
 1. Locate **all** active Skill roots and plugins, including project overrides.
    Before upgrading, back up the **entire** installed Skill directory or plugin
-   bundle, including unmodified files, plus global and project rules. Keep the
+   bundle, including unmodified files, plus global and project rules and the
+   host's MCP registrations (including launch arguments and overrides). Keep the
    backup outside all discovery roots. Keep one provider for
    this workspace, either the standalone Skill or the plugin.
 2. **Standalone** — rename the installed `doro-code-mode/` directory to
@@ -25,7 +26,9 @@ A Skill rename requires no changes to stored sessions.
 4. In global and project `AGENTS.md` files, nested rules and any explicit
    Skill lists, change only the old references. Update `doro Code Mode` to
    `doro mode`, `$doro-code-mode` to `$doro-mode` and paths ending in
-   `doro-code-mode/SKILL.md` to `doro-mode/SKILL.md`. Keep unrelated rules,
+   `doro-code-mode/SKILL.md` to the **actual path** of the retained provider.
+   When switching providers, update the entire path, including the discovery
+   root and the plugin's `skills/` prefix. Keep unrelated rules,
    permissions and general `code-mode` keywords. Review the diff against
    your backup before reloading the host.
 
@@ -47,8 +50,9 @@ Both receipts should be `completed` with the same `session_id` and
 `vm_generation`. Expect `has_result: false`, then `has_result: true` and
 `result: 43`. An archive notice means the code did not run. Use a fresh name
 for this check. If discovery fails, move the new installation outside all
-discovery roots, restore the complete backup at its original path, revert
-just the changed references and reload the host.
+discovery roots, restore the complete backup at its original path and restore
+any changed host MCP registrations and references. Reload the host and
+verify the previous tool and Skill are discoverable again.
 
 ## Host comparison for [#151](https://github.com/klarkxy/doro/issues/151)
 
