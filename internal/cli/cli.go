@@ -247,6 +247,9 @@ func (a *App) Run(args []string) int {
 		a.printUsage(a.stdout())
 		return 0
 
+	case "doctor":
+		return a.runDoctor(args[1:])
+
 	case "smoke":
 		if err := runSmoke(a.stdout()); err != nil {
 			fmt.Fprintf(a.stderr(), "smoke failed: %v\n", err)
@@ -287,6 +290,7 @@ func (a *App) printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  doro repl [flags]                       Interactive persistent JS window without Agent (alias for pure JS window)")
 	fmt.Fprintln(w, "  doro mcp [flags]                        Start the MCP stdio server exposing run_code (no model)")
 	fmt.Fprintln(w, "  doro acp [flags]                        Start the ACP stdio server for editors/hosts (requires model config)")
+	fmt.Fprintln(w, "  doro doctor [flags]                     Check local settings, JS and MCP offline (see doctor --help)")
 	fmt.Fprintln(w, "  doro smoke                              Run the offline two-turn README example")
 	fmt.Fprintln(w, "  doro version                            Print version and build metadata")
 	fmt.Fprintln(w, "")
