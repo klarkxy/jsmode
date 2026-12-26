@@ -14,7 +14,7 @@ func doctorDirectoryAccess(path string, want doctorAccess) bool {
 	case doctorCreateDirectory:
 		access |= windows.FILE_APPEND_DATA // FILE_ADD_SUBDIRECTORY on directories
 	case doctorCreateFile:
-		access |= windows.FILE_WRITE_DATA // FILE_ADD_FILE on directories
+		access |= windows.FILE_WRITE_DATA | windows.FILE_LIST_DIRECTORY
 	}
 	const share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
 	h, err := windows.CreateFile(name, access, share, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)

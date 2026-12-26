@@ -15,6 +15,26 @@ import (
 	"github.com/klarkxy/doro/mode"
 )
 
+func TestDoctorExplicitConfigWithoutKey(t *testing.T) {
+	for _, fromEnv := range []bool{false, true} {
+		app, out, _ := doctorFixture(t)
+		path := filepath.Join(app.WorkDir, "test-config.json")
+		if err := os.WriteFile(path, []byte(`{"model":"test"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"doctor", "--no-archive", "--archive-dir", "  ", "--mcp-config", "  "}
+		if fromEnv {
+			app.Getenv = mapEnv(map[string]string{EnvConfigFile: path, "HOME": app.WorkDir, "USERPROFILE": app.WorkDir})
+		} else {
+			args = append(args, "--config", path)
+		}
+		if code := app.Run(args); code != 1 {
+			t.Fatalf("env=%t got %d %s", fromEnv, code, out)
+		}
+		requireDoctorOutput(t, out.String(), "FAIL  model", "PASS  mcp config", "SKIP  storage")
+	}
+}
+
 type doctorBrokenOutput struct {
 	calls int
 	short bool

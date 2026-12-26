@@ -57,6 +57,10 @@ func TestDoctorScopePermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkDoctorStorage(t, root, 0) // only traversal needed above existing scope
+	if err := os.Chmod(scope, 0300); err != nil {
+		t.Fatal(err)
+	}
+	checkDoctorStorage(t, root, 1) // cannot look up existing sessions
 	if err := os.Chmod(scope, 0500); err != nil {
 		t.Fatal(err)
 	}

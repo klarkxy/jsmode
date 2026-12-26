@@ -79,7 +79,7 @@ func (a *App) runDoctor(args []string) int {
 		fs.PrintDefaults()
 		return r.finish(a.stderr())
 	}
-	if err != nil || fs.NArg() != 0 || (pool.NoArchive && pool.ArchiveDir != "") {
+	if err != nil || fs.NArg() != 0 || (pool.NoArchive && strings.TrimSpace(pool.ArchiveDir) != "") {
 		fmt.Fprintln(a.stderr(), "doctor: invalid arguments. See doro doctor --help.")
 		return 2
 	}
@@ -122,6 +122,8 @@ func (a *App) doctorModel(r *doctorReport, common CommonFlags) {
 	r.pass("config", "User and workspace configuration parsed.")
 	r.workdirs("workdir", common.EffectiveWorkDirs(a.workDir()))
 	switch {
+	case errors.Is(err, ErrModelConfigMissing) && (strings.TrimSpace(common.ConfigPath) != "" || strings.TrimSpace(a.getenv(EnvConfigFile)) != ""):
+		r.fail("model", "Explicit model configuration requires an API key. Check user configuration or provider environment settings.")
 	case errors.Is(err, ErrModelConfigMissing):
 		r.skip("model", "No model configured. A pure JS window is supported.")
 	case model.ToLLMConfig().Validate() != nil:
@@ -132,7 +134,7 @@ func (a *App) doctorModel(r *doctorReport, common CommonFlags) {
 }
 
 func (a *App) doctorMCPConfig(r *doctorReport, common CommonFlags, pool MCPPoolFlags, visited map[string]bool) {
-	if pool.ConfigPath != "" {
+	if strings.TrimSpace(pool.ConfigPath) != "" {
 		cfg, err := LoadMCPConfigFileForWorkDirs(pool.ConfigPath, common.EffectiveWorkDirs(a.workDir()))
 		if err != nil {
 			r.fail("mcp config", "Check --mcp-config readability, JSON fields and conflicting settings.")
