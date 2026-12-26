@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -83,6 +84,11 @@ func newWindow(t *testing.T, reg *mode.StaticRegistry) *mode.Session {
 
 func (f files) workspace(t *testing.T) (string, *mode.Session) {
 	t.Helper()
+	// Avoid matching a developer's model variables against synthetic data.
+	// These changes apply to this test process only and are restored by Go.
+	for _, key := range preset.DefaultSecretEnvVars {
+		t.Setenv(key, "")
+	}
 	root := t.TempDir()
 	f.write(t, root)
 	t.Cleanup(func() { f.verify(t, root) })
@@ -171,6 +177,9 @@ func TestExportFixtures(t *testing.T) {
 	}
 	if !filepath.IsAbs(*exportDir) {
 		t.Fatal("use an absolute path to a new directory")
+	}
+	if slices.Contains(strings.Split(filepath.ToSlash(*exportDir), "/"), "..") {
+		t.Fatal("parent references are not allowed in the export path")
 	}
 	check(t, os.Mkdir(*exportDir, 0700))
 	for name, makeFiles := range map[string]func() files{"logs": logs, "inventory": inventory, "src": sources} {
