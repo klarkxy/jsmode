@@ -134,6 +134,7 @@ type EffectiveMCPServer struct {
 
 // EffectiveConfig is the queryable, secret-free effective configuration for any mode.
 type EffectiveConfig struct {
+	taskIndex         string               // derived from the runtime registry, omitted from --show-config
 	Mode              Mode                 `json:"mode"`
 	Presets           []string             `json:"presets"`
 	PresetDetails     []preset.Info        `json:"preset_details"`

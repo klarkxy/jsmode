@@ -295,6 +295,7 @@ func (a *App) runACP(args []string) int {
 	defer buildRes.Close()
 
 	eff := a.assembleEffectiveConfig(ModeAgent, common, resolvedPresets, buildRes.Modules)
+	eff.taskIndex = preset.CapabilitySummary(buildRes.Registry)
 	eff.Mode = modeACP
 	if dynamicSessionWD {
 		// Each ACP session/new chooses its own cwd; keep WorkDir unset in prompt
