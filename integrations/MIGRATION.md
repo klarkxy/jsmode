@@ -8,7 +8,9 @@ A Skill rename requires no changes to stored sessions.
 ## Upgrade one installation
 
 1. Locate **all** active Skill roots and plugins, including project overrides.
-   Back up custom files and rules outside those roots. Keep one provider for
+   Before upgrading, back up the **entire** installed Skill directory or plugin
+   bundle, including unmodified files, plus global and project rules. Keep the
+   backup outside all discovery roots. Keep one provider for
    this workspace, either the standalone Skill or the plugin.
 2. **Standalone** — rename the installed `doro-code-mode/` directory to
    `doro-mode/` in the same root, for example `~/.agents/skills/doro-mode/`.
@@ -44,8 +46,9 @@ named window (pick another name if already in use).
 Both receipts should be `completed` with the same `session_id` and
 `vm_generation`. Expect `has_result: false`, then `has_result: true` and
 `result: 43`. An archive notice means the code did not run. Use a fresh name
-for this check. If discovery fails, restore the backup as the sole provider
-and revert just the changed references.
+for this check. If discovery fails, move the new installation outside all
+discovery roots, restore the complete backup at its original path, revert
+just the changed references and reload the host.
 
 ## Host comparison for [#151](https://github.com/klarkxy/doro/issues/151)
 
