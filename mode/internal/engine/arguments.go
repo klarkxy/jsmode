@@ -6,6 +6,7 @@ import (
 	"math"
 	"reflect"
 	"strconv"
+	"strings"
 
 	"github.com/dop251/goja"
 )
@@ -26,6 +27,91 @@ func (s *jsExtractState) fail(cause error, path valuePath, msg string) error {
 		Path:     string(path),
 		Message:  msg,
 	}
+}
+
+// Keep the full path on InputError for the host. Object keys in JS arguments
+// may themselves be private paths or credentials, so only show indices in JS.
+func argumentMessage(err error) string {
+	if detail, ok := err.(*InputError); ok && detail.Path != "" {
+		indices, _, _ := strings.Cut(detail.Path, ".")
+		return trimToUTF8Bytes(indices, 64) + ": " + detail.Message
+	}
+	return err.Error()
+}
+
+// Goja makes the GoError's value and its exported methods callable from JS.
+// Only restore the cause on the Go side, never via a JS-visible Unwrap.
+type argumentFailure struct {
+	message string
+	cause   error
+}
+
+func (e *argumentFailure) Error() string { return e.message }
+
+func hostArgumentCause(err error) error {
+	switch e := err.(type) {
+	case *argumentFailure:
+		return e.cause
+	case *goja.Exception:
+		if failure, ok := e.Unwrap().(*argumentFailure); ok {
+			return errors.Join(e, failure.cause)
+		}
+	}
+	return err
+}
+
+const maxArgumentBytes = 512
+
+// BoundArgumentDiagnostic applies the budget after whole-message redaction.
+// Never splice unredacted text back in, even when the hint itself expanded.
+func BoundArgumentDiagnostic(original, redacted string) string {
+	if !(strings.HasPrefix(original, "TypeError: host function ") || strings.HasPrefix(original, "GoError: host function ")) ||
+		!strings.Contains(original, " (hint: ") {
+		return redacted
+	}
+	redacted = strings.ToValidUTF8(redacted, "\uFFFD")
+	if len(redacted) <= maxArgumentBytes {
+		return redacted
+	}
+	const label = " (hint: "
+	body, hint := redacted, ""
+	if i := strings.LastIndex(redacted, label); i >= 0 {
+		body, hint = redacted[:i], redacted[i:]
+	}
+	if hint == "" || len(hint) > maxHintBytes {
+		// A replacement can consume the whole hint budget before the call.
+		hint = ""
+		if i := strings.LastIndex(redacted, " help("); i >= 0 {
+			call := redacted[i+1:]
+			if strings.HasPrefix(call, "help()") {
+				hint = " (help())"
+			} else if len(call) <= maxHintBytes {
+				hint = " (" + call
+			}
+		}
+	}
+	return trimToUTF8Bytes(body, maxArgumentBytes-len(hint)-len("…")) + "…" + hint
+}
+
+// Reserve space for Goja's longer error prefix and the complete help call.
+// Redact unquoted fields first so escaping or clipping cannot split a secret.
+func (r *Runtime) argumentDiagnostic(fn *HostFunc, name, action string, err error, native bool) string {
+	const budget = maxArgumentBytes - len("TypeError: ")
+	body := argumentMessage(err)
+	if r.redact != nil {
+		name = r.redact(name)
+		body = r.redact(body)
+	}
+	hint := r.argumentHint(fn, name, native)
+	name, _ = truncateUTF8(strings.ToValidUTF8(name, "\uFFFD"), 96)
+	quoted := strconv.Quote(name)
+	// Escape sequences can expand even a short name beyond its share.
+	if len(quoted) > 128 {
+		quoted = strconv.Quote(trimToUTF8Bytes(name, 24) + "…")
+	}
+	prefix := "host function " + quoted + " " + action + ": "
+	body, _ = truncateUTF8(strings.ToValidUTF8(body, "\uFFFD"), budget-len(prefix)-len(hint))
+	return prefix + body + hint
 }
 
 func (s *jsExtractState) addBytes(n int, path valuePath) error {
@@ -57,7 +143,7 @@ func (s *jsExtractState) checkDepth(depth int, path valuePath) error {
 	return nil
 }
 
-func extractJSArgs(objectProto *goja.Object, rawArgs []goja.Value, limits InputLimits) ([]any, error) {
+func extractJSArgs(vm *goja.Runtime, objectProto *goja.Object, rawArgs []goja.Value, limits InputLimits) (out []any, err error) {
 	if len(rawArgs) == 0 {
 		return []any{}, nil
 	}
@@ -67,14 +153,35 @@ func extractJSArgs(objectProto *goja.Object, rawArgs []goja.Value, limits InputL
 		visiting:    make(map[*goja.Object]struct{}),
 	}
 	root := rootValuePath("arg")
-	out := make([]any, len(rawArgs))
-	for i, arg := range rawArgs {
-		path := root.index(i)
-		v, err := st.extract(arg, 0, path)
-		if err != nil {
-			return nil, err
+	out = make([]any, len(rawArgs))
+	// Let goja unwind a throwing getter or Proxy trap before constructing
+	// the TypeError. A bare Go recover can leave the VM in the getter's frame.
+	var path valuePath
+	// Try restores the caller's frame but re-panics on stack overflow. If
+	// this escapes an await continuation, the turn can lose its settlement.
+	// Leave interrupts and other panics to the normal runtime handling.
+	defer func() {
+		if rec := recover(); rec != nil {
+			if _, ok := rec.(*goja.StackOverflowError); !ok {
+				panic(rec)
+			}
+			out = nil
+			err = st.fail(ErrUnsupportedType, path, "stack overflow reading argument property; pass plain JSON data")
 		}
-		out[i] = v
+	}()
+	if ex := vm.Try(func() {
+		for i, arg := range rawArgs {
+			path = root.index(i)
+			out[i], err = st.extract(arg, 0, path)
+			if err != nil {
+				return
+			}
+		}
+	}); ex != nil {
+		return nil, st.fail(ErrUnsupportedType, path, "failed reading argument property; pass plain JSON data")
+	}
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -188,6 +295,12 @@ func (s *jsExtractState) extractObject(obj *goja.Object, depth int, path valuePa
 		return nil, s.fail(ErrUnsupportedType, path, "functions cannot be passed as arguments to host functions")
 	}
 
+	// A real Promise cannot cross the JSON boundary. Avoid consulting user
+	// properties (including constructor and then) or guessing from its name.
+	if obj.ExportType() == reflect.TypeFor[*goja.Promise]() {
+		return nil, s.fail(ErrUnsupportedType, path, "Promise is not a JSON argument. Use await on the existing Promise first, or await Promise.all(...) for a list")
+	}
+
 	cls := obj.ClassName()
 	switch cls {
 	case "Array":
@@ -203,11 +316,7 @@ func (s *jsExtractState) extractObject(obj *goja.Object, depth int, path valuePa
 		s.visiting[obj] = struct{}{}
 		defer delete(s.visiting, obj)
 
-		lenVal, err := safeGetPropErr(obj, "length")
-		if err != nil {
-			return nil, s.fail(ErrUnsupportedType, path, fmt.Sprintf("failed reading array length: %v", err))
-		}
-		rawLen := lenVal.ToInteger()
+		rawLen := obj.Get("length").ToInteger()
 		if rawLen < 0 || (s.limits.MaxBytes > 0 && rawLen > int64(s.limits.MaxBytes)) {
 			return nil, s.fail(
 				ErrInputSizeExceeded,
@@ -224,10 +333,7 @@ func (s *jsExtractState) extractObject(obj *goja.Object, depth int, path valuePa
 					return nil, err
 				}
 			}
-			elemVal, err := safeGetPropErr(obj, strconv.Itoa(i))
-			if err != nil {
-				return nil, s.fail(ErrUnsupportedType, childPath, fmt.Sprintf("failed reading array element: %v", err))
-			}
+			elemVal := obj.Get(strconv.Itoa(i))
 			elem, err := s.extract(elemVal, depth+1, childPath)
 			if err != nil {
 				return nil, err
@@ -241,7 +347,7 @@ func (s *jsExtractState) extractObject(obj *goja.Object, depth int, path valuePa
 			return nil, s.fail(
 				ErrUnsupportedType,
 				path,
-				fmt.Sprintf("unsupported non-plain JS object (%s); pass plain JSON objects, arrays, or primitives", describeJSObject(obj)),
+				"unsupported non-plain JS object; pass plain JSON objects, arrays, or primitives",
 			)
 		}
 		if err := s.checkDepth(depth+1, path); err != nil {
@@ -256,10 +362,7 @@ func (s *jsExtractState) extractObject(obj *goja.Object, depth int, path valuePa
 		s.visiting[obj] = struct{}{}
 		defer delete(s.visiting, obj)
 
-		keys, err := safeObjectKeys(obj)
-		if err != nil {
-			return nil, s.fail(ErrUnsupportedType, path, fmt.Sprintf("failed enumerating object keys: %v", err))
-		}
+		keys := obj.Keys()
 		res := make(map[string]any, len(keys))
 		for i, k := range keys {
 			sep := 1
@@ -270,10 +373,7 @@ func (s *jsExtractState) extractObject(obj *goja.Object, depth int, path valuePa
 			if err := s.addBytes(len(k)+2+sep, childPath); err != nil {
 				return nil, err
 			}
-			propVal, err := safeGetPropErr(obj, k)
-			if err != nil {
-				return nil, s.fail(ErrUnsupportedType, childPath, fmt.Sprintf("failed reading property %q: %v", k, err))
-			}
+			propVal := obj.Get(k)
 			extracted, err := s.extract(propVal, depth+1, childPath)
 			if err != nil {
 				return nil, err

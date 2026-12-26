@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/dop251/goja"
@@ -341,8 +342,15 @@ func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path valu
 
 func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNative bool) goja.Value {
 	name := hf.displayName(path)
+	hostError := func(err error) *goja.Object {
+		if errors.Is(err, ErrInvalidArgument) {
+			msg := r.argumentDiagnostic(hf, name, "failed", err, isNative)
+			return vm.NewGoError(&argumentFailure{message: msg, cause: err})
+		}
+		return vm.NewGoError(fmt.Errorf("host function %q failed: %w", name, err))
+	}
 	fnVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		args, valErr := extractJSArgs(r.objectProto, call.Arguments, r.inputLimits)
+		args, valErr := extractJSArgs(vm, r.objectProto, call.Arguments, r.inputLimits)
 		if !r.loop.IsBackgroundExecution() {
 			if scope := r.getScope(r.loop.CurrentExecScope()); scope != nil && scope.exitRequested.Load() {
 				r.loop.SelfInterrupt(scope.scopeID, exitInterrupt{code: int(scope.exitCode.Load())})
@@ -354,7 +362,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		}
 
 		if valErr != nil {
-			jsErr := newJSArgError(vm, name, valErr)
+			jsErr := vm.NewTypeError("%s", r.argumentDiagnostic(hf, name, "invalid argument", valErr, isNative))
 			if hf.sync {
 				panic(jsErr)
 			}
@@ -370,15 +378,15 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 
 			res, err := invokeHostHandler(callCtx, hf, args)
 			if err != nil {
-				panic(newJSHostError(vm, name, err))
+				panic(hostError(err))
 			}
 			retNode, warning, retErr := prepareHostResult(res, r.inputLimits, name)
 			if retErr != nil {
-				panic(newJSHostError(vm, name, retErr))
+				panic(hostError(retErr))
 			}
 			v, err := r.deliverHostResult(vm, ownerScope, retNode, warning)
 			if err != nil {
-				panic(newJSHostError(vm, name, err))
+				panic(hostError(err))
 			}
 			return v
 		}
@@ -392,7 +400,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			captured, err := decorateHostContext(callCtx, hf.captureContext)
 			if err != nil {
 				cleanup()
-				_ = reject(newJSHostError(vm, name, err))
+				_ = reject(hostError(err))
 				return vm.ToValue(promise)
 			}
 			callCtx = captured
@@ -423,7 +431,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			res, err := invokeHostHandler(callCtx, hf, args)
 			if err != nil {
 				scheduleSettle(func(vm *goja.Runtime) {
-					_ = reject(newJSHostError(vm, name, err))
+					_ = reject(hostError(err))
 				})
 				return
 			}
@@ -431,7 +439,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			retNode, warning, retErr := prepareHostResult(res, r.inputLimits, name)
 			if retErr != nil {
 				scheduleSettle(func(vm *goja.Runtime) {
-					_ = reject(newJSHostError(vm, name, retErr))
+					_ = reject(hostError(retErr))
 				})
 				return
 			}
@@ -439,7 +447,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			scheduleSettle(func(vm *goja.Runtime) {
 				value, err := r.deliverHostResult(vm, ownerScope, retNode, warning)
 				if err != nil {
-					_ = reject(newJSHostError(vm, name, err))
+					_ = reject(hostError(err))
 					return
 				}
 				_ = resolve(value)
@@ -484,12 +492,4 @@ func invokeHostHandler(ctx context.Context, hf *HostFunc, args []any) (res any, 
 		}
 	}()
 	return hf.handler(ctx, args)
-}
-
-func newJSArgError(vm *goja.Runtime, fnName string, err error) *goja.Object {
-	return vm.NewTypeError(fmt.Sprintf("host function %q invalid argument: %s", fnName, err.Error()))
-}
-
-func newJSHostError(vm *goja.Runtime, fnName string, err error) *goja.Object {
-	return vm.NewGoError(fmt.Errorf("host function %q failed: %w", fnName, err))
 }

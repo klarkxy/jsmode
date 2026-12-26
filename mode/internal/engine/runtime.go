@@ -208,6 +208,7 @@ type Runtime struct {
 	listSlotsFn      goja.Callable
 	restoreSlotFn    goja.Callable
 	recordResultFn   goja.Callable
+	lastResultRef    string // loop-only, survives deletion of the latest _n
 	recordErrorFn    goja.Callable
 	listHistoryFn    goja.Callable
 	safeGetOwnDescFn goja.Callable
@@ -1226,6 +1227,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			// Record live untruncated JS value in _ and _<seq> only after committing completion.
 			if !opts.Internal && v != nil && (r.noResSym == nil || !v.SameAs(r.noResSym)) {
 				res.ResultRef = r.recordTurnResultOnLoop(vm, seq, v)
+				r.lastResultRef = res.ResultRef
 			}
 			sendOutcome(outcome{res: res})
 		}
@@ -1641,7 +1643,7 @@ func (r *Runtime) exceptionToEvalError(defaultFile string, ex *goja.Exception) *
 		Message:  safeValueString(ex.Value()),
 		Filename: defaultFile,
 		Stack:    frames,
-		Cause:    ex,
+		Cause:    hostArgumentCause(ex),
 	}
 	for _, f := range frames {
 		if f.Line > 0 {
@@ -1692,6 +1694,7 @@ func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *Eval
 			}
 		}
 	}
+	ev.Cause = hostArgumentCause(ev.Cause)
 	r.enrichRuntimeError(ev)
 	return ev
 }

@@ -1,0 +1,189 @@
+package mode_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/klarkxy/doro/mode"
+	"github.com/klarkxy/doro/mode/internal/engine"
+)
+
+func TestArgumentDiagnosticBudget(t *testing.T) {
+	// The secret crosses both clipping boundaries and changes under quoting.
+	secret := "private\"\\\n%s" + strings.Repeat("界", 180)
+	redact := func(s string) string { return strings.ReplaceAll(s, secret, "***") }
+	cause := errors.New("bad %s " + secret + strings.Repeat("读", 250))
+	handlerErr := fmt.Errorf("%w: %w", mode.ErrInvalidArgument, cause)
+	for _, tc := range []struct {
+		name     string
+		sync     bool
+		validate bool
+	}{
+		{"validator", true, true},
+		{"async validator", false, true},
+		{"handler", true, false},
+		{"async handler", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := mode.HostFuncOptions{Name: "op-" + secret + strings.Repeat("名", 150), Sync: tc.sync}
+			if tc.validate {
+				opts.ValidateArgs = func([]any) error { return cause }
+			}
+			fn := mode.NewHostFunc(opts, func(context.Context, []any) (any, error) {
+				return nil, handlerErr
+			})
+			s, err := mode.New(mode.Options{Redact: redact})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			res, err := s.Submit(t.Context(), mode.Request{Code: "await inputs.fn()", Inputs: map[string]any{"fn": fn}})
+			if !errors.Is(err, mode.ErrRuntime) || res.Error == nil {
+				t.Fatal(err)
+			}
+			if !tc.validate && (!errors.Is(err, mode.ErrInvalidArgument) || !errors.Is(err, cause)) {
+				t.Fatalf("lost handler cause: %v", err)
+			}
+			msg := res.Error.Message
+			if len(msg) > 512 || !utf8.ValidString(msg) || strings.Contains(msg, "private") ||
+				!strings.Contains(msg, "op-***") || !strings.Contains(msg, "bad %s ***读") ||
+				!strings.HasSuffix(msg, "help() to inspect available operations)") {
+				t.Errorf("unsafe or incomplete diagnostic (%d bytes): %q", len(msg), msg)
+			}
+			// Egress redaction cannot repair a secret already split inside the VM.
+			if catalogEval(t, s, `String(_error).includes("private") || String(_error).length > 512 ||
+				typeof _error.value?.Unwrap === "function"`) != false {
+				t.Error("live error was not scrubbed before clipping")
+			}
+		})
+	}
+}
+
+func TestSyncArgumentException(t *testing.T) {
+	cause := &engine.InputError{Category: mode.ErrInvalidArgument, Path: "arg[0].private", Message: "bad input"}
+	fn := mode.NewSyncFunc("check", func(context.Context, []any) (any, error) { return nil, cause })
+	s := catalogSession(t, nil)
+	res, err := s.Submit(t.Context(), mode.Request{Code: `
+		const original = Promise.prototype.then
+		Promise.prototype.then = function() { Promise.prototype.then = original; inputs.fn() }
+		1`, Inputs: map[string]any{"fn": fn}})
+	var detail *engine.InputError
+	if !errors.Is(err, mode.ErrRuntime) || !errors.Is(err, mode.ErrInvalidArgument) ||
+		!errors.As(err, &detail) || detail != cause || res.Error == nil || len(res.Error.Stack) == 0 {
+		t.Fatalf("lost exception, stack or host cause: %+v, %v", res.Error, err)
+	}
+	if catalogEval(t, s, `String(_error).includes("private") || typeof _error.value.Unwrap === "function"`) != false {
+		t.Fatal("host cause exposed to JS")
+	}
+}
+
+func TestArgumentBudgetAfterRedaction(t *testing.T) {
+	redact := strings.NewReplacer("private", "MASK", "MASK", strings.Repeat("界", 200),
+		"check arguments", strings.Repeat("查", 200), "available operations", strings.Repeat("项", 200)).Replace
+	reg := mode.NewStaticRegistry(nil)
+	fail := func(context.Context, []any) (any, error) {
+		return nil, fmt.Errorf("%w: private", mode.ErrInvalidArgument)
+	}
+	fn := mode.NewHostFunc(mode.HostFuncOptions{Name: "tools.run", MinArgs: 1, Detail: "takes a count"}, fail)
+	if err := reg.RegisterNative("tools", map[string]any{"run": fn}); err != nil {
+		t.Fatal(err)
+	}
+	for code, suffix := range map[string]string{
+		`await require("tools").run()`:  ` (help("function:tools:run"))`,
+		`await require("tools").run(1)`: ` (help("function:tools:run"))`,
+		`await inputs.fn(1)`:            " (help())",
+	} {
+		req := mode.Request{Code: code, Inputs: map[string]any{"fn": mode.NewFunc("op", fail)}}
+		res, err := mode.Run(t.Context(), mode.Options{Modules: reg, Redact: redact}, req)
+		if !errors.Is(err, mode.ErrRuntime) || res.Error == nil {
+			t.Fatal(err)
+		}
+		msg := res.Error.Message
+		if len(msg) > 512 || !utf8.ValidString(msg) || strings.Contains(msg, "private") ||
+			!strings.HasSuffix(msg, suffix) {
+			t.Errorf("unsafe or incomplete diagnostic (%d bytes): %.100q", len(msg), msg)
+		}
+	}
+}
+
+func TestArgumentHintRequiresCatalogEntry(t *testing.T) {
+	fn := mode.NewHostFunc(mode.HostFuncOptions{
+		Name: "tools.run", MinArgs: 1, Detail: "takes a count",
+	}, func(context.Context, []any) (any, error) { return nil, nil })
+	// The module can still load when its exports don't fit in the catalog.
+	for _, tc := range []string{"oversized module", "full catalog", "different function", "earlier discovery"} {
+		t.Run(tc, func(t *testing.T) {
+			reg := mode.NewStaticRegistry(nil)
+			exports := map[string]any{"run": fn}
+			code := `await require("tools").run()`
+			discoveries := 0
+			if tc == "earlier discovery" {
+				if err := reg.RegisterModule(mode.NativeModule{Name: "earlier", Discover: func() []mode.Operation {
+					discoveries++
+					return nil
+				}}); err != nil {
+					t.Fatal(err)
+				}
+				code = `for (let i=0; i<10; i++) { try { await require("tools").run() } catch {} }` + code
+			} else if tc == "different function" {
+				exports["run"] = mode.NewFunc("tools.run", func(context.Context, []any) (any, error) { return nil, nil })
+				code = "await inputs.fn()"
+			} else {
+				many := make(map[string]any, 8192)
+				for i := range 8192 {
+					many[fmt.Sprintf("f%d", i)] = fn
+				}
+				if tc == "oversized module" {
+					many["run"] = fn
+					exports = many
+				} else if err := reg.RegisterNative("earlier", many); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := reg.RegisterNative("tools", exports); err != nil {
+				t.Fatal(err)
+			}
+			s := catalogSession(t, reg)
+			res, err := s.Submit(t.Context(), mode.Request{Code: code, Inputs: map[string]any{"fn": fn}})
+			if !errors.Is(err, mode.ErrRuntime) || res.Error == nil ||
+				strings.Contains(res.Error.Message, "function:tools:run") ||
+				!strings.Contains(res.Error.Message, "pass the called function to help()") {
+				t.Fatalf("expected function fallback: %v", err)
+			}
+			if discoveries != 0 {
+				t.Fatalf("argument errors ran discovery %d times", discoveries)
+			}
+			if tc != "different function" && catalogEval(t, s, `help(require("tools").run).includes("takes a count")`) != true {
+				t.Fatal("direct function help missing")
+			}
+		})
+	}
+}
+
+func TestArgumentDiagnosticLiteralHelpID(t *testing.T) {
+	reg := mode.NewStaticRegistry(nil)
+	fn := mode.NewHostFunc(mode.HostFuncOptions{
+		Name: "tools.%s%d", MinArgs: 1, Detail: "takes a count",
+	}, func(context.Context, []any) (any, error) {
+		return nil, fmt.Errorf("%w: expected 100%% %s", mode.ErrInvalidArgument, strings.Repeat("值", 140))
+	})
+	if err := reg.RegisterNative("tools", map[string]any{"%s%d": fn}); err != nil {
+		t.Fatal(err)
+	}
+	s := catalogSession(t, reg)
+	for _, code := range []string{`await require("tools")["%s%d"]()`, `await require("tools")["%s%d"](0)`} {
+		res, err := s.Submit(t.Context(), mode.Request{Code: code})
+		const link = `help("function:tools:%s%d")`
+		if !errors.Is(err, mode.ErrRuntime) || res.Error == nil || !strings.HasSuffix(res.Error.Message, link+")") ||
+			len(res.Error.Message) > 512 || !utf8.ValidString(res.Error.Message) || strings.Contains(res.Error.Message, "%!") {
+			t.Errorf("expected literal help link for %s: %v", code, err)
+		}
+		if catalogEval(t, s, link+`.includes("takes a count")`) != true {
+			t.Fatal("help link did not resolve to function details")
+		}
+	}
+}

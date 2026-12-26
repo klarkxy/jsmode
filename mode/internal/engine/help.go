@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/dop251/goja"
 	"github.com/klarkxy/doro/mode/internal/modules"
@@ -547,6 +548,66 @@ func (r *Runtime) enrichRuntimeError(ev *EvalError) {
 	}
 }
 
+// A diagnostic name alone need not identify a public export. Only link to a
+// catalog entry when it is the same callable, including calls via a facade.
+func (r *Runtime) argumentHint(fn *HostFunc, name string, native bool) string {
+	module, member, ok := strings.Cut(name, ".")
+	visible, listed := false, false
+	if ok && name == fn.Name() && len(name) <= 64 && utf8.ValidString(name) &&
+		modules.ValidCatalogName(module) && !strings.Contains(module, ":") {
+		visible, listed = r.modLoader.argumentTarget(module, member, fn)
+	}
+	if listed {
+		quoted := jsStringLiteral("function:" + module + ":" + member)
+		if len(quoted) <= 192 && (r.redact == nil || r.redact(quoted) == quoted) {
+			return " (hint: check arguments with help(" + quoted + "))"
+		}
+	}
+	if (!native || visible) && (fn.description != "" || fn.detail != "") {
+		return " (hint: pass the called function to help() to inspect its arguments)"
+	}
+	return " (hint: use help() to inspect available operations)"
+}
+
+// A window can expose session controls as globals without advertising a
+// CommonJS module. Ask its registry instead of probing user-owned JS values.
+type globalSessionProvider interface {
+	GlobalSessionControls() (history, archiveRestore bool)
+}
+
+// Snapshot reservations also cover noncanonical names such as _0 and _01.
+func isResultReference(name string) bool {
+	if len(name) < 2 || name[0] != '_' || name[1] < '1' || name[1] > '9' {
+		return false
+	}
+	n, err := strconv.ParseInt(name[1:], 10, 64)
+	return err == nil && n <= MaxSafeInteger
+}
+
+func (r *Runtime) historyHint(name string) string {
+	hint := "This _n name is unavailable. Check help() for recent names."
+	if name == r.lastResultRef {
+		hint = "The latest result may still be in _. Save it before checking help() for recent names."
+	}
+	var history, restore bool
+	if window, ok := r.modLoader.reg.(globalSessionProvider); ok {
+		history, restore = window.GlobalSessionControls()
+	} else {
+		history = r.modLoader.visibleFunction("session", "history") != nil
+		restore = r.modLoader.visibleFunction("session", "archive") != nil && r.modLoader.visibleFunction("session", "restore") != nil
+		if history || restore {
+			hint += ` Use the session module from require("session").`
+		}
+	}
+	if history {
+		hint += " Inspect turn summaries with await session.history()."
+	}
+	if restore {
+		hint += " After an archive, check await session.archive() and use await session.restore(name) for a saved binding. This does not restore _n."
+	}
+	return hint
+}
+
 func (r *Runtime) runtimeHint(message string) string {
 	switch message {
 	case "ReferenceError: fs is not defined":
@@ -555,6 +616,11 @@ func (r *Runtime) runtimeHint(message string) string {
 		return r.requireHint("child_process")
 	case "ReferenceError: process is not defined":
 		return r.requireHint("node:process")
+	}
+	if ref, ok := strings.CutPrefix(message, "ReferenceError: "); ok {
+		if name, ok := strings.CutSuffix(ref, " is not defined"); ok && isResultReference(name) {
+			return r.historyHint(name)
+		}
 	}
 	member := extractMissingMember(message)
 	if member == "" {
