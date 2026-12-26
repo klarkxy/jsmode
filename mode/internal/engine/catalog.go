@@ -12,14 +12,81 @@ import (
 )
 
 // Capabilities builds a host-side catalog. Inside a VM, use the same logic
-// with listAvailableInfos to avoid probing the filesystem on the event loop.
+// with the startup package list to avoid probing files on the event loop.
 func Capabilities(reg modules.Registry) []modules.Capability {
-	return catalog(reg, snapshotAvailableModules(reg), nil)
+	return catalog(func(name string) (*modules.NativeModule, bool) {
+		return modules.LookupCatalogNative(reg, name)
+	}, snapshotAvailableModules(reg), nil)
 }
 
 func (m *moduleLoader) capabilities() []modules.Capability {
 	scope := m.rt.getScope(m.rt.loop.CurrentExecScope())
-	return catalog(m.reg, m.listAvailableInfos(), scope)
+	return catalog(m.catalogNative, m.availableInfos(scope), scope)
+}
+
+func (s *evalScope) catalogCanceled() bool {
+	return s != nil && s.aborted.Load()
+}
+
+// Keep the lexically first public description per (name, kind). A listed
+// native may disappear while a package of the same name is still available.
+func sortedModuleInfos(infos []modules.ModuleInfo) []modules.ModuleInfo {
+	infos = slices.DeleteFunc(infos, func(info modules.ModuleInfo) bool {
+		return info.Kind != "native" && info.Kind != "package"
+	})
+	slices.SortFunc(infos, func(a, b modules.ModuleInfo) int {
+		if a.Name != b.Name {
+			return strings.Compare(a.Name, b.Name)
+		}
+		if a.Kind != b.Kind {
+			return strings.Compare(a.Kind, b.Kind)
+		}
+		return strings.Compare(a.Description, b.Description)
+	})
+	return slices.CompactFunc(infos, func(a, b modules.ModuleInfo) bool {
+		return a.Name == b.Name && a.Kind == b.Kind
+	})
+}
+
+// Resolve each sorted name once. A private native shadows a public package
+// without becoming visible itself. The native candidate sorts first.
+func resolveCatalogCandidate(infos []modules.ModuleInfo, i int, lookup func(string) (*modules.NativeModule, bool)) (modules.ModuleInfo, *modules.NativeModule) {
+	info := infos[i]
+	if i > 0 && infos[i-1].Name == info.Name {
+		return modules.ModuleInfo{}, nil
+	}
+	if mod, ok := lookup(info.Name); ok && mod != nil {
+		if info.Kind == "native" {
+			return info, mod
+		}
+	} else {
+		if i+1 < len(infos) && infos[i+1].Name == info.Name {
+			info = infos[i+1]
+		}
+		if info.Kind == "package" {
+			return info, nil
+		}
+	}
+	return modules.ModuleInfo{}, nil
+}
+
+// A top-level require(name) may already resolve to a package even after a
+// native registration. Loading a subpath or a nested dependency is different.
+func (m *moduleLoader) resolvedPackage(name string) bool {
+	entry := m.cache[m.resolvedIDs[resolveKey{spec: name}]]
+	return entry != nil && entry.loaded && entry.native == nil
+}
+
+func (m *moduleLoader) catalogNative(name string) (*modules.NativeModule, bool) {
+	if m.resolvedPackage(name) {
+		return nil, false
+	}
+	if entry := m.cache["native:"+name]; entry != nil && entry.native != nil {
+		// Reuse the registration that created this instance, including its
+		// live Discover callback. Do not inspect mutable JavaScript exports.
+		return entry.native, true
+	}
+	return modules.LookupCatalogNative(m.reg, name)
 }
 
 func jsStringLiteral(s string) string {
@@ -27,13 +94,13 @@ func jsStringLiteral(s string) string {
 	return string(raw)
 }
 
-func catalog(reg modules.Registry, visible []modules.ModuleInfo, scope *evalScope) []modules.Capability {
+func catalog(lookup func(string) (*modules.NativeModule, bool), visible []modules.ModuleInfo, scope *evalScope) []modules.Capability {
 	var out []modules.Capability
 	// A host may expose many adapters. Bound synchronous VM work and signal
 	// incomplete coverage explicitly rather than silently cutting the catalog.
 	const maxItems = 8192
 	partial := false
-	stop := func() bool { return len(out) >= maxItems || scope != nil && scope.aborted.Load() }
+	stop := func() bool { return len(out) >= maxItems || scope.catalogCanceled() }
 	add := func(module string, op modules.Operation) {
 		if (op.Name == "" && op.Source != "function") || op.Source == "" || strings.Contains(op.Source, ":") {
 			return
@@ -67,22 +134,22 @@ func catalog(reg modules.Registry, visible []modules.ModuleInfo, scope *evalScop
 	for _, name := range defaultWindowBuiltins {
 		add("", modules.Operation{Source: "builtin", Name: name, Status: "available"})
 	}
-	for _, info := range visible {
+	for i, candidate := range visible {
 		if stop() {
 			partial = true
 			break
 		}
-		name := info.Name
+		name := candidate.Name
 		if len(name) > 384 || !utf8.ValidString(name) || strings.Contains(name, ":") || !modules.ValidCatalogName(name) {
 			partial = true
 			continue
 		}
-		if info.Kind != "native" {
-			add(name, modules.Operation{Source: "package", Name: name, Summary: info.Description, Status: "snapshot"})
+		info, mod := resolveCatalogCandidate(visible, i, lookup)
+		if info.Kind == "" {
 			continue
 		}
-		mod, ok := reg.LookupNative(name)
-		if !ok || mod == nil {
+		if mod == nil {
+			add(name, modules.Operation{Source: "package", Name: name, Summary: info.Description, Status: "snapshot"})
 			continue
 		}
 		add(name, modules.Operation{Source: "module", Name: name, Summary: info.Description})
@@ -100,14 +167,7 @@ func catalog(reg modules.Registry, visible []modules.ModuleInfo, scope *evalScop
 				partial = true
 				continue
 			}
-			v := mod.Exports[member]
-			var fn *HostFunc
-			switch value := v.(type) {
-			case *HostFunc:
-				fn = value
-			case HostFunc:
-				fn = &value
-			}
+			fn := hostFunction(mod.Exports[member])
 			if fn == nil {
 				continue
 			}

@@ -20,3 +20,38 @@ type Capability struct {
 	Module string
 	Operation
 }
+
+// NativeCatalogInfo takes a lightweight snapshot without copying exports
+// or consulting a SourceLoader. canceled must only check the execution flag.
+func NativeCatalogInfo(r *StaticRegistry, canceled func() bool) map[string]ModuleInfo {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[string]ModuleInfo)
+	for name, mod := range r.native {
+		if canceled() {
+			return nil
+		}
+		out[name] = ModuleInfo{Name: name, Kind: "native", Description: mod.Description}
+	}
+	return out
+}
+
+// LookupCatalogNative borrows a registration for read-only inspection.
+// RegisterModule clones the exports once and never mutates that map. This
+// lets the VM check len(Exports) before doing any work proportional to it.
+// Wrappers must retain their own lookup and visibility rules.
+func LookupCatalogNative(reg Registry, name string) (*NativeModule, bool) {
+	if r, ok := reg.(*StaticRegistry); ok && r != nil {
+		r.mu.RLock()
+		m, exists := r.native[name]
+		r.mu.RUnlock()
+		if !exists {
+			return nil, false
+		}
+		return &m, true
+	}
+	if reg == nil {
+		return nil, false
+	}
+	return reg.LookupNative(name)
+}

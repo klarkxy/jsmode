@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -24,6 +25,7 @@ type cjsModule struct {
 	id          string
 	packageRoot string
 	moduleObj   *goja.Object
+	native      *modules.NativeModule // registration bound to this instance
 	loaded      bool
 }
 
@@ -76,7 +78,7 @@ func snapshotAvailableModules(reg modules.Registry) []modules.ModuleInfo {
 		return nil
 	}
 	if al, ok := reg.(modules.AvailableLister); ok {
-		return al.ListAvailable()
+		return sortedModuleInfos(slices.Clone(al.ListAvailable()))
 	}
 	native := reg.ListNative()
 	out := make([]modules.ModuleInfo, 0, len(native))
@@ -91,7 +93,7 @@ func snapshotAvailableModules(reg modules.Registry) []modules.ModuleInfo {
 			Description: desc,
 		})
 	}
-	return out
+	return sortedModuleInfos(out)
 }
 
 func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja.Value {
@@ -130,10 +132,9 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 			})
 		}
 		availFn := vm.ToValue(func(goja.FunctionCall) goja.Value {
-			avail := m.listAvailableInfos()
-			elems := make([]any, len(avail))
-			for i, info := range avail {
-				elems[i] = info.Name
+			var elems []any
+			for info := range m.visibleModules {
+				elems = append(elems, info.Name)
 			}
 			return vm.NewArray(elems...)
 		})
@@ -190,71 +191,85 @@ func (m *moduleLoader) isAvailableLoaded(info modules.ModuleInfo) bool {
 	return false
 }
 
-func (m *moduleLoader) listAvailableInfos() []modules.ModuleInfo {
-	// For in-memory *modules.StaticRegistry, combine live in-memory native registrations
-	// (no external I/O) with the off-loop precomputed virtual package list so post-New
-	// RegisterNative* calls stay consistent across require(), help(), and require.available().
-	if sr, ok := m.reg.(*modules.StaticRegistry); ok && sr != nil {
-		seen := make(map[string]modules.ModuleInfo, len(m.cachedPackages)+8)
-		for _, pkg := range m.cachedPackages {
-			seen[pkg.Name] = pkg
+// Consume each borrowed registration before the next registry lookup.
+func (m *moduleLoader) visibleModules(yield func(modules.ModuleInfo, *modules.NativeModule) bool) {
+	scope := m.rt.getScope(m.rt.loop.CurrentExecScope())
+	infos := m.availableInfos(scope)
+	for i, candidate := range infos {
+		if scope.catalogCanceled() {
+			return
 		}
-		for _, name := range sr.ListNative() {
-			desc := ""
-			if nm, ok := sr.LookupNative(name); ok && nm != nil {
-				desc = nm.Description
+		if !modules.ValidCatalogName(candidate.Name) {
+			continue
+		}
+		if info, mod := resolveCatalogCandidate(infos, i, m.catalogNative); info.Kind != "" && !yield(info, mod) {
+			return
+		}
+	}
+}
+
+func (m *moduleLoader) availableInfos(scope *evalScope) []modules.ModuleInfo {
+	if scope.catalogCanceled() {
+		return nil
+	}
+	// Only a direct StaticRegistry advertises live native registrations.
+	// Package visibility remains the off-loop startup snapshot.
+	if sr, ok := m.reg.(*modules.StaticRegistry); ok && sr != nil {
+		seen := modules.NativeCatalogInfo(sr, scope.catalogCanceled)
+		for _, pkg := range m.cachedPackages {
+			if scope.catalogCanceled() {
+				return nil
 			}
-			seen[name] = modules.ModuleInfo{
-				Name:        name,
-				Kind:        "native",
-				Description: desc,
+			if _, native := seen[pkg.Name]; !native || m.resolvedPackage(pkg.Name) {
+				seen[pkg.Name] = pkg
 			}
 		}
 		out := make([]modules.ModuleInfo, 0, len(seen))
 		for _, info := range seen {
+			if scope.catalogCanceled() {
+				return nil
+			}
+			if entry := m.cache["native:"+info.Name]; info.Kind == "native" && entry != nil && entry.native != nil {
+				info.Description = entry.native.Description
+			}
 			out = append(out, info)
 		}
-		slices.SortFunc(out, func(a, b modules.ModuleInfo) int {
-			return strings.Compare(a.Name, b.Name)
-		})
-		return out
+		if scope.catalogCanceled() {
+			return nil
+		}
+		return sortedModuleInfos(out)
 	}
 	if m.hasCachedAvailable {
-		out := make([]modules.ModuleInfo, len(m.cachedAvailable))
-		copy(out, m.cachedAvailable)
-		return out
+		return m.cachedAvailable
 	}
 	return snapshotAvailableModules(m.reg)
 }
 
 // Hints follow the same visible list as help.search. A loaded module or
 // private overlay may be resolvable without being advertised by the host.
-func (m *moduleLoader) visibleKind(name string) string {
+func (m *moduleLoader) visibleModule(name string) (modules.ModuleInfo, *modules.NativeModule) {
 	if m != nil && modules.ValidCatalogName(name) {
-		for _, info := range m.listAvailableInfos() {
+		infos := m.availableInfos(nil)
+		for i, info := range infos {
 			if info.Name == name {
-				return info.Kind
+				return resolveCatalogCandidate(infos, i, m.catalogNative)
 			}
 		}
 	}
-	return ""
+	return modules.ModuleInfo{}, nil
+}
+
+func (m *moduleLoader) visibleKind(name string) string {
+	info, _ := m.visibleModule(name)
+	return info.Kind
 }
 
 func (m *moduleLoader) visibleFunction(module, member string) *HostFunc {
-	if m.visibleKind(module) != "native" {
+	_, mod := m.visibleModule(module)
+	if mod == nil {
 		return nil
 	}
-	mod, ok := m.reg.LookupNative(module)
-	if !ok || mod == nil {
-		return nil
-	}
-	switch fn := mod.Exports[member].(type) {
-	case *HostFunc:
-		return fn
-	case HostFunc:
-		return &fn
-	}
-	return nil
+	return hostFunction(mod.Exports[member])
 }
 
 func extractPackageNameFromPath(id, pkgRoot string) string {
@@ -419,6 +434,15 @@ func (m *moduleLoader) wrapResolveError(vm *goja.Runtime, spec string, err error
 }
 
 func (m *moduleLoader) loadNative(vm *goja.Runtime, resolved *modules.ResolvedModule) goja.Value {
+	// A custom registry may reuse both the returned struct and its export
+	// map on the very next lookup. Bind and retain the same snapshot. Keep
+	// Discover itself live, without snapshotting its operation list.
+	// StaticRegistry.LookupNative already returns an owned copy.
+	if _, static := m.reg.(*modules.StaticRegistry); !static {
+		owned := *resolved.Native
+		owned.Exports = maps.Clone(owned.Exports)
+		resolved.Native = &owned
+	}
 	expObj, err := m.rt.BindNativeExports(vm, resolved.Native.Name, resolved.Native.Exports)
 	if err != nil {
 		panic(vm.NewGoError(fmt.Errorf("failed to bind registered module %q: %w", resolved.Native.Name, err)))
@@ -436,6 +460,7 @@ func (m *moduleLoader) loadNative(vm *goja.Runtime, resolved *modules.ResolvedMo
 
 	m.cache[resolved.ID] = &cjsModule{
 		id:        resolved.ID,
+		native:    resolved.Native,
 		moduleObj: modObj,
 		loaded:    true,
 	}
