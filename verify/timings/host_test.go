@@ -74,20 +74,74 @@ func checkPlan(t *testing.T, r *Report) {
 	}
 }
 
-// Fail after a complete JSONL line, when the entire fixture already exists.
-type interruptedPlan struct{ bytes.Buffer }
+type planWriter func([]byte) (int, error)
 
-func (w *interruptedPlan) Write(p []byte) (int, error) {
-	if w.Len() != 0 {
-		return 0, io.ErrClosedPipe
+func (w planWriter) Write(p []byte) (int, error) { return w(p) }
+
+func TestPrepareHostConcurrentDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		replace           bool
+		writeErr, wantErr error
+	}{
+		{"unrelated file", false, io.ErrClosedPipe, io.ErrClosedPipe},
+		{"replacement directory", true, io.ErrClosedPipe, io.ErrClosedPipe},
+		{"path claimed before successful output", false, nil, os.ErrExist},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "fixture")
+			keep := filepath.Join(dir, "keep")
+			claimed := false
+			dst := planWriter(func(p []byte) (int, error) {
+				if !claimed {
+					claimed = true
+					if err := os.MkdirAll(dir, 0700); err != nil {
+						t.Fatal(err)
+					}
+					if tc.replace {
+						if err := os.Rename(dir, dir+".moved"); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Mkdir(dir, 0700); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := os.WriteFile(keep, []byte("unrelated"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.writeErr != nil {
+					return 0, tc.writeErr
+				}
+				return len(p), nil
+			})
+			if err := PrepareHost(dir, 1, 1, dst); !errors.Is(err, tc.wantErr) {
+				t.Errorf("got %v, want %v", err, tc.wantErr)
+			}
+			if data, err := os.ReadFile(keep); err != nil || string(data) != "unrelated" {
+				t.Errorf("unrelated file changed: %q, %v", data, err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "work")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("unexpected fixture in claimed directory: %v", err)
+			}
+		})
 	}
-	return w.Buffer.Write(p)
 }
 
 func TestPrepareHostRetry(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "fixture")
-	var dst interruptedPlan
-	if err := PrepareHost(dir, 1, 1, &dst); !errors.Is(err, io.ErrClosedPipe) || dst.Len() == 0 {
+	lines := 0
+	dst := planWriter(func(p []byte) (int, error) {
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("created fixture during output: %v", err)
+		}
+		lines++
+		if lines == 2 {
+			return 0, io.ErrClosedPipe
+		}
+		return len(p), nil
+	})
+	if err := PrepareHost(dir, 1, 1, dst); !errors.Is(err, io.ErrClosedPipe) || lines != 2 {
 		t.Fatalf("expected interrupted plan, got %v", err)
 	}
 	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {

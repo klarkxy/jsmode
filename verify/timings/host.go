@@ -27,20 +27,15 @@ type plannedCall struct {
 
 // PrepareHost emits the synthetic inputs only on explicit request. One line
 // is one run_code submission. The operator controls host restarts and clocks.
-func PrepareHost(dir string, n, rows int, dst io.Writer) (err error) {
+// Use the plan only after success: creating the fixture can still fail.
+func PrepareHost(dir string, n, rows int, dst io.Writer) error {
 	if err := validate(n, rows); err != nil {
 		return err
 	}
-	if err := os.Mkdir(dir, 0700); err != nil {
-		return err
-	}
-	// Only a directory created by this attempt belongs to us.
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, os.RemoveAll(dir))
-		}
-	}()
-	if err := fixture(dir, rows); err != nil {
+	// Fail fast on an existing path. Only the final Mkdir claims it.
+	if _, err := os.Lstat(dir); err == nil {
+		return &os.PathError{Op: "mkdir", Path: dir, Err: os.ErrExist}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	e := json.NewEncoder(dst)
@@ -62,7 +57,12 @@ func PrepareHost(dir string, n, rows int, dst io.Writer) (err error) {
 			}
 		}
 	}
-	return nil
+	// A blocked or interrupted stdout (including SIGPIPE) must never
+	// leave a fixture or require cleanup of a possibly replaced path.
+	if err := os.Mkdir(dir, 0700); err != nil {
+		return err
+	}
+	return fixture(dir, rows)
 }
 
 type hostRun struct {
