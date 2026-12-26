@@ -10,10 +10,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
-	"time"
 	"unicode/utf16"
 
 	"github.com/klarkxy/doro/internal/preset"
@@ -38,28 +36,16 @@ type moduleScanBudget struct {
 	manifestBytes int64
 }
 
-// ListPackages shares a short-lived snapshot across VM builds using this
-// loader's immutable guard. Nested edits need not change the root mtime, so
-// expire the hint even when the directory appears unchanged. Never cache reads.
+// ListPackages captures an independent, bounded view at window creation.
+// A nested manifest can change without updating the root directory's mtime.
+// Sharing a result across builds would pin stale names in the next VM.
 func (l *dirSourceLoader) ListPackages() []string {
-	l.scanMu.Lock()
-	defer l.scanMu.Unlock()
-	st := l.currentRoot()
-	if st == nil {
-		return nil
-	}
-	if time.Now().Before(l.scanUntil) && st.ModTime().Equal(l.scanModTime) {
-		return slices.Clone(l.scanNames)
-	}
 	root, err := l.openRoot()
 	if err != nil {
 		return nil
 	}
 	defer root.Close()
-	l.scanNames = l.listPackages(root)
-	l.scanModTime = st.ModTime()
-	l.scanUntil = time.Now().Add(time.Second)
-	return slices.Clone(l.scanNames)
+	return l.listPackages(root)
 }
 
 func (m *ModuleMount) currentRoot() os.FileInfo {
@@ -210,11 +196,6 @@ func (m *ModuleMount) Close() error {
 type dirSourceLoader struct {
 	*ModuleMount
 	guard *preset.PathGuard
-
-	scanMu      sync.Mutex
-	scanNames   []string
-	scanModTime time.Time
-	scanUntil   time.Time
 }
 
 func (l *dirSourceLoader) Load(virtualPath string) ([]byte, error) {

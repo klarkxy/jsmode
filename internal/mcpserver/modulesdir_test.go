@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
@@ -221,21 +220,12 @@ func TestDirPackageSnapshotIsolatedByGuardAndMount(t *testing.T) {
 	if names := guarded.(mode.PackageLister).ListPackages(); len(names) != 0 {
 		t.Errorf("reused snapshot from another guard: %v", names)
 	}
-	// Force both sides of the expiry boundary without timing assumptions.
-	l.scanUntil = time.Now().Add(time.Hour)
+	// Each long-lived window must see nested manifest changes immediately.
 	writeLocalModule(t, dir, "pkg/package.json", "{")
-	if names := l.ListPackages(); !slices.Equal(names, []string{"pkg"}) {
-		t.Errorf("missing or mutated snapshot: %v", names)
-	}
-	if mode.NewStaticRegistry(l).CanResolvePackage("pkg") {
-		t.Fatal("snapshot bypassed live manifest validation")
-	}
-	l.scanUntil = time.Time{}
 	if names := l.ListPackages(); len(names) != 0 {
-		t.Errorf("expired snapshot survived a nested edit: %v", names)
+		t.Errorf("stale names after nested edit: %v", names)
 	}
 	writeLocalModule(t, dir, "pkg/package.json", "{}")
-	l.scanUntil = time.Time{}
 	if names := l.ListPackages(); !slices.Equal(names, []string{"pkg"}) {
 		t.Fatalf("refreshed scan: %v", names)
 	}
