@@ -10,7 +10,7 @@ import (
 )
 
 type unorderedCatalog struct {
-	*mode.StaticRegistry
+	*catalogWrapper
 	infos []mode.ModuleInfo
 }
 
@@ -25,7 +25,14 @@ func TestCatalogNormalizesAnOwnedCopyOfPublicMetadata(t *testing.T) {
 	if err := r.RegisterNative("zulu", nil); err != nil {
 		t.Fatal(err)
 	}
+	if err := r.RegisterPackage("book", map[string]string{"index.js": "module.exports = 42"}); err != nil {
+		t.Fatal(err)
+	}
 	infos := []mode.ModuleInfo{
+		{Name: "book", Kind: "package", Description: "second"},
+		{Name: "book", Kind: "native", Description: "stale"},
+		{Name: "book", Kind: "invalid"},
+		{Name: "book", Kind: "package", Description: "first"},
 		{Name: "zulu", Kind: "native"},
 		{Name: "alpha", Kind: "package"},
 		{Name: "alpha", Kind: "native", Description: "second"},
@@ -33,10 +40,26 @@ func TestCatalogNormalizesAnOwnedCopyOfPublicMetadata(t *testing.T) {
 	}
 	for range 2 {
 		original := slices.Clone(infos)
-		s := catalogSession(t, unorderedCatalog{r, infos})
+		reg := unorderedCatalog{&catalogWrapper{StaticRegistry: r}, infos}
+		if !slices.ContainsFunc(mode.Capabilities(reg), func(c mode.Capability) bool {
+			return c.ID == "package:book:book" && c.Summary == "first"
+		}) {
+			t.Error("missing fallback package in host catalog")
+		}
+		s := catalogSession(t, reg)
 		calls = 0
 		if got := catalogEval(t, s, `help.search("module:alpha:alpha").matches[0].summary`); got != "first" || calls != 1 {
 			t.Fatalf("summary=%v, Discover called %d times", got, calls)
+		}
+		if got := catalogEval(t, s, `help.search("book").matches[0]?.id === "package:book:book" &&
+			help().includes("book (package): first") && require.available().join() === "alpha,book,zulu"`); got != true || reg.loads != 0 {
+			t.Errorf("package fallback=%v, source reads=%d", got, reg.loads)
+		}
+		if got := catalogEval(t, s, `require("book")`); got != int64(42) {
+			t.Fatal(got)
+		}
+		if got := catalogEval(t, s, `[help("alpha"), help(require("alpha"))].every(x => x.includes("first") && !x.includes("private"))`); got != true {
+			t.Error("native help ignored the public description")
 		}
 		if !slices.Equal(infos, original) {
 			t.Fatal("caller-owned list changed")
@@ -58,7 +81,10 @@ func (w *catalogWrapper) LoadSource(path string) ([]byte, error) {
 func TestCatalogPackageShadowingUsesTopLevelResolution(t *testing.T) {
 	for _, wrapped := range []bool{false, true} {
 		r := mode.NewStaticRegistry(nil)
-		if err := r.RegisterPackage("book", map[string]string{"index.js": "exports.source = 'package'"}); err != nil {
+		if err := r.RegisterPackage("book", map[string]string{"index.js": `
+			const book = {source: "package", reads: 0};
+			Object.defineProperty(module, "exports", {get() { book.reads++; return book }});
+		`}); err != nil {
 			t.Fatal(err)
 		}
 		w := &catalogWrapper{StaticRegistry: r}
@@ -68,7 +94,7 @@ func TestCatalogPackageShadowingUsesTopLevelResolution(t *testing.T) {
 		}
 		cold, loaded := catalogSession(t, reg), catalogSession(t, reg)
 		const pkg = `help.search("package:book:book").total === 1 && help("package:book:book").includes("require(")`
-		if catalogEval(t, cold, pkg) != true || catalogEval(t, loaded, `require("book").source`) != "package" {
+		if catalogEval(t, cold, pkg) != true || catalogEval(t, loaded, `const book = require("book"); book.source`) != "package" {
 			t.Fatal("missing package before shadowing")
 		}
 		before := w.loads
@@ -85,11 +111,22 @@ func TestCatalogPackageShadowingUsesTopLevelResolution(t *testing.T) {
 		if catalogEval(t, loaded, pkg) != true || catalogEval(t, loaded, `help.search("module:book:book").total`) != int64(0) {
 			t.Errorf("wrapped=%t: existing package resolution lost", wrapped)
 		}
+		if wrapped && catalogEval(t, cold, `require.available().length === 0 && !help().includes("book (") &&
+			!help("book").includes("native")`) != true {
+			t.Error("shadowed package or private native advertised")
+		}
+		if got := catalogEval(t, loaded, `require.available().join() === "book" && help().includes("book (package) [loaded]") &&
+			help("book").includes("[Getter]") && book.reads === 1`); got != true {
+			t.Errorf("wrapped=%t: missing loaded package or inspected exports getter", wrapped)
+		}
 		if before != w.loads {
 			t.Fatal("search read package sources")
 		}
 		if catalogEval(t, loaded, `require("book").source`) != "package" || catalogEval(t, cold, `require("book").source`) != "native" {
 			t.Fatal("require cache changed")
+		}
+		if wrapped && catalogEval(t, cold, `help(require("book")).includes("native")`) != false {
+			t.Error("loaded private native advertised")
 		}
 	}
 }

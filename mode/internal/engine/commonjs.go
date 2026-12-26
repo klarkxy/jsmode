@@ -132,10 +132,9 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 			})
 		}
 		availFn := vm.ToValue(func(goja.FunctionCall) goja.Value {
-			avail := m.listAvailableInfos()
-			elems := make([]any, len(avail))
-			for i, info := range avail {
-				elems[i] = info.Name
+			var elems []any
+			for info := range m.visibleModules {
+				elems = append(elems, info.Name)
 			}
 			return vm.NewArray(elems...)
 		})
@@ -192,8 +191,21 @@ func (m *moduleLoader) isAvailableLoaded(info modules.ModuleInfo) bool {
 	return false
 }
 
-func (m *moduleLoader) listAvailableInfos() []modules.ModuleInfo {
-	return m.availableInfos(nil)
+// Consume each borrowed registration before the next registry lookup.
+func (m *moduleLoader) visibleModules(yield func(modules.ModuleInfo, *modules.NativeModule) bool) {
+	scope := m.rt.getScope(m.rt.loop.CurrentExecScope())
+	infos := m.availableInfos(scope)
+	for i, candidate := range infos {
+		if scope.catalogCanceled() {
+			return
+		}
+		if !modules.ValidCatalogName(candidate.Name) {
+			continue
+		}
+		if info, mod := resolveCatalogCandidate(infos, i, m.catalogNative); info.Kind != "" && !yield(info, mod) {
+			return
+		}
+	}
 }
 
 func (m *moduleLoader) availableInfos(scope *evalScope) []modules.ModuleInfo {
@@ -235,32 +247,29 @@ func (m *moduleLoader) availableInfos(scope *evalScope) []modules.ModuleInfo {
 
 // Hints follow the same visible list as help.search. A loaded module or
 // private overlay may be resolvable without being advertised by the host.
-func (m *moduleLoader) visibleKind(name string) string {
+func (m *moduleLoader) visibleModule(name string) (modules.ModuleInfo, *modules.NativeModule) {
 	if m != nil && modules.ValidCatalogName(name) {
-		for _, info := range m.listAvailableInfos() {
+		infos := m.availableInfos(nil)
+		for i, info := range infos {
 			if info.Name == name {
-				return info.Kind
+				return resolveCatalogCandidate(infos, i, m.catalogNative)
 			}
 		}
 	}
-	return ""
+	return modules.ModuleInfo{}, nil
+}
+
+func (m *moduleLoader) visibleKind(name string) string {
+	info, _ := m.visibleModule(name)
+	return info.Kind
 }
 
 func (m *moduleLoader) visibleFunction(module, member string) *HostFunc {
-	if m.visibleKind(module) != "native" {
+	_, mod := m.visibleModule(module)
+	if mod == nil {
 		return nil
 	}
-	mod, ok := m.reg.LookupNative(module)
-	if !ok || mod == nil {
-		return nil
-	}
-	switch fn := mod.Exports[member].(type) {
-	case *HostFunc:
-		return fn
-	case HostFunc:
-		return &fn
-	}
-	return nil
+	return hostFunction(mod.Exports[member])
 }
 
 func extractPackageNameFromPath(id, pkgRoot string) string {

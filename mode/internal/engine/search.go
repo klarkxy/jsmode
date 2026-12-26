@@ -164,7 +164,7 @@ func (r *Runtime) describeCapability(js goja.String, id string) (string, bool) {
 		case "function":
 			// The ID passed the visible catalog check. Fetch the longer notes
 			// only for the selected export, without binding or loading it.
-			if mod, ok := r.modLoader.reg.LookupNative(c.Module); ok && mod != nil {
+			if mod, ok := r.modLoader.catalogNative(c.Module); ok && mod != nil {
 				if fn := hostFunction(mod.Exports[c.Name]); fn != nil && fn.detail != "" {
 					detail += "\n" + trimToUTF8Bytes(fn.detail, maxHelpBytes)
 				}

@@ -12,7 +12,7 @@ import (
 )
 
 // Capabilities builds a host-side catalog. Inside a VM, use the same logic
-// with listAvailableInfos to avoid probing the filesystem on the event loop.
+// with the startup package list to avoid probing files on the event loop.
 func Capabilities(reg modules.Registry) []modules.Capability {
 	return catalog(func(name string) (*modules.NativeModule, bool) {
 		return modules.LookupCatalogNative(reg, name)
@@ -28,9 +28,12 @@ func (s *evalScope) catalogCanceled() bool {
 	return s != nil && s.aborted.Load()
 }
 
-// Sort an owned slice before spending the VM budget. For repeated names,
-// prefer native over package, then the lexically first public description.
+// Keep the lexically first public description per (name, kind). A listed
+// native may disappear while a package of the same name is still available.
 func sortedModuleInfos(infos []modules.ModuleInfo) []modules.ModuleInfo {
+	infos = slices.DeleteFunc(infos, func(info modules.ModuleInfo) bool {
+		return info.Kind != "native" && info.Kind != "package"
+	})
 	slices.SortFunc(infos, func(a, b modules.ModuleInfo) int {
 		if a.Name != b.Name {
 			return strings.Compare(a.Name, b.Name)
@@ -40,7 +43,31 @@ func sortedModuleInfos(infos []modules.ModuleInfo) []modules.ModuleInfo {
 		}
 		return strings.Compare(a.Description, b.Description)
 	})
-	return slices.CompactFunc(infos, func(a, b modules.ModuleInfo) bool { return a.Name == b.Name })
+	return slices.CompactFunc(infos, func(a, b modules.ModuleInfo) bool {
+		return a.Name == b.Name && a.Kind == b.Kind
+	})
+}
+
+// Resolve each sorted name once. A private native shadows a public package
+// without becoming visible itself. The native candidate sorts first.
+func resolveCatalogCandidate(infos []modules.ModuleInfo, i int, lookup func(string) (*modules.NativeModule, bool)) (modules.ModuleInfo, *modules.NativeModule) {
+	info := infos[i]
+	if i > 0 && infos[i-1].Name == info.Name {
+		return modules.ModuleInfo{}, nil
+	}
+	if mod, ok := lookup(info.Name); ok && mod != nil {
+		if info.Kind == "native" {
+			return info, mod
+		}
+	} else {
+		if i+1 < len(infos) && infos[i+1].Name == info.Name {
+			info = infos[i+1]
+		}
+		if info.Kind == "package" {
+			return info, nil
+		}
+	}
+	return modules.ModuleInfo{}, nil
 }
 
 // A top-level require(name) may already resolve to a package even after a
@@ -107,27 +134,22 @@ func catalog(lookup func(string) (*modules.NativeModule, bool), visible []module
 	for _, name := range defaultWindowBuiltins {
 		add("", modules.Operation{Source: "builtin", Name: name, Status: "available"})
 	}
-	for _, info := range visible {
+	for i, candidate := range visible {
 		if stop() {
 			partial = true
 			break
 		}
-		name := info.Name
+		name := candidate.Name
 		if len(name) > 384 || !utf8.ValidString(name) || strings.Contains(name, ":") || !modules.ValidCatalogName(name) {
 			partial = true
 			continue
 		}
-		mod, ok := lookup(name)
-		if info.Kind != "native" {
-			// A wrapper can expose a startup package, then privately shadow it
-			// with a native module. Neither source may be advertised as that package.
-			if ok {
-				continue
-			}
-			add(name, modules.Operation{Source: "package", Name: name, Summary: info.Description, Status: "snapshot"})
+		info, mod := resolveCatalogCandidate(visible, i, lookup)
+		if info.Kind == "" {
 			continue
 		}
-		if !ok || mod == nil {
+		if mod == nil {
+			add(name, modules.Operation{Source: "package", Name: name, Summary: info.Description, Status: "snapshot"})
 			continue
 		}
 		add(name, modules.Operation{Source: "module", Name: name, Summary: info.Description})
@@ -145,14 +167,7 @@ func catalog(lookup func(string) (*modules.NativeModule, bool), visible []module
 				partial = true
 				continue
 			}
-			v := mod.Exports[member]
-			var fn *HostFunc
-			switch value := v.(type) {
-			case *HostFunc:
-				fn = value
-			case HostFunc:
-				fn = &value
-			}
+			fn := hostFunction(mod.Exports[member])
 			if fn == nil {
 				continue
 			}
