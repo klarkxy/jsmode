@@ -26,6 +26,10 @@ type HostFuncOptions struct {
 	// by help(fn) and help(module).
 	Description string
 
+	// Detail is public, on-demand help for this function. It is excluded from
+	// module summaries, search results and nested value inspection.
+	Detail string
+
 	// Sync opts into synchronous execution directly on the JS event loop goroutine.
 	// By default (Sync == false), host functions are async: they return a JS Promise,
 	// execute the Go handler in a goroutine, and settle the Promise back on the VM
@@ -64,6 +68,7 @@ type HostFuncOptions struct {
 type HostFunc struct {
 	name           string
 	description    string
+	detail         string
 	sync           bool
 	minArgs        int
 	maxArgs        int
@@ -79,6 +84,7 @@ func NewHostFunc(opts HostFuncOptions, handler HostFuncHandler) *HostFunc {
 	return &HostFunc{
 		name:           opts.Name,
 		description:    opts.Description,
+		detail:         opts.Detail,
 		sync:           opts.Sync,
 		minArgs:        opts.MinArgs,
 		maxArgs:        opts.MaxArgs,
@@ -446,6 +452,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		r.recordHostDoc(fnObj, hostDoc{
 			Name:        name,
 			Description: hf.description,
+			Detail:      hf.detail,
 			Sync:        hf.sync,
 			Native:      isNative,
 		})
