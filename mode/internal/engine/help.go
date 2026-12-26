@@ -570,12 +570,28 @@ func (r *Runtime) argumentHint(fn *HostFunc, name string) string {
 	return fallback
 }
 
+// A window can expose session controls as globals without advertising a
+// CommonJS module. Ask its registry instead of probing user-owned JS values.
+type globalSessionProvider interface {
+	GlobalSessionControls() (history, archiveRestore bool)
+}
+
 func (r *Runtime) historyHint() string {
-	hint := "The raw result is unavailable in this VM. Check help() for recent _n names or use a saved binding."
-	if r.modLoader.visibleFunction("session", "history") != nil {
-		hint += ` With session = require("session"), inspect turn summaries with await session.history().`
+	hint := "This _n name is unavailable. The latest result may still be in _. Save it before checking help() for recent names."
+	var history, restore bool
+	if window, ok := r.modLoader.reg.(globalSessionProvider); ok {
+		history, restore = window.GlobalSessionControls()
+	} else {
+		history = r.modLoader.visibleFunction("session", "history") != nil
+		restore = r.modLoader.visibleFunction("session", "archive") != nil && r.modLoader.visibleFunction("session", "restore") != nil
+		if history || restore {
+			hint += ` Use the session module from require("session").`
+		}
 	}
-	if r.modLoader.visibleFunction("session", "archive") != nil && r.modLoader.visibleFunction("session", "restore") != nil {
+	if history {
+		hint += " Inspect turn summaries with await session.history()."
+	}
+	if restore {
 		hint += " After an archive, check await session.archive() and use await session.restore(name) for a saved binding. This does not restore _n."
 	}
 	return hint

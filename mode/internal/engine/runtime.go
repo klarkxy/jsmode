@@ -293,6 +293,7 @@ const slotBootstrapJS = `(function(takePendingErr) {
   let underscoreVal = undefined;
   let underscoreUserOwned = false;
   let errorVal = undefined;
+  const historyGlobal = globalThis;
   const historyRing = createObj(null);
   let historyStart = 0;
   let historyEnd = 0;
@@ -475,8 +476,8 @@ const slotBootstrapJS = `(function(takePendingErr) {
     const out = createObj(null);
     let n = 0;
     for (let i = historyStart; i < historyEnd; i++) {
-      out[n] = historyRing[i];
-      n++;
+      const key = historyRing[i];
+      if (hasOwn(historyGlobal, key)) out[n++] = key;
     }
     out.len = n;
     return out;

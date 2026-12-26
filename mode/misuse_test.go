@@ -51,6 +51,37 @@ func TestPromiseArgumentHintPreservesBackgroundWork(t *testing.T) {
 	}
 }
 
+func TestHistoryHintAfterDeletingLatestName(t *testing.T) {
+	s := catalogSession(t, nil)
+	catalogEval(t, s, `"kept"`)
+	catalogEval(t, s, `"replaced"`)
+	catalogEval(t, s, `({ answer: 42 })`)
+	res, err := s.Submit(t.Context(), mode.Request{Code: `
+		let reads = 0
+		Object.defineProperty(globalThis, "_2", {get() { reads++; throw Error("getter") }})
+		Object.defineProperty(globalThis, "session", {get() { reads++; throw Error("getter") }})
+		delete globalThis._3
+		_3
+	`})
+	if !errors.Is(err, mode.ErrRuntime) || res.Error == nil {
+		t.Fatalf("missing history name: %v", err)
+	}
+	msg := res.Error.Message
+	if !strings.Contains(msg, "_3") || !strings.Contains(msg, "may still be in _") ||
+		!strings.Contains(msg, "help()") || strings.Contains(msg, "session.") || strings.Contains(msg, "raw result is unavailable") {
+		t.Errorf("misleading history hint: %q", msg)
+	}
+	got := catalogEval(t, s, `
+		const latest = _
+		const listed = help();
+		[latest.answer, listed.includes("History vars: _1"), listed.includes("_3"),
+			dir().includes("_1"), dir().includes("_3"), reads].join("|")
+	`)
+	if got != "42|true|false|true|false|0" {
+		t.Fatalf("latest result, history listing, getter calls: %v", got)
+	}
+}
+
 func TestHostMisuseHintBudget(t *testing.T) {
 	opts := mode.Options{MisuseHints: []mode.MisuseHint{
 		{Module: "missing", Message: "Use " + strings.Repeat("读", 1024)},
