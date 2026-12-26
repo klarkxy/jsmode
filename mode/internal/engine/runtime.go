@@ -18,12 +18,21 @@ import (
 // event loop to stop and clear an interrupt before reporting EvalError.Stuck = true.
 const DefaultInterruptGrace = 150 * time.Millisecond
 
-type evalScope struct {
-	scopeID  int64
-	ctx      context.Context
-	hostCtx  context.Context
+// hostLifetime stays reachable through pending callbacks after unregisterScope.
+// A failed turn still delivers rejections, but cannot start more host work.
+type hostLifetime struct {
+	deadline time.Time
+	timed    bool
 	frameCtx context.Context
-	aborted  atomic.Bool
+	stopped  atomic.Bool
+}
+
+type evalScope struct {
+	scopeID int64
+	ctx     context.Context
+	hostCtx context.Context
+	hosts   *hostLifetime
+	aborted atomic.Bool
 
 	exitRequested  atomic.Bool
 	exitCode       atomic.Int64
@@ -59,7 +68,7 @@ func (s *evalScope) registerHostCancel(cancel context.CancelFunc) func() {
 		return nil
 	}
 	s.hostMu.Lock()
-	if s.aborted.Load() {
+	if s.aborted.Load() || s.hosts.stopped.Load() {
 		s.hostMu.Unlock()
 		cancel()
 		return nil
@@ -83,6 +92,7 @@ func (s *evalScope) cancelHostCalls() {
 		return
 	}
 	s.hostMu.Lock()
+	s.hosts.stopped.Store(true)
 	cancels := make([]context.CancelFunc, 0, len(s.hostCancels))
 	for id, fn := range s.hostCancels {
 		cancels = append(cancels, fn)
@@ -979,14 +989,15 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		return ExecResult{TurnSeq: seq}, ev
 	}
 
+	deadline, timed := ctx.Deadline()
 	scope := &evalScope{
-		scopeID:  scopeID,
-		ctx:      ctx,
-		hostCtx:  hostCtx,
-		frameCtx: opts.HostFrameCtx,
+		scopeID: scopeID,
+		ctx:     ctx,
+		hostCtx: hostCtx,
+		hosts:   &hostLifetime{deadline: deadline, timed: timed, frameCtx: opts.HostFrameCtx},
 	}
 	r.registerScope(scope)
-	r.loop.EnterScope(scopeID)
+	r.loop.EnterScope(scopeID, scope.hosts)
 	defer func() {
 		scope.takeSourceWarnings(&result)
 		r.loop.LeaveScope(scopeID)

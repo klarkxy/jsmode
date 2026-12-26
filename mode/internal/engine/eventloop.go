@@ -68,6 +68,7 @@ type EventLoopConfig struct {
 type timerEntry struct {
 	id         int64
 	ownerScope int64
+	hosts      *hostLifetime
 	interval   bool
 	immediate  bool
 	delay      time.Duration
@@ -78,8 +79,15 @@ type timerEntry struct {
 	canceled   bool
 }
 
+// Reactions and timers outlive foreground registration. Carry only the
+// limits on future host calls, never the eval's foreground authority.
+type asyncScope struct {
+	id    int64
+	hosts *hostLifetime
+}
+
 type asyncScopeFrame struct {
-	prevExec    int64
+	prevExec    asyncScope
 	prevRunning int64
 	scope       int64
 }
@@ -89,11 +97,11 @@ type loopAsyncTracker struct {
 }
 
 func (t *loopAsyncTracker) Grab() any {
-	return t.l.CurrentExecScope()
+	return asyncScope{id: t.l.CurrentExecScope(), hosts: t.l.execScope.hosts}
 }
 
 func (t *loopAsyncTracker) Resumed(v any) {
-	scope, _ := v.(int64)
+	scope, _ := v.(asyncScope)
 	t.l.pushAsyncScope(scope)
 }
 
@@ -112,7 +120,7 @@ type EventLoop struct {
 	jobs             []func(*goja.Runtime)
 	timers           map[int64]*timerEntry
 	nextTimerID      int64
-	liveScopes       map[int64]struct{}
+	liveScopes       map[int64]*hostLifetime
 	canceledScopes   map[int64]struct{}
 	runningScope     int64
 	interruptSeq     uint64
@@ -126,7 +134,7 @@ type EventLoop struct {
 	goroutineID          atomic.Uint64
 	jobActive            atomic.Bool
 	inTimer              bool
-	execScope            int64
+	execScope            asyncScope
 	asyncStack           []asyncScopeFrame
 	selfInterruptedScope int64
 
@@ -155,7 +163,7 @@ func NewEventLoop(cfg EventLoopConfig) *EventLoop {
 	l := &EventLoop{
 		vm:                 vm,
 		timers:             make(map[int64]*timerEntry),
-		liveScopes:         make(map[int64]struct{}),
+		liveScopes:         make(map[int64]*hostLifetime),
 		canceledScopes:     make(map[int64]struct{}),
 		activeInterrupts:   make(map[uint64]int64),
 		wakeupCh:           make(chan struct{}, 1),
@@ -196,12 +204,12 @@ func NewEventLoop(cfg EventLoopConfig) *EventLoop {
 }
 
 // EnterScope marks a foreground turn scope as live (in-flight, including while suspended on await).
-func (l *EventLoop) EnterScope(scope int64) {
+func (l *EventLoop) EnterScope(scope int64, hosts *hostLifetime) {
 	if scope <= 0 {
 		return
 	}
 	l.mu.Lock()
-	l.liveScopes[scope] = struct{}{}
+	l.liveScopes[scope] = hosts
 	l.mu.Unlock()
 }
 
@@ -218,8 +226,8 @@ func (l *EventLoop) LeaveScope(scope int64) {
 // CurrentExecScope returns the turn scope currently executing on the loop goroutine.
 // Must be called on the loop goroutine.
 func (l *EventLoop) CurrentExecScope() int64 {
-	if l.execScope != 0 {
-		return l.execScope
+	if l.execScope.id != 0 {
+		return l.execScope.id
 	}
 	return l.activeScope.Load()
 }
@@ -240,7 +248,7 @@ func (l *EventLoop) CurrentConsoleContext() (int64, bool) {
 	}
 	if !hasLiveSet {
 		active := l.activeScope.Load()
-		if active != 0 && (!l.inTimer || l.execScope == active) {
+		if active != 0 && (!l.inTimer || l.execScope.id == active) {
 			return active, false
 		}
 	}
@@ -259,17 +267,17 @@ func (l *EventLoop) currentOwnerScope() int64 {
 	return l.CurrentExecScope()
 }
 
-func (l *EventLoop) pushAsyncScope(scope int64) {
+func (l *EventLoop) pushAsyncScope(scope asyncScope) {
 	prevExec := l.execScope
 	l.execScope = scope
 	l.mu.Lock()
 	prevRunning := l.runningScope
-	l.runningScope = scope
+	l.runningScope = scope.id
 	l.mu.Unlock()
 	l.asyncStack = append(l.asyncStack, asyncScopeFrame{
 		prevExec:    prevExec,
 		prevRunning: prevRunning,
-		scope:       scope,
+		scope:       scope.id,
 	})
 }
 
@@ -288,6 +296,7 @@ func (l *EventLoop) popAsyncScope() {
 		return
 	}
 	top := l.asyncStack[n-1]
+	l.asyncStack[n-1] = asyncScopeFrame{}
 	l.asyncStack = l.asyncStack[:n-1]
 	l.execScope = top.prevExec
 	l.mu.Lock()
@@ -325,13 +334,14 @@ func (l *EventLoop) releaseScopeInterruptsLocked(scope int64) {
 	}
 }
 
-func (l *EventLoop) restoreScopeOnExit(stackBase int, prevExec, prevRunning, scope int64) {
+func (l *EventLoop) restoreScopeOnExit(stackBase int, prevExec asyncScope, prevRunning, scope int64) {
 	var unwound []int64
 	if len(l.asyncStack) > stackBase {
 		unwound = make([]int64, 0, len(l.asyncStack)-stackBase)
 		for i := len(l.asyncStack) - 1; i >= stackBase; i-- {
 			unwound = append(unwound, l.asyncStack[i].scope)
 		}
+		clear(l.asyncStack[stackBase:])
 		l.asyncStack = l.asyncStack[:stackBase]
 	}
 	l.execScope = prevExec
@@ -360,10 +370,10 @@ func (l *EventLoop) restoreScopeOnExit(stackBase int, prevExec, prevRunning, sco
 func (l *EventLoop) WithScopeOnLoop(scope int64, fn func()) {
 	stackBase := len(l.asyncStack)
 	prevExec := l.execScope
-	l.execScope = scope
 	l.mu.Lock()
 	prevRunning := l.runningScope
 	l.runningScope = scope
+	l.execScope = asyncScope{id: scope, hosts: l.liveScopes[scope]}
 	l.mu.Unlock()
 	defer l.restoreScopeOnExit(stackBase, prevExec, prevRunning, scope)
 	fn()
@@ -724,6 +734,7 @@ func (l *EventLoop) scheduleTimer(call goja.FunctionCall, interval bool) goja.Va
 	entry := &timerEntry{
 		id:         id,
 		ownerScope: ownerScope,
+		hosts:      l.execScope.hosts,
 		interval:   interval,
 		delay:      delay,
 		fn:         cb,
@@ -761,6 +772,7 @@ func (l *EventLoop) jsSetImmediate(call goja.FunctionCall) goja.Value {
 	entry := &timerEntry{
 		id:         id,
 		ownerScope: ownerScope,
+		hosts:      l.execScope.hosts,
 		immediate:  true,
 		fn:         cb,
 		args:       args,
@@ -859,7 +871,7 @@ func (l *EventLoop) execTimer(id int64, entry *timerEntry) {
 		l.runningScope = entry.ownerScope
 		l.mu.Unlock()
 		l.inTimer = true
-		l.execScope = entry.ownerScope
+		l.execScope = asyncScope{id: entry.ownerScope, hosts: entry.hosts}
 		defer func() {
 			l.inTimer = prevInTimer
 			l.restoreScopeOnExit(stackBase, prevExecScope, prevRunningScope, entry.ownerScope)
@@ -917,7 +929,7 @@ func (l *EventLoop) execImmediate(id int64, entry *timerEntry) {
 		l.runningScope = entry.ownerScope
 		l.mu.Unlock()
 		l.inTimer = true
-		l.execScope = entry.ownerScope
+		l.execScope = asyncScope{id: entry.ownerScope, hosts: entry.hosts}
 		defer func() {
 			l.inTimer = prevInTimer
 			l.restoreScopeOnExit(stackBase, prevExecScope, prevRunningScope, entry.ownerScope)
