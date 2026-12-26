@@ -13,18 +13,19 @@ func TestPackageHelpUsesVisibleEntryAndOwnDataOnly(t *testing.T) {
 		Summary: "public summary", Detail: "usage notes",
 		Members: map[string]string{"read": "read notes", "lazy": "no getters", "opaque": "no traps"},
 	}
-	if err := reg.RegisterSourceWithHelp(path, []byte(`
+	const source = `
 		globalThis.calls = 0;
 		module.exports = function() { calls++ };
 		module.exports.read = function() { calls++ };
 		Object.defineProperty(module.exports, "lazy", {get(){ calls++; throw Error("getter") }});
 		module.exports.opaque = new Proxy(function(){}, {get(){calls++}, ownKeys(){calls++}});
-	`), notes); err != nil {
+	`
+	if err := reg.RegisterSourceWithHelp(path, []byte(source), notes); err != nil {
 		t.Fatal(err)
 	}
 	notes.Members["read"] = "mutated input"
 	reg.ListAvailable()[0].Help.Members["read"] = "mutated output"
-	check := func(code string) {
+	check := func(reg modules.Registry, code string) {
 		t.Helper()
 		r, err := NewRuntime(RuntimeOptions{Modules: reg})
 		if err != nil {
@@ -35,7 +36,7 @@ func TestPackageHelpUsesVisibleEntryAndOwnDataOnly(t *testing.T) {
 			t.Fatalf("%s: %v", code, got.Value)
 		}
 	}
-	check(`
+	check(reg, `
 		const lazy = help("demo").includes("usage notes") && typeof calls === "undefined";
 		const demo = require("demo");
 		lazy && help(demo).includes("usage notes") && help(demo.read).includes("read notes") &&
@@ -43,30 +44,93 @@ func TestPackageHelpUsesVisibleEntryAndOwnDataOnly(t *testing.T) {
 	`)
 	if err := reg.RegisterPackage("outer", map[string]string{
 		"index.js":                   "module.exports = require('demo')",
-		"node_modules/demo/index.js": "module.exports = function(){}",
+		"node_modules/demo/index.js": source,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	check(`!help(require("outer")).includes("usage notes")`)
-	old, err := NewRuntime(RuntimeOptions{Modules: reg})
-	if err != nil {
-		t.Fatal(err)
+	check(reg, `
+		const nested = require("outer");
+		!help(nested).includes("usage notes") && !help(nested.read).includes("read notes") &&
+		help("demo").includes("not yet loaded") && !help().includes("demo (package) [loaded]")
+	`)
+	check(reg, `
+		require("outer");
+		const demo = require("demo/index.js");
+		const read = demo.read;
+		const bound = help(demo).includes("usage notes") && help(read).startsWith("demo.read\nread notes") &&
+			help("demo").includes("package, loaded") && help().includes("demo (package) [loaded]");
+		demo.read = function() {};
+		bound && require("demo") === demo && !help(demo.read).includes("read notes") &&
+			help(read).includes("read notes") && calls === 0
+	`)
+	for _, replacement := range []map[string]string{
+		{"index.js": "module.exports = function(){}"},
+		{"package.json": `{"main":"other.js"}`, "other.js": source},
+	} {
+		reg := modules.NewStaticRegistry(nil)
+		if err := reg.RegisterSourceWithHelp(path, []byte(source), notes); err != nil {
+			t.Fatal(err)
+		}
+		old, err := NewRuntime(RuntimeOptions{Modules: reg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer old.Close()
+		if err := reg.RegisterPackage("demo", replacement); err != nil {
+			t.Fatal(err)
+		}
+		if got := mustEval(t, old, `
+			const replacement = require("demo");
+			!help(replacement).includes("usage notes") && help("demo").includes("startup snapshot only") &&
+			help().includes("demo (package) [startup snapshot only]") &&
+			help("package:demo:demo").includes("usage notes")
+		`, nil); got.Value != true {
+			t.Fatalf("different entry loaded after startup inherited help: %v", replacement)
+		}
+		check(reg, `!help("demo").includes("usage notes") && !help(require("demo")).includes("usage notes")`)
 	}
-	defer old.Close()
-	if err := reg.RegisterPackage("demo", map[string]string{"index.js": "module.exports = function(){}"}); err != nil {
-		t.Fatal(err)
-	}
-	if got := mustEval(t, old, `help(require("demo")).includes("usage notes")`, nil); got.Value != false {
-		t.Fatal("different entry loaded after startup inherited help")
-	}
-	check(`!help("demo").includes("usage notes") && !help(require("demo")).includes("usage notes")`)
 	if err := reg.RegisterSourceWithHelp(path, []byte("throw Error('must not load')"), notes); err != nil {
 		t.Fatal(err)
 	}
 	if err := reg.RegisterNative("demo", nil); err != nil {
 		t.Fatal(err)
 	}
-	check(`!help("demo").includes("usage notes") && !help("package:demo:demo").includes("usage notes")`)
+	check(reg, `!help("demo").includes("usage notes") && !help("package:demo:demo").includes("usage notes")`)
+}
+
+type unverifiedHelpRegistry struct{ modules.Registry }
+
+func (unverifiedHelpRegistry) ListAvailable() []modules.ModuleInfo {
+	return []modules.ModuleInfo{{Name: "demo", Kind: "package", Help: &modules.PackageHelp{
+		Detail: "top-level notes", Members: map[string]string{"read": "read notes"},
+	}}}
+}
+
+func TestPackageHelpWithoutEntryIdentityIsStatic(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	const src = "module.exports = function() {}; module.exports.read = function() {}"
+	if err := reg.RegisterPackage("outer", map[string]string{
+		"index.js":                   "module.exports = require('demo')",
+		"node_modules/demo/index.js": src,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterSource("/node_modules/demo.js", []byte(src)); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewRuntime(RuntimeOptions{Modules: unverifiedHelpRegistry{reg}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if got := mustEval(t, r, `
+		const nested = require("outer"), top = require("demo");
+		[nested, top].every(fn => !help(fn).includes("top-level notes") && !help(fn.read).includes("read notes")) &&
+		help("demo").includes("top-level notes") && help("package:demo:demo").includes("top-level notes") &&
+		!help().includes("demo (package) [loaded]")
+	`, nil); got.Value != true {
+		t.Fatal("unverified help must remain available only as static documentation")
+	}
 }
 
 func TestPackageHelpDoesNotMaterializeErrorStack(t *testing.T) {

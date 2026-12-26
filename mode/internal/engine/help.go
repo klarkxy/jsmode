@@ -25,8 +25,8 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 	} else {
 		for _, info := range avail {
 			status := ""
-			if r.modLoader.isAvailableLoaded(info) {
-				status = " [loaded]"
+			if state := r.modLoader.availableStatus(info); state != "" {
+				status = " [" + state + "]"
 			}
 			line := fmt.Sprintf("  - %s (%s)%s", info.Name, info.Kind, status)
 			if info.Description != "" {
@@ -116,9 +116,9 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 				return r.formatNativeModuleSpecHelp(nm)
 			}
 			if pkg, ok := r.modLoader.documentedPackage(name); ok {
-				status := "not yet loaded"
-				if r.modLoader.isAvailableLoaded(pkg) {
-					status = "loaded"
+				status := r.modLoader.availableStatus(pkg)
+				if status == "" {
+					status = "not yet loaded"
 				}
 				return joinHelp(fmt.Sprintf("module %q (package, %s): %s", name, status, pkg.Description), pkg.Help.Detail)
 			}

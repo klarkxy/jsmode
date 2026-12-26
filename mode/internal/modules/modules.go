@@ -125,6 +125,8 @@ type ModuleInfo struct {
 	Kind        string `json:"kind"` // "native" or "package"
 	Description string `json:"description,omitempty"`
 	// Help is opt-in documentation for a virtual package's entry point.
+	// Only help from RegisterSourceWithHelp carries a verified entry identity.
+	// Other listings provide static help by name and ID only.
 	// It is never included in a serialized module listing.
 	Help *PackageHelp `json:"-"`
 }
@@ -146,10 +148,13 @@ type PackageHelp struct {
 	source  []byte
 }
 
+// HelpEntryID returns the canonical virtual entry, or "" for static-only
+// documentation supplied by an AvailableLister without a verified source.
+func HelpEntryID(h *PackageHelp) string { return h.entryID }
+
 // MatchesEntry checks the exact in-memory entry selected for this snapshot.
-// A custom registry may supply help without a static source to compare.
 func (h *PackageHelp) MatchesEntry(entry *ResolvedModule) bool {
-	return h.entryID == "" || (h.entryID == entry.ID && bytes.Equal(h.source, entry.Source))
+	return h.entryID != "" && h.entryID == entry.ID && bytes.Equal(h.source, entry.Source)
 }
 
 func (h *PackageHelp) clone() *PackageHelp {
@@ -383,11 +388,18 @@ func (r *StaticRegistry) ListSourcePackages() []string {
 // CanResolvePackage checks a top-level require without initializing the module.
 // Resolution can call the source loader, including for package.json metadata.
 func (r *StaticRegistry) CanResolvePackage(name string) bool {
+	return r.resolvePackage(name) != nil
+}
+
+func (r *StaticRegistry) resolvePackage(name string) *ResolvedModule {
 	if r == nil || !isValidPackageName(name) || name != strings.TrimSpace(name) {
-		return false
+		return nil
 	}
-	_, err := Resolve(r, "", "", name)
-	return err == nil
+	entry, err := Resolve(r, "", "", name)
+	if err != nil {
+		return nil
+	}
+	return entry
 }
 
 // ListAvailable returns the sorted list of all loadable native modules and virtual
@@ -424,7 +436,7 @@ func (r *StaticRegistry) ListAvailable() []ModuleInfo {
 	// Verify each in-memory candidate package actually resolves via CommonJS rules
 	// (avoiding advertising .txt-only, ESM-only, or broken-exports packages).
 	for _, pkg := range candidatePkgs {
-		if entry, err := Resolve(r, "", "", pkg); err == nil {
+		if entry := r.resolvePackage(pkg); entry != nil {
 			r.mu.RLock()
 			source := r.sources[entry.ID]
 			r.mu.RUnlock()

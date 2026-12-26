@@ -16,13 +16,21 @@ func (m *moduleLoader) documentedPackage(name string) (modules.ModuleInfo, bool)
 	return modules.ModuleInfo{}, false
 }
 
-// Associate documentation by identity only when require actually evaluates the
-// entry point. Reassigning a JS property cannot transfer its help to a new value.
-func (m *moduleLoader) recordPackageHelp(vm *goja.Runtime, name string, entry *modules.ResolvedModule, exports goja.Value) {
-	info, ok := m.documentedPackage(name)
-	if !ok || !info.Help.MatchesEntry(entry) {
-		return
+// Match once after successful initialization, even when a subpath reached
+// the entry first. Cache hits must not rebind help to reassigned properties.
+func (m *moduleLoader) recordPackageHelp(vm *goja.Runtime, entry *modules.ResolvedModule, exports goja.Value) {
+	for _, info := range m.cachedPackages {
+		if info.Help != nil && info.Help.MatchesEntry(entry) {
+			m.cache[entry.ID].packageHelp = info.Help
+			if entry.Kind == modules.KindJS {
+				m.bindPackageHelp(vm, info, exports)
+			}
+			return
+		}
 	}
+}
+
+func (m *moduleLoader) bindPackageHelp(vm *goja.Runtime, info modules.ModuleInfo, exports goja.Value) {
 	obj, ok := exports.(*goja.Object)
 	if !ok || isJSProxy(obj) {
 		return
@@ -39,11 +47,11 @@ func (m *moduleLoader) recordPackageHelp(vm *goja.Runtime, name string, entry *m
 			m.rt.recordHostDoc(fn, hostDoc{Name: label, Description: summary, Detail: detail, Builtin: true})
 		}
 	}
-	record(obj, name, info.Description, info.Help.Detail)
+	record(obj, info.Name, info.Description, info.Help.Detail)
 	for member, detail := range info.Help.Members {
 		desc := m.rt.safeOwnPropDesc(vm, obj, member)
 		if desc.exists && !desc.isAccessor {
-			record(desc.value, name+"."+member, "", detail)
+			record(desc.value, info.Name+"."+member, "", detail)
 		}
 	}
 }
