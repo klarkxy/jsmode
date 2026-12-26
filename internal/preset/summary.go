@@ -17,9 +17,9 @@ const searchGuide = "Find operations by task with help.search(query), then help(
 
 // Never embed untrusted downstream prose or schemas as instructions. The
 // words below are deliberately finite. Raw metadata stays in on-demand help.
-var taskVocabulary = strings.Fields("issue issues PR pull request review reviews repositories commits git branches browser screenshot navigate pages web search files directory database query SQL tables schema data documents tickets tasks calendar events email messages logs containers docker deployments charts images video audio media convert resize transcode books authors chapter chapters publish 小说 章节 检索 更新 排行 作者 书籍 发布 问题 缺陷 反馈 仓库 提交 评审 数据库 查询 文件 搜索 转码 图片 视频")
+var taskVocabulary = strings.Fields("issue issues PR pull request review reviews repositories commits git branches browser screenshot navigate pages web search filesystem read write edit remove list grep glob subprocess command files directory database query SQL tables schema data documents tickets tasks calendar events email messages logs containers docker deployments charts images video audio media convert resize transcode books authors chapter chapters publish inventory stock price pricing currency payments invoices orders analytics feedback bugs tests code 库存 单价 金额 商品 订单 小说 章节 检索 更新 排行 作者 书籍 发布 问题 缺陷 反馈 仓库 提交 评审 数据库 查询 文件 搜索 转码 图片 视频")
 var taskWord = regexp.MustCompile(`[a-z0-9]+`)
-var identifier = regexp.MustCompile(`^[@a-zA-Z0-9_$.-][a-zA-Z0-9_.$/@-]{0,95}$`)
+var identifier = regexp.MustCompile(`^[@\p{L}\p{N}_$.-][\p{L}\p{N}_.$/@-]{0,95}$`)
 
 func taskTerms(name, summary string) []string {
 	text := strings.ToLower(name + " " + summary)
@@ -36,16 +36,38 @@ func taskTerms(name, summary string) []string {
 type taskGroup struct {
 	label    string
 	words    []string
+	names    []string
 	priority int
 }
 
 // CapabilitySummary is a startup snapshot. Query the window for the live
 // index after list changes. No extra tool or model call is needed.
-func CapabilitySummary(reg mode.ModuleRegistry) string {
-	return summarize(mode.Capabilities(reg), SummaryBytes)
+func CapabilitySummary(reg mode.ModuleRegistry, redact func(string) string) string {
+	items := mode.Capabilities(reg)
+	if redact != nil {
+		for i := range items {
+			c := &items[i]
+			c.Summary = redact(c.Summary)
+			c.Name = redact(c.Name)
+			c.Module = redact(c.Module)
+			for j, k := range c.Keywords {
+				c.Keywords[j] = redact(k)
+			}
+		}
+	}
+	return summarize(items, SummaryBytes)
 }
 
 func summarize(items []mode.Capability, budget int) string {
+	// Order operations before applying the per-source cap, so a pinned
+	// action in a large directory is represented in its source's first words.
+	items = slices.Clone(items)
+	slices.SortFunc(items, func(a, b mode.Capability) int {
+		if n := cmp.Compare(b.Priority, a.Priority); n != 0 {
+			return n
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
 	groups := map[string]*taskGroup{}
 	partial := false
 	for _, c := range items {
@@ -62,9 +84,8 @@ func summarize(items []mode.Capability, budget int) string {
 		case "mcp":
 			label = c.Module
 			words = taskTerms(c.Name, c.Summary)
-			if identifier.MatchString(c.Name) {
-				words = append(words, c.Name)
-			}
+			// Add opaque names only after every operation has contributed
+			// its business terms, so early names cannot crowd out later purposes.
 		case "cli":
 			if !identifier.MatchString(c.Name) {
 				continue
@@ -72,12 +93,12 @@ func summarize(items []mode.Capability, budget int) string {
 			label = "cli/" + c.Name
 			words = append([]string{c.Summary}, c.Keywords...)
 		case "module", "package":
-			if strings.HasPrefix(c.Module, "mcp/") || c.Module == "mcp" {
+			if c.Source == "module" && (strings.HasPrefix(c.Module, "mcp/") || c.Module == "mcp") {
 				continue
 			}
 			label = c.Module
 			if c.Summary != "" {
-				words = []string{c.Summary}
+				words = taskTerms("", c.Summary)
 			}
 		default:
 			continue
@@ -92,11 +113,21 @@ func summarize(items []mode.Capability, budget int) string {
 			groups[label] = group
 		}
 		group.priority = max(group.priority, c.Priority)
+		if c.Source == "mcp" && identifier.MatchString(c.Name) {
+			if len(group.names) < 8 {
+				group.names = append(group.names, c.Name)
+			} else {
+				partial = true
+			}
+		}
 		for _, word := range words {
 			if len(group.words) >= 18 {
 				partial = true
 				break
 			}
+			// CLI descriptions come from explicit host configuration. Keep
+			// separators and markup out of the compact table.
+			word = strings.Join(strings.FieldsFunc(word, func(r rune) bool { return r < ' ' || strings.ContainsRune("[];<>", r) }), " ")
 			word = strings.Join(strings.Fields(word), " ")
 			if word != "" && !slices.Contains(group.words, word) {
 				group.words = append(group.words, word)
@@ -118,15 +149,38 @@ func summarize(items []mode.Capability, budget int) string {
 	})
 	var lines []string
 	left := budget - len(searchGuide) - len("Task index: .  (partial, 8192 omitted)")
+	// For a broad catalog, reserve a short cross-source vocabulary before
+	// individual service names consume the budget.
+	if len(ordered) > 16 {
+		terms := map[string]bool{}
+		for _, g := range ordered {
+			for _, word := range taskTerms(g.label, strings.Join(g.words, " ")) {
+				terms[word] = true
+			}
+		}
+		var topics []string
+		for _, term := range taskVocabulary {
+			if terms[term] {
+				topics = append(topics, term)
+			}
+		}
+		if len(topics) > 0 {
+			line := "topics [" + truncateUTF8Bytes(strings.Join(topics, ", "), 256) + "]"
+			if len(line)+2 <= left {
+				lines = append(lines, line)
+				left -= len(line) + 2
+			}
+		}
+	}
 	omitted := 0
 	for _, g := range ordered {
 		line := g.label
-		if len(g.words) > 0 {
+		if len(g.words)+len(g.names) > 0 {
 			maxLen := min(152, max(28, budget/max(len(groups), 1)-len(line)-8))
 			if g.priority > 0 {
 				maxLen = 160
 			}
-			words := strings.Join(g.words, ", ")
+			words := strings.Join(append(g.words, g.names...), ", ")
 			if len(words) > maxLen {
 				words = truncateUTF8Bytes(words, maxLen) + "…"
 				partial = true

@@ -442,13 +442,15 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	toolDesc, serverInstructions := describeMCPCapabilities(reg, hasLocalModules, virtualModules, cfg.Presets, cfg.MCPServerNames)
-	if summary := preset.CapabilitySummary(reg); summary != "" {
-		if cfg.Redact != nil {
-			summary = cfg.Redact(summary)
-		}
+	if cfg.ModuleFactory != nil {
+		// The factory replaces the startup registry. It may vary by session.
+		toolDesc, serverInstructions = describeMCPCapabilities(nil, false, nil, nil, nil)
+		toolDesc = "Capabilities vary by window. Use help.search(query). " + toolDesc
+	} else if summary := preset.CapabilitySummary(reg, redact); summary != "" {
 		toolDesc = summary + " " + toolDesc
 		serverInstructions = summary + " " + serverInstructions
 	}
+	toolDesc, serverInstructions = redact(toolDesc), redact(serverInstructions)
 
 	s.mcpServer = mcp.NewServer(&mcp.Implementation{
 		Name:    "doro",

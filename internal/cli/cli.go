@@ -681,7 +681,7 @@ func (a *App) runAgent(args []string) int {
 			return 1
 		}
 		eff := a.assembleEffectiveConfig(m, common, resolvedPresets, initialBuild.Modules)
-		eff.taskIndex = preset.CapabilitySummary(initialBuild.Registry)
+		eff.taskIndex = preset.CapabilitySummary(initialBuild.Registry, a.buildSecretScrubber(secretValues...).Redact)
 		if eff.WorkDir == "" {
 			eff.WorkDir = effectiveWD
 		}
@@ -720,7 +720,7 @@ func (a *App) runAgent(args []string) int {
 	defer buildRes.Close()
 
 	eff := a.assembleEffectiveConfig(m, common, resolvedPresets, buildRes.Modules)
-	eff.taskIndex = preset.CapabilitySummary(buildRes.Registry)
+	eff.taskIndex = preset.CapabilitySummary(buildRes.Registry, a.buildSecretScrubber(secretValues...).Redact)
 	if eff.WorkDir == "" {
 		eff.WorkDir = effectiveWD
 	}
