@@ -40,6 +40,14 @@ func TestDoroModeReceipts(t *testing.T) {
 		return integrationExample(t, "doro-mode/SKILL.md", info)
 	}
 	handler := example("js receipt") + "\nreadReceipt(inputs)"
+	for _, status := range []string{"busy", "pool_busy"} {
+		reply := call(map[string]any{"code": handler, "inputs": map[string]any{"isError": true, "structuredContent": map[string]any{"status": status, "has_result": false}}})
+		out := decodeMCPOutput(t, reply)
+		got, ok := out.Result.(map[string]any)
+		if !ok || got["kind"] != "not-run" {
+			t.Fatalf("unexpected %s classification: %+v", status, out)
+		}
+	}
 	run := func(args map[string]any, status, kind string) mcpserver.RunCodeOutput {
 		t.Helper()
 		reply := call(args)

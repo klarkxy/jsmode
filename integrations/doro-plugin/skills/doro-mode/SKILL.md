@@ -41,12 +41,14 @@ Prefer `run_code` over chaining many individual tool calls or writing brittle on
 In the **caller**, run `readReceipt(reply)` on the MCP response, including errors.
 Keep the receipt for its `notice`, `error`, logs and session metadata. If transport
 fails or the receipt is missing, check what happened before retrying a write.
+`busy` and `pool_busy` reject a request before execution. Keep the error details.
+Only `session_archived` signals the first step of archive wake-up.
 
 ```js receipt
 function readReceipt(reply) {
   const r = reply?.structuredContent;
   if (!r || typeof r.has_result !== "boolean") throw new Error("Missing run_code receipt");
-  if (r.status === "session_archived") return {kind: "not-run", receipt: r};
+  if (["session_archived", "busy", "pool_busy"].includes(r.status)) return {kind: "not-run", receipt: r};
   if (reply.isError || r.status !== "completed") return {kind: "error", receipt: r};
   if (!r.has_result) return {kind: "no-result", receipt: r};
   if (r.is_undefined) return {kind: "undefined", receipt: r};
