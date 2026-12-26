@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -18,11 +19,26 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+const shopUsage = "usage: shopctl serve svc_a|svc_b OR shopctl cents <0..4294967295>"
+
+// Only the documented standalone name takes over no-argument and help runs.
+func shopHelp(path string, args []string) bool {
+	name := filepath.Base(path)
+	if !strings.EqualFold(name, "shopctl") && !strings.EqualFold(name, "shopctl.exe") {
+		return false
+	}
+	return len(args) == 0 || len(args) == 1 && (args[0] == "--help" || args[0] == "-h")
+}
+
 // Like internal/preset's parity helper, make the test binary itself usable
 // as a local fixture. The same inputs can be mounted by an independent host
 // without an installed business CLI, an account, or a listening port.
 func TestMain(m *testing.M) {
 	args := os.Args[1:]
+	if shopHelp(os.Args[0], args) {
+		fmt.Println(shopUsage)
+		return
+	}
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
 		os.Exit(m.Run())
 	}
@@ -45,8 +61,21 @@ func TestMain(m *testing.M) {
 			}
 		}
 	}
-	fmt.Fprintln(os.Stderr, "usage: shopctl serve svc_a|svc_b OR shopctl cents <0..4294967295>")
+	fmt.Fprintln(os.Stderr, shopUsage)
 	os.Exit(2)
+}
+
+func TestShopHelp(t *testing.T) {
+	for _, args := range [][]string{nil, {"--help"}, {"-h"}} {
+		if !shopHelp("shopctl", args) || !shopHelp("bin/shopctl.exe", args) || shopHelp("eval.test", args) {
+			t.Errorf("wrong help dispatch for %q", args)
+		}
+	}
+	for _, flag := range []string{"-test.run=TestShopStdio", "-eval-fixtures", "-eval-observation", "cents", "serve"} {
+		if shopHelp("shopctl", []string{flag}) {
+			t.Errorf("unexpected help for %s", flag)
+		}
+	}
 }
 
 func TestShopStdio(t *testing.T) {
