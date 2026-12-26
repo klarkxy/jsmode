@@ -60,6 +60,20 @@ func TestFileMisuseRecovery(t *testing.T) {
 			check(`(await fs.read(path, {maxBytes: 6})).truncated`, true)
 			check(`(await fs.read(path, {startLine: 2, endLine: 2})).content.trim()`, "beta")
 
+			misuse(`await fs.read("private", "utf8")`, "opts must be an object", `help("function:fs:read")`)
+			misuse(`await fs.read(undefined)`, "undefined", `help("function:fs:read")`)
+			misuse(`await fs.read(path, {maxBytes: Promise.resolve(10)})`, "Promise", "await", `help("function:fs:read")`)
+			misuse(`await fs.read(path, {["/private/".repeat(500)]: Promise.resolve(10)})`, "arg[1]", "await")
+			misuse(`await fs.read(path, {get maxBytes() { throw Error("private") }})`, "arg[1]", "failed reading argument property")
+			misuse(`await fs.read(path, new Proxy({}, {ownKeys(){throw Error("private")}}))`, "arg[1]", "failed reading argument property")
+			check(`help("function:fs:read").includes("maxBytes")`, true)
+			misuse(`await fs.grep("a", {mode: "private"})`, "mode must be one of", `help("function:fs:grep")`)
+			misuse(`await fs.grep("[private", {regex: true})`, "invalid grep regex", `help("function:fs:grep")`)
+			_, err = s.Submit(t.Context(), mode.Request{Code: `await fs.read(23)`})
+			if !errors.Is(err, mode.ErrInvalidArgument) {
+				t.Fatalf("lost argument error: %v", err)
+			}
+
 			if msg := misuse(`fs.mkdirSync("private")`, "help.search"); strings.Contains(msg, "fs.mkdir(") {
 				t.Fatal(msg)
 			}
@@ -72,6 +86,7 @@ func TestFileMisuseRecovery(t *testing.T) {
 				}
 			} else {
 				misuse(`fs.writeFileSync("private", "x")`, "await fs.write(path, content)", "help(fs.write)")
+				misuse(`await require("exec").run("private", "private")`, "array of strings", `help("function:exec:run")`)
 				misuse(`require("exec").execSync("private")`, "await exec.run(cmd, args)", "help(exec.run)")
 			}
 		})

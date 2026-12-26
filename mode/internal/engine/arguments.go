@@ -6,6 +6,7 @@ import (
 	"math"
 	"reflect"
 	"strconv"
+	"strings"
 
 	"github.com/dop251/goja"
 )
@@ -26,6 +27,16 @@ func (s *jsExtractState) fail(cause error, path valuePath, msg string) error {
 		Path:     string(path),
 		Message:  msg,
 	}
+}
+
+// Keep the full path on InputError for the host. Object keys in JS arguments
+// may themselves be private paths or credentials, so only show indices in JS.
+func argumentMessage(err error) string {
+	if detail, ok := err.(*InputError); ok && detail.Path != "" {
+		indices, _, _ := strings.Cut(detail.Path, ".")
+		return trimToUTF8Bytes(indices, 64) + ": " + detail.Message
+	}
+	return err.Error()
 }
 
 func (s *jsExtractState) addBytes(n int, path valuePath) error {
@@ -57,7 +68,7 @@ func (s *jsExtractState) checkDepth(depth int, path valuePath) error {
 	return nil
 }
 
-func extractJSArgs(objectProto *goja.Object, rawArgs []goja.Value, limits InputLimits) ([]any, error) {
+func extractJSArgs(vm *goja.Runtime, objectProto *goja.Object, rawArgs []goja.Value, limits InputLimits) ([]any, error) {
 	if len(rawArgs) == 0 {
 		return []any{}, nil
 	}
@@ -68,13 +79,23 @@ func extractJSArgs(objectProto *goja.Object, rawArgs []goja.Value, limits InputL
 	}
 	root := rootValuePath("arg")
 	out := make([]any, len(rawArgs))
-	for i, arg := range rawArgs {
-		path := root.index(i)
-		v, err := st.extract(arg, 0, path)
-		if err != nil {
-			return nil, err
+	// Let goja unwind a throwing getter or Proxy trap before constructing
+	// the TypeError. A bare Go recover can leave the VM in the getter's frame.
+	var path valuePath
+	var err error
+	if ex := vm.Try(func() {
+		for i, arg := range rawArgs {
+			path = root.index(i)
+			out[i], err = st.extract(arg, 0, path)
+			if err != nil {
+				return
+			}
 		}
-		out[i] = v
+	}); ex != nil {
+		return nil, st.fail(ErrUnsupportedType, path, "failed reading argument property; pass plain JSON data")
+	}
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -188,6 +209,12 @@ func (s *jsExtractState) extractObject(obj *goja.Object, depth int, path valuePa
 		return nil, s.fail(ErrUnsupportedType, path, "functions cannot be passed as arguments to host functions")
 	}
 
+	// A real Promise cannot cross the JSON boundary. Avoid consulting user
+	// properties (including constructor and then) or guessing from its name.
+	if obj.ExportType() == reflect.TypeFor[*goja.Promise]() {
+		return nil, s.fail(ErrUnsupportedType, path, "Promise is not a JSON argument. Use await on the existing Promise first, or await Promise.all(...) for a list")
+	}
+
 	cls := obj.ClassName()
 	switch cls {
 	case "Array":
@@ -203,11 +230,7 @@ func (s *jsExtractState) extractObject(obj *goja.Object, depth int, path valuePa
 		s.visiting[obj] = struct{}{}
 		defer delete(s.visiting, obj)
 
-		lenVal, err := safeGetPropErr(obj, "length")
-		if err != nil {
-			return nil, s.fail(ErrUnsupportedType, path, fmt.Sprintf("failed reading array length: %v", err))
-		}
-		rawLen := lenVal.ToInteger()
+		rawLen := obj.Get("length").ToInteger()
 		if rawLen < 0 || (s.limits.MaxBytes > 0 && rawLen > int64(s.limits.MaxBytes)) {
 			return nil, s.fail(
 				ErrInputSizeExceeded,
@@ -224,10 +247,7 @@ func (s *jsExtractState) extractObject(obj *goja.Object, depth int, path valuePa
 					return nil, err
 				}
 			}
-			elemVal, err := safeGetPropErr(obj, strconv.Itoa(i))
-			if err != nil {
-				return nil, s.fail(ErrUnsupportedType, childPath, fmt.Sprintf("failed reading array element: %v", err))
-			}
+			elemVal := obj.Get(strconv.Itoa(i))
 			elem, err := s.extract(elemVal, depth+1, childPath)
 			if err != nil {
 				return nil, err
@@ -241,7 +261,7 @@ func (s *jsExtractState) extractObject(obj *goja.Object, depth int, path valuePa
 			return nil, s.fail(
 				ErrUnsupportedType,
 				path,
-				fmt.Sprintf("unsupported non-plain JS object (%s); pass plain JSON objects, arrays, or primitives", describeJSObject(obj)),
+				"unsupported non-plain JS object; pass plain JSON objects, arrays, or primitives",
 			)
 		}
 		if err := s.checkDepth(depth+1, path); err != nil {
@@ -256,10 +276,7 @@ func (s *jsExtractState) extractObject(obj *goja.Object, depth int, path valuePa
 		s.visiting[obj] = struct{}{}
 		defer delete(s.visiting, obj)
 
-		keys, err := safeObjectKeys(obj)
-		if err != nil {
-			return nil, s.fail(ErrUnsupportedType, path, fmt.Sprintf("failed enumerating object keys: %v", err))
-		}
+		keys := obj.Keys()
 		res := make(map[string]any, len(keys))
 		for i, k := range keys {
 			sep := 1
@@ -270,10 +287,7 @@ func (s *jsExtractState) extractObject(obj *goja.Object, depth int, path valuePa
 			if err := s.addBytes(len(k)+2+sep, childPath); err != nil {
 				return nil, err
 			}
-			propVal, err := safeGetPropErr(obj, k)
-			if err != nil {
-				return nil, s.fail(ErrUnsupportedType, childPath, fmt.Sprintf("failed reading property %q: %v", k, err))
-			}
+			propVal := obj.Get(k)
 			extracted, err := s.extract(propVal, depth+1, childPath)
 			if err != nil {
 				return nil, err

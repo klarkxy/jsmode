@@ -547,6 +547,31 @@ func (r *Runtime) enrichRuntimeError(ev *EvalError) {
 	}
 }
 
+// A diagnostic name alone need not identify a public export. Only link to a
+// catalog entry when it is the same callable, including calls via a facade.
+func (r *Runtime) argumentHint(fn *HostFunc) string {
+	name := fn.Name()
+	module, member, ok := strings.Cut(name, ".")
+	if ok && len(name) <= 64 && r.modLoader.visibleFunction(module, member) == fn {
+		id := jsStringLiteral("function:" + module + ":" + member)
+		if len(id) <= maxHintBytes-64 {
+			return " (hint: check arguments with help(" + id + "))"
+		}
+	}
+	return " (hint: pass the called function to help() to inspect its arguments)"
+}
+
+func (r *Runtime) historyHint() string {
+	hint := "The raw result is unavailable in this VM. Check help() for recent _n names or use a saved binding."
+	if r.modLoader.visibleFunction("session", "history") != nil {
+		hint += ` With session = require("session"), inspect turn summaries with await session.history().`
+	}
+	if r.modLoader.visibleFunction("session", "archive") != nil && r.modLoader.visibleFunction("session", "restore") != nil {
+		hint += " After an archive, check await session.archive() and use await session.restore(name) for a saved binding. This does not restore _n."
+	}
+	return hint
+}
+
 func (r *Runtime) runtimeHint(message string) string {
 	switch message {
 	case "ReferenceError: fs is not defined":
@@ -555,6 +580,11 @@ func (r *Runtime) runtimeHint(message string) string {
 		return r.requireHint("child_process")
 	case "ReferenceError: process is not defined":
 		return r.requireHint("node:process")
+	}
+	if ref, ok := strings.CutPrefix(message, "ReferenceError: "); ok {
+		if name, ok := strings.CutSuffix(ref, " is not defined"); ok && name != "_error" && isReservedHistoryVarName(name) {
+			return r.historyHint()
+		}
 	}
 	member := extractMissingMember(message)
 	if member == "" {

@@ -68,13 +68,16 @@ func TestExtractedPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = extractJSArgs(proto, []goja.Value{goja.Null(), v}, InputLimits{})
+	_, err = extractJSArgs(vm, proto, []goja.Value{goja.Null(), v}, InputLimits{})
 	expectInputPath(t, err, ErrInvalidArgument, ErrUnsupportedType, "arg[1][1].data[1]")
+	if msg := argumentMessage(err); !strings.HasPrefix(msg, "arg[1][1]:") || strings.Contains(msg, "data") {
+		t.Fatalf("JS diagnostic should omit object keys: %s", msg)
+	}
 	valid, err := vm.RunString(`[{ok:1},{data:[2,"string"]}]`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	args, err := extractJSArgs(proto, []goja.Value{valid}, InputLimits{})
+	args, err := extractJSArgs(vm, proto, []goja.Value{valid}, InputLimits{})
 	want := []any{[]any{map[string]any{"ok": int64(1)}, map[string]any{"data": []any{int64(2), "string"}}}}
 	if err != nil || !reflect.DeepEqual(args, want) {
 		t.Fatalf("arguments: %#v %v", args, err)
