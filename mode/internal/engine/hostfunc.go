@@ -323,14 +323,7 @@ func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path valu
 		for i, item := range pv.arrVal {
 			elems[i] = r.materializeValue(vm, item, path.index(i), isNative)
 		}
-		arr := vm.NewArray(elems...)
-		for _, prop := range pv.objVal {
-			v := r.materializeValue(vm, prop.val, nil, false)
-			if err := arr.DefineDataProperty(prop.key, v, goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE); err != nil {
-				panic(err)
-			}
-		}
-		return arr
+		return vm.NewArray(elems...)
 	case kindObject:
 		return r.materializeObject(vm, pv.objVal, path, isNative)
 	case kindHostFunc:
@@ -377,7 +370,11 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			if retErr != nil {
 				panic(newJSHostError(vm, name, retErr))
 			}
-			return r.deliverHostResult(vm, ownerScope, retNode, warning)
+			v, err := r.deliverHostResult(vm, ownerScope, retNode, warning)
+			if err != nil {
+				panic(newJSHostError(vm, name, err))
+			}
+			return v
 		}
 
 		// Default async path: create Promise on the event loop, run business handler
@@ -434,7 +431,12 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			}
 
 			scheduleSettle(func(vm *goja.Runtime) {
-				_ = resolve(r.deliverHostResult(vm, ownerScope, retNode, warning))
+				value, err := r.deliverHostResult(vm, ownerScope, retNode, warning)
+				if err != nil {
+					_ = reject(newJSHostError(vm, name, err))
+					return
+				}
+				_ = resolve(value)
 			})
 		}()
 

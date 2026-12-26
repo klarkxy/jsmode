@@ -32,7 +32,8 @@ type evalScope struct {
 	nextHostID  uint64
 	hostCancels map[uint64]context.CancelFunc
 
-	// Event-loop owned, just like the JS values delivered to this turn.
+	outcomeSent atomic.Bool
+	// Guarded by hostMu, including when an interrupt detaches the loop.
 	sourceWarnings        []SourceWarning
 	sourceWarningsDropped int
 }
@@ -888,7 +889,7 @@ func (r *Runtime) reserveTurn(minSeq int64) (int64, error) {
 // EvalWithOptions compiles and evaluates one turn of JS code with optional per-turn hooks.
 // Supports reentrant/nested evaluations on the same Runtime while an outer turn is suspended
 // on an async await (with empty JS call stack).
-func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[string]any, opts EvalOptions) (ExecResult, error) {
+func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[string]any, opts EvalOptions) (result ExecResult, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -969,6 +970,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 	r.registerScope(scope)
 	r.loop.EnterScope(scopeID)
 	defer func() {
+		scope.takeSourceWarnings(&result)
 		r.loop.LeaveScope(scopeID)
 		r.unregisterScope(scopeID)
 	}()
@@ -998,14 +1000,10 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		err error
 	}
 	doneCh := make(chan outcome, 1)
-	var outcomeSent atomic.Bool
 	sendOutcome := func(out outcome) {
-		if !outcomeSent.CompareAndSwap(false, true) {
+		if !scope.outcomeSent.CompareAndSwap(false, true) {
 			return
 		}
-		out.res.SourceWarnings = scope.sourceWarnings
-		out.res.SourceWarningsDropped = scope.sourceWarningsDropped
-		scope.sourceWarnings = nil
 		select {
 		case doneCh <- out:
 		default:
