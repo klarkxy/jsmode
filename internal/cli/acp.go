@@ -376,6 +376,12 @@ func (a *App) runACP(args []string) int {
 			if buildErr != nil {
 				return mode.Options{}, nil, buildErr
 			}
+			if len(sessCommon.CLI) > 0 {
+				if err := addCLIMetadata(perSessRes.Registry, sessCommon, preset.NewSecretScrubberFromEnv(os.Environ(), baseSecrets...)); err != nil {
+					_ = perSessRes.Close()
+					return mode.Options{}, nil, err
+				}
+			}
 			if sharedRegistry != nil {
 				reg := perSessRes.EnsureRegistry(loader)
 				for _, name := range sharedRegistry.ListNative() {

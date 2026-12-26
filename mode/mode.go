@@ -99,6 +99,7 @@ const (
 // Controlled module registry boundary types.
 type (
 	SourceLoader     = modules.SourceLoader
+	OriginLoader     = modules.OriginLoader
 	SourceLoaderFunc = modules.SourceLoaderFunc
 	PackageLister    = modules.PackageLister
 	NativeModule     = modules.NativeModule
@@ -130,6 +131,12 @@ func Capabilities(reg ModuleRegistry) []Capability {
 // NewStaticRegistry creates an empty in-memory controlled module registry.
 func NewStaticRegistry(loader SourceLoader) *StaticRegistry {
 	return modules.NewStaticRegistry(loader)
+}
+
+// LoadSourceWithOrigin lets registry overlays forward optional reload support
+// without changing the source identity or granting it to ordinary loaders.
+func LoadSourceWithOrigin(reg ModuleRegistry, virtualPath string) ([]byte, string, error) {
+	return modules.LoadSourceWithOrigin(reg, virtualPath)
 }
 
 // ResolveVirtualPath resolves a CommonJS path inside pure POSIX virtual space rooted at "/".

@@ -2,15 +2,17 @@
 
 `doro mcp` works with any MCP-compatible Agent Harness. Use the portable **Agent Plugins 1.1.0** bundle ([`doro-plugin/`](./doro-plugin/README.md)), inline CLI flags, or a minimal JSON config file (`doro mcp --config doro.json`, see [`doro.mcp.example.json`](./doro.mcp.example.json)).
 
-For standalone MCP setups (without a plugin loader), install the universal Skill [`doro-code-mode/SKILL.md`](./doro-code-mode/SKILL.md) alongside the MCP server so the model knows how to discover mounted capabilities (`help()`, `require.available()`), avoid common evaluation pitfalls, use `session: "new"` in parallel swarms, and handle two-beat `session_archived` wake-ups.
+For standalone MCP setups (without a plugin loader), install the universal doro mode Skill [`doro-mode/SKILL.md`](./doro-mode/SKILL.md) alongside the MCP server so the model knows how to discover mounted capabilities (`help()`, `require.available()`), avoid common evaluation pitfalls, use `session: "new"` in parallel swarms, and handle two-beat `session_archived` wake-ups.
 
 ---
+
+Upgrading an existing installation? Follow the [doro mode migration checklist](./MIGRATION.md) to preserve custom rules and verify that only one copy loads.
 
 ## 0. Universal Agent Plugin (Agent Plugins 1.1.0 — Recommended)
 
 [`integrations/doro-plugin/`](./doro-plugin/README.md) is a portable [Agent Plugins 1.1.0](https://agent-plugins.org/) package containing:
 - `plugin.json` (`1.1.0/plugin.schema.json`) & `mcp.json` (`1.1.0/mcp.schema.json`)
-- `skills/doro-code-mode/SKILL.md` (progressive-disclosure skill)
+- `skills/doro-mode/SKILL.md` (progressive-disclosure skill)
 - `mcp_config.json` & `rules/AGENTS.md` (Antigravity compatibility & concise routing rule)
 
 Install `integrations/doro-plugin/` directly in any Agent Plugins 1.1-compatible client (or copy it to `~/.gemini/config/plugins/doro/` on Antigravity).
@@ -70,7 +72,7 @@ args = ["mcp", "--preset", "coding"]
 Copy [`integrations/doro-plugin/`](./doro-plugin/README.md) to `~/.gemini/config/plugins/doro/` (`%USERPROFILE%\.gemini\config\plugins\doro\` on Windows), and remove any duplicate standalone `"doro"` entry from `~/.gemini/config/mcp_config.json`. This bundles:
 - `plugin.json` & `mcp.json` (Agent Plugins 1.1.0 standard, server key `mode`, tool `run_code`) plus `mcp_config.json` (eager-loaded `run_code` fallback for Antigravity installations with the Agent Plugins spec flag off)
 - `rules/AGENTS.md` (concise routing rule so Antigravity reaches for `doro` when scripting/filtering beats chaining tools)
-- `skills/doro-code-mode/SKILL.md` (progressive-disclosure usage, exploration, and session lifecycle guide)
+- `skills/doro-mode/SKILL.md` (progressive-disclosure usage, exploration, and session lifecycle guide)
 
 > Tip: add `"--workdir", "/path/to/code"` to `args` (or set `workdirs` in `~/.doro/config.json`) if your host spawns plugin MCP servers from `$HOME` rather than your project directory.
 
@@ -89,7 +91,7 @@ Add to your Antigravity MCP configuration (`~/.gemini/config/mcp_config.json`):
 }
 ```
 
-Copy `integrations/doro-code-mode/SKILL.md` to your skills directory (e.g. `~/.agents/skills/doro-code-mode/SKILL.md`).
+Copy `integrations/doro-mode/SKILL.md` to your skills directory (e.g. `~/.agents/skills/doro-mode/SKILL.md`).
 
 ## 5. DSH (DeepSeek Harness)
 

@@ -243,6 +243,10 @@ func (o *overlayRegistry) LookupNative(name string) (*mode.NativeModule, bool) {
 	return nil, false
 }
 
+func (o *overlayRegistry) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
+	return mode.LoadSourceWithOrigin(o.base, virtualPath)
+}
+
 func (o *overlayRegistry) LoadSource(virtualPath string) ([]byte, error) {
 	if o.base != nil {
 		return o.base.LoadSource(virtualPath)
@@ -285,12 +289,10 @@ func (o *overlayRegistry) ListAvailable() []mode.ModuleInfo {
 			}
 		}
 	}
-	if _, exists := seen[o.name]; !exists {
-		seen[o.name] = mode.ModuleInfo{
-			Name:        o.name,
-			Kind:        "native",
-			Description: "ACP user participant (user.name, user.status(), async user.ask(question, opts?))",
-		}
+	seen[o.name] = mode.ModuleInfo{
+		Name:        o.name,
+		Kind:        "native",
+		Description: "ACP user participant (user.name, user.status(), async user.ask(question, opts?))",
 	}
 	out := make([]mode.ModuleInfo, 0, len(seen))
 	for _, info := range seen {

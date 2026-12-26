@@ -45,6 +45,7 @@ type CommonFlags struct {
 	ConfineWorkDirSet bool
 	Guardrails        preset.PathGuardConfig
 	MCPServers        []string
+	CLI               []CLIDeclaration
 	TrustMode         bool
 	Timeout           time.Duration
 	MaxResultBytes    int
@@ -160,6 +161,9 @@ type EffectiveConfig struct {
 
 // Validate checks shared numeric bounds and flag syntax across all modes.
 func (f CommonFlags) Validate(m Mode) error {
+	if err := validateDeclarations(f.CLI); err != nil {
+		return err
+	}
 	if f.Timeout < 0 {
 		return fmt.Errorf("--timeout must be >= 0 (0 = unlimited; got %s)", f.Timeout)
 	}
@@ -272,6 +276,7 @@ func registerCommonFlags(fs *flag.FlagSet, dst *CommonFlags, presetsFlag *preset
 	fs.StringVar(&dst.ModulesDir, "modules-dir", "", "optional local directory mounted as read-only virtual CommonJS modules")
 	fs.Var(&workdirListFlag{dst: dst}, "workdir", "workspace root directory for presets such as coding (repeatable or comma-separated; first is initial cwd)")
 	fs.BoolVar(&dst.ConfineWorkDir, "confine-workdir", false, "strictly confine fs.* and exec cwd to configured --workdir directories (including symlink/junction checks)")
+	fs.Func("cli", "describe an existing command for discovery: name=purpose (repeatable, requires exec)", dst.declareCLI)
 	fs.Var((*mcpServerListFlag)(&dst.MCPServers), "mcp-server", "mount a downstream MCP server as name=url or name=stdio:cmd (repeatable)")
 	fs.BoolVar(&dst.TrustMode, "trust-mode", true, "enable trusted in-process JS execution (default true / YOLO in v0.1; pass --trust-mode=false to refuse)")
 	fs.DurationVar(&dst.Timeout, "timeout", dst.Timeout, "per-call JavaScript execution timeout (0 = unlimited)")

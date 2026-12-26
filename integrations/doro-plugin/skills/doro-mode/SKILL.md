@@ -1,9 +1,9 @@
 ---
-name: doro-code-mode
-description: Use doro's `run_code` MCP JavaScript window for multi-step analysis, batch inspection, data transformation, stateful cross-turn scripting, and cross-platform command orchestration across any Agent Harness.
+name: doro-mode
+description: Use doro mode (MCP `run_code`) for batch analysis, data transformation and cross-turn reuse of variables in a persistent JavaScript window.
 ---
 
-# Using `doro` Code Mode (`run_code`)
+# doro mode (`run_code`)
 
 `doro mcp` exposes a single `run_code` tool backed by a persistent JavaScript window (powered by goja) with host-mounted capabilities (such as `--preset coding`, local CommonJS modules, or bridged downstream MCP servers).
 
