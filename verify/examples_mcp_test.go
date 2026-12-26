@@ -79,7 +79,13 @@ func TestExamplesMCP(t *testing.T) {
 	if len(list.Tools) != 1 || list.Tools[0].Name != "run_code" || !strings.Contains(list.Tools[0].Description, "help") {
 		t.Fatalf("expected one run_code tool with discovery guidance: %+v", list.Tools)
 	}
-	t.Log("run_code:", list.Tools[0].Description)
+	desc := list.Tools[0].Description
+	for _, term := range []string{"mcp/q7", "库存", "mcp/b2", "单价"} {
+		if !strings.Contains(desc, term) {
+			t.Fatalf("missing task term %q before first call: %s", term, desc)
+		}
+	}
+	t.Log("run_code:", desc)
 
 	script := func(name string) string {
 		t.Helper()
@@ -120,7 +126,7 @@ func TestExamplesMCP(t *testing.T) {
 		t.Fatalf("readonly advertised command execution: %+v", out)
 	}
 	denied := call("", `require("exec")`, nil)
-	if denied.Status != "runtime_error" || denied.Error == nil || !strings.Contains(denied.Error.Message, "exec") {
+	if denied.Status != "runtime_error" || denied.Error == nil || !strings.Contains(denied.Error.Message, "module not found") || strings.Contains(denied.Error.Message, "exec") {
 		t.Fatalf("readonly unexpectedly exposed exec: %+v", denied)
 	}
 	checkCalls(0)
@@ -134,8 +140,8 @@ func TestExamplesMCP(t *testing.T) {
 		turn++
 		if turn == 1 {
 			sessionID = out.SessionID
-			// One detail for mcp.servers and two per alias (tools and call).
-			if len(out.Logs) != 5 || out.LogsTruncated {
+			// One operation description per business query, before tools/call.
+			if len(out.Logs) != 2 || out.LogsTruncated {
 				t.Fatalf("incomplete discovery guide: %+v", out)
 			}
 		}

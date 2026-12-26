@@ -131,10 +131,10 @@ go test -count=1 -v ./verify -run '^TestExamplesMCP$'
 | 3 · [换预算](mcp/budget.js) | `{"budgetCents":1000}` | 3 件，975 分 | 0 |
 | 4 · [复查](mcp/budget.js) | `{"budgetCents":2000}` | 库存限制为 4 件，1300 分 | 0 |
 
-第一轮用 `help.search("mcp.servers")` 查找入口，用 `help(match.id)` 核对调用方式，
-再逐个检查 `mcp/<别名>.tools` 和 `.call`。通过 `tools()` 读取工具说明和输入结构，
-按用途选择唯一的模块和工具，确认 `sku` 是字符串。第二轮才并行调用服务，
-之后直接复用窗口里的 `quote`。
+第一轮分别调用 `help.search("库存")` 和 `help.search("单价")`，从 `source === "mcp"` 的结果中
+选择唯一的已列出操作。`help(match.id)` 显示调用方式和参数，再用对应模块的 `tools()` 核对
+当前工具确实存在并接受字符串 `sku`。此例要求目录完整且能在一页内查完，发现 `partial` 或
+`truncated` 即停止。第二轮才并行调用服务，之后直接复用窗口里的 `quote`。
 
 将第一轮的 `stockQuery` 改成 `快递` 会得到 `0 matches`，改成 `lookup` 会得到
 `2 matches`。两种情况都停止。只读预设无法加载 `exec`，下游服务由宿主单独挂载。

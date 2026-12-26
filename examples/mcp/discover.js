@@ -1,35 +1,24 @@
-// Resolve the bridge functions before asking each server for metadata.
-function inspect(module, name) {
-  const page = help.search(module + "." + name);
-  const match = page.matches.find(item =>
-    item.source === "function" && item.module === module && item.name === name);
-  if (!match) throw new Error("missing entry: " + module + "." + name);
-  console.log(help(match.id));
-}
-
-inspect("mcp", "servers");
-const catalog = [];
-for (const alias of require("mcp").servers()) {
-  const module = "mcp/" + alias;
-  inspect(module, "tools");
-  inspect(module, "call");
-  for (const tool of await require(module).tools()) {
-    catalog.push({ module, tool });
-  }
-}
-
-// Both services export lookup. Keep the module name with the operation.
-function select(query) {
-  const matches = catalog.filter(({ tool }) =>
-    tool.name === query || tool.description.includes(query));
+// Ask for the task, then inspect the indexed operation and its live schema.
+// This example requires a unique match across two small, complete catalogs.
+async function select(query) {
+  const page = help.search(query);
+  const matches = page.matches.filter(item => item.source === "mcp");
+  if (page.partial || page.truncated) throw new Error("search incomplete");
   if (matches.length !== 1) throw new Error(query + ": " + matches.length + " matches");
-  const { module, tool } = matches[0];
-  if (tool.inputSchema?.properties?.sku?.type !== "string") {
-    throw new Error("expected a string sku");
+  const match = matches[0];
+  if (match.status !== "listed") throw new Error("refresh the service directory");
+  console.log(help(match.id));
+
+  // Both services export lookup. Keep the module name with the operation.
+  const { module, name } = match;
+  const tools = await require(module).tools();
+  const tool = tools.find(item => item.name === name);
+  if (tool?.inputSchema?.properties?.sku?.type !== "string") {
+    throw new Error("expected a current tool with a string sku");
   }
-  return { module, name: tool.name };
+  return { module, name };
 }
 
-const stock = select(inputs.stockQuery);
-const price = select(inputs.priceQuery);
+const stock = await select(inputs.stockQuery);
+const price = await select(inputs.priceQuery);
 ({ stock, price });
