@@ -98,14 +98,17 @@ func TestMissingAndFailedSourceAreNotRetried(t *testing.T) {
 	for _, tc := range []struct {
 		origin, program, reason string
 	}{
-		{"empty", "", "adjacent"},
+		{"empty", "", ""},
 		{"broken", `throw new Error("simulated initialization failure")`, "simulated initialization failure"},
 	} {
 		lib := &sample.Source{Origin: tc.origin, Program: tc.program}
 		s := openWindow(t, mode.NewStaticRegistry(lib))
 		r, err := s.Submit(t.Context(), mode.Request{Code: load + run, Timeout: 5 * time.Second,
 			Inputs: map[string]any{"source": good.Origin, "capabilities": []string{"fs"}}})
-		if !errors.Is(err, mode.ErrRuntime) || !strings.Contains(err.Error(), tc.reason) ||
+		// Missing dependencies are classified without echoing the requested
+		// specifier into client diagnostics. Initialization errors retain their cause.
+		if !errors.Is(err, mode.ErrRuntime) || (tc.program == "" && !errors.Is(err, mode.ErrModuleNotFound)) ||
+			(tc.program != "" && !strings.Contains(err.Error(), tc.reason)) ||
 			len(r.Logs)+len(r.BackgroundLogs) != 0 {
 			t.Fatalf("%s: expected silent failure, status %s", tc.origin, r.Status)
 		}
