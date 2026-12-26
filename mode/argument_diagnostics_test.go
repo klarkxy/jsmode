@@ -8,7 +8,6 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/dop251/goja"
 	"github.com/klarkxy/doro/mode"
 	"github.com/klarkxy/doro/mode/internal/engine"
 )
@@ -72,10 +71,9 @@ func TestSyncArgumentException(t *testing.T) {
 		const original = Promise.prototype.then
 		Promise.prototype.then = function() { Promise.prototype.then = original; inputs.fn() }
 		1`, Inputs: map[string]any{"fn": fn}})
-	var ex *goja.Exception
 	var detail *engine.InputError
 	if !errors.Is(err, mode.ErrRuntime) || !errors.Is(err, mode.ErrInvalidArgument) ||
-		!errors.As(err, &detail) || detail != cause || !errors.As(err, &ex) || res.Error == nil || len(res.Error.Stack) == 0 {
+		!errors.As(err, &detail) || detail != cause || res.Error == nil || len(res.Error.Stack) == 0 {
 		t.Fatalf("lost exception, stack or host cause: %+v, %v", res.Error, err)
 	}
 	if catalogEval(t, s, `String(_error).includes("private") || typeof _error.value.Unwrap === "function"`) != false {

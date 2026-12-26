@@ -7,7 +7,29 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/dop251/goja"
 )
+
+// Only the engine knows the concrete JS exception type. The public
+// session test independently checks its exposed stack and host cause.
+func TestSyncArgumentExceptionChain(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	cause := &InputError{Category: ErrInvalidArgument, Path: "arg[0]", Message: "bad input"}
+	fn := NewSyncFunc("check", func(context.Context, []any) (any, error) { return nil, cause })
+	_, err = r.Eval(t.Context(), `
+		const original = Promise.prototype.then
+		Promise.prototype.then = function() { Promise.prototype.then = original; inputs.fn() }
+		1`, map[string]any{"fn": fn})
+	var ex *goja.Exception
+	if !errors.As(err, &ex) || !errors.Is(err, cause) || len(ex.Stack()) == 0 {
+		t.Fatalf("missing synchronous exception, stack or cause: %v", err)
+	}
+}
 
 func TestArgumentGetterOverflowAfterAwait(t *testing.T) {
 	for _, syncCall := range []bool{true, false} {
