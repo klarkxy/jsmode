@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"unicode/utf16"
 
@@ -111,7 +112,7 @@ func (l *dirSourceLoader) listPackages(root *os.Root) []string {
 	}
 	// An open handle continues to refer to a renamed directory. Do not
 	// advertise its packages if subsequent loads would reject the mount.
-	if st, err := os.Stat(l.realRoot); err != nil || !os.SameFile(l.rootInfo, st) {
+	if st, err := os.Stat(l.realRoot); err != nil || l.closed.Load() || !os.SameFile(l.rootInfo, st) {
 		return nil
 	}
 	slices.Sort(names)
@@ -119,10 +120,21 @@ func (l *dirSourceLoader) listPackages(root *os.Root) []string {
 }
 
 // ModuleMount pins the canonical directory and its identity across VM builds.
-// Each read or scan owns its own short-lived handle to that directory.
+// Each read or scan still opens the canonical path and checks its identity.
 type ModuleMount struct {
-	realRoot string
-	rootInfo os.FileInfo
+	configuredRoot string
+	realRoot       string
+	rootInfo       os.FileInfo
+	pin            *os.Root
+	closed         atomic.Bool
+}
+
+// Close releases the directory pin and disables all loaders for this mount.
+func (m *ModuleMount) Close() error {
+	if !m.closed.Swap(true) && m.pin != nil {
+		return m.pin.Close()
+	}
+	return nil
 }
 
 type dirSourceLoader struct {
@@ -136,7 +148,7 @@ func (l *dirSourceLoader) Load(virtualPath string) ([]byte, error) {
 }
 
 // NewDirSourceLoader validates dir and returns a read-only virtual CommonJS
-// SourceLoader (also implementing mode.PackageLister) confined to dir. Host OS
+// SourceLoader (also implementing mode.PackageLister and io.Closer) confined to dir. Host OS
 // paths are never exposed in virtual IDs or errors, and symlinks escaping dir
 // are strictly rejected.
 func NewDirSourceLoader(dir string) (mode.SourceLoader, error) {
@@ -150,10 +162,15 @@ func NewGuardedDirSourceLoader(dir string, cfg preset.PathGuardConfig) (mode.Sou
 	if err != nil {
 		return nil, err
 	}
-	return mount.Loader(nil, cfg)
+	loader, err := mount.Loader(nil, cfg)
+	if err != nil {
+		mount.Close()
+	}
+	return loader, err
 }
 
 // NewModuleMount resolves the host-supplied directory once at startup.
+// Call Close when all loaders for this mount are no longer needed.
 func NewModuleMount(dir string) (*ModuleMount, error) {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
@@ -171,6 +188,10 @@ func NewModuleMount(dir string) (*ModuleMount, error) {
 		return nil, fmt.Errorf("open modules-dir: %w", err)
 	}
 	defer root.Close()
+	return pinModuleRoot(absDir, root)
+}
+
+func pinModuleRoot(absDir string, root *os.Root) (*ModuleMount, error) {
 	info, err := root.Stat(".")
 	if err != nil {
 		return nil, fmt.Errorf("stat modules-dir: %w", err)
@@ -180,7 +201,22 @@ func NewModuleMount(dir string) (*ModuleMount, error) {
 		return nil, fmt.Errorf("evaluate modules-dir symlinks: %w", err)
 	}
 
-	return &ModuleMount{realRoot: realRoot, rootInfo: info}, nil
+	// EvalSymlinks may have followed a different deployment than the initial
+	// open. Verify the canonical path while the first handle is still live.
+	m := &ModuleMount{configuredRoot: absDir, realRoot: realRoot, rootInfo: info}
+	verified, err := m.openRoot()
+	if err != nil {
+		return nil, fmt.Errorf("verify modules-dir identity: %w", err)
+	}
+	if runtime.GOOS == "windows" {
+		// Go opens directories without FILE_SHARE_DELETE. Keeping that handle
+		// would block deployment renames. Keep using the captured file ID.
+		verified.Close()
+	} else {
+		// Keep the inode allocated even if the original directory is removed.
+		m.pin = verified
+	}
+	return m, nil
 }
 
 // Loader applies workspace rules to a pinned mount. A nil mount means no
@@ -189,6 +225,9 @@ func NewModuleMount(dir string) (*ModuleMount, error) {
 func (m *ModuleMount) Loader(workDirs []string, cfg preset.PathGuardConfig) (mode.SourceLoader, error) {
 	if m == nil {
 		return nil, nil
+	}
+	if m.closed.Load() {
+		return nil, fs.ErrClosed
 	}
 	roots := append(slices.Clone(workDirs), m.realRoot)
 	guard, err := preset.NewPathGuard(roots, false, cfg)
@@ -235,12 +274,12 @@ func openModuleRoot(dir string) (*os.Root, error) {
 	return os.OpenRoot(dir)
 }
 
-func (l *dirSourceLoader) openRoot() (*os.Root, error) {
-	root, err := openModuleRoot(l.realRoot)
+func (m *ModuleMount) openRoot() (*os.Root, error) {
+	root, err := openModuleRoot(m.realRoot)
 	if err != nil {
 		return nil, err
 	}
-	if st, err := root.Stat("."); err != nil || !os.SameFile(l.rootInfo, st) {
+	if st, err := root.Stat("."); err != nil || m.closed.Load() || !os.SameFile(m.rootInfo, st) {
 		root.Close()
 		return nil, fs.ErrPermission
 	}
@@ -292,6 +331,12 @@ func missingModuleCandidate(name string, err error) bool {
 // could change both the protected path and the source identity.
 func (l *dirSourceLoader) resolve(root *os.Root, name string) (string, os.FileInfo, error) {
 	var hops []string
+	addHop := func(rel string) {
+		hops = append(hops, filepath.Join(l.realRoot, rel))
+		if l.configuredRoot != l.realRoot {
+			hops = append(hops, filepath.Join(l.configuredRoot, rel))
+		}
+	}
 	var links int
 	var walk func(string, string) (string, os.FileInfo, error)
 	walk = func(dir, path string) (string, os.FileInfo, error) {
@@ -300,7 +345,7 @@ func (l *dirSourceLoader) resolve(root *os.Root, name string) (string, os.FileIn
 		// Keep the full spelling of intermediate link targets too. Only the
 		// component walk below can interpret a target containing "..".
 		if len(hops) != 0 && !slices.Contains(parts, "..") {
-			hops = append(hops, filepath.Join(l.realRoot, dir, path))
+			addHop(filepath.Join(dir, path))
 		}
 		for _, part := range parts {
 			if info != nil && !info.IsDir() {
@@ -336,13 +381,13 @@ func (l *dirSourceLoader) resolve(root *os.Root, name string) (string, os.FileIn
 				}
 				dir = "."
 			}
-			hops = append(hops, filepath.Join(l.realRoot, next))
+			addHop(next)
 			dir, info, err = walk(dir, dest)
 			if err != nil {
 				// A dangling link is an existing candidate, not a miss.
 				return "", nil, fs.ErrPermission
 			}
-			hops = append(hops, filepath.Join(l.realRoot, dir))
+			addHop(dir)
 		}
 		return dir, info, nil
 	}
@@ -351,6 +396,13 @@ func (l *dirSourceLoader) resolve(root *os.Root, name string) (string, os.FileIn
 		return "", nil, err
 	}
 	raw, resolved := filepath.Join(l.realRoot, name), filepath.Join(l.realRoot, target)
+	// Absolute protection rules may use the configured spelling of the mount.
+	if l.configuredRoot != l.realRoot {
+		hops = append(hops, filepath.Join(l.configuredRoot, name))
+		if target != name {
+			hops = append(hops, filepath.Join(l.configuredRoot, target))
+		}
+	}
 	err = l.guard.CheckOperationWithHops(preset.PathOpRead, raw, resolved, name, hops)
 	return target, info, err
 }
