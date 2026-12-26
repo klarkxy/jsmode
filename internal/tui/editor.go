@@ -158,16 +158,20 @@ func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode input
 
 // AddHistory appends entry to the interactive history list.
 func (e *ReadlineEditor) AddHistory(entry string) {
-	e.addHistory(entry, e.history)
+	e.addHistory(entry, jsInput)
 }
 
-func (e *ReadlineEditor) addHistory(entry string, history *simplehistory.Container) {
+func (e *ReadlineEditor) addHistory(entry string, mode inputMode) {
 	if strings.TrimSpace(entry) == "" {
 		return
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	history.Add(entry)
+	if mode == aiInput {
+		e.aiHistory.Add(entry)
+	} else {
+		e.history.Add(entry)
+	}
 }
 
 // History returns the JS history. AI recall is isolated from executable input.
