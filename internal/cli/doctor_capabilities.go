@@ -63,6 +63,9 @@ func (a *App) readDoctorCapabilities(flags CommonFlags) (doctorCapabilities, str
 	if err != nil {
 		return c, "Check downstream declarations and use a unique name for each MCP server."
 	}
+	if err := validateMCPHints(flags.MCPHints, flags.MCPServers); err != nil {
+		return c, "Check mcp_hints and the referenced server and tool names."
+	}
 	c.presets, c.downstream, c.cli = len(presets), len(servers), len(flags.CLI)
 	c.trustRestricted = CheckTrustMode(ModeMCP, flags.TrustMode, presets) != nil
 

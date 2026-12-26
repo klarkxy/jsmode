@@ -250,6 +250,24 @@ func TestDoctorCustomPresetNamedCoding(t *testing.T) {
 	requireDoctorOutput(t, out.String(), "SKIP  preset names", "SKIP  CLI visibility  1 restricted", "SKIP  summary")
 }
 
+func TestDoctorRejectsHintsForAbsentServers(t *testing.T) {
+	app, out, stderr := doctorFixture(t)
+	cfg := filepath.Join(app.WorkDir, "test.json")
+	file := MCPConfigFile{MCPHints: []MCPHint{{Server: "private-source", Tool: "private-tool", Description: "public"}}}
+	data, err := json.Marshal(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	exit := app.Run([]string{"doctor", "--mcp-config", cfg, "--no-archive"})
+	report := out.String() + stderr.String()
+	if exit != 1 || strings.Contains(report, "PASS  capabilities") || strings.Contains(report, "private-") || !strings.Contains(report, "mcp_hints") {
+		t.Fatalf("expected safe declaration failure, exit %d: %s", exit, report)
+	}
+}
+
 func TestDoctorCapabilitiesUseAllWorkspaces(t *testing.T) {
 	app, out, _ := doctorFixture(t)
 	flags := DefaultCommonFlagsForMode(ModeMCP)

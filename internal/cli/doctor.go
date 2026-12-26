@@ -180,6 +180,9 @@ func (a *App) doctorMCPSettings(common CommonFlags, pool MCPPoolFlags) string {
 	if common.MaxSessions == 0 { // unlimited, but Validate requires a positive legacy limit
 		common.MaxSessions = mcpserver.DefaultMaxHotVMs
 	}
+	if err := validateMCPHints(common.MCPHints, common.MCPServers); err != nil {
+		return "Check mcp_hints. Use a configured MCP server, unique tool names and public keywords."
+	}
 	if err := common.Validate(ModeMCP); err != nil {
 		return "Check limits, CLI declarations and unique downstream MCP names."
 	}
