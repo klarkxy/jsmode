@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/klarkxy/doro/mode"
 )
@@ -648,5 +649,21 @@ func main() {
 	lm := rLarge.Value.(map[string]any)
 	if lm["truncated"] != false || lm["len"] != int64(512*1024) {
 		t.Fatalf("expected 512 KiB untruncated stdout, got len=%v truncated=%v", lm["len"], lm["truncated"])
+	}
+}
+
+func TestSecretScrubberPreviewEdges(t *testing.T) {
+	const key = "fixture-secret"
+	s := NewSecretScrubber(key)
+	for split := 1; split < len(key); split++ {
+		pad := strings.Repeat("界😀", 20)
+		head, changed := s.RedactPreviewEdge("seen"+key+pad+key[:split], false)
+		tail, changedTail := s.RedactPreviewEdge(key[split:]+pad+key+"end", true)
+		if !changed || !changedTail || !utf8.ValidString(head+tail) ||
+			!strings.HasPrefix(head, "seen***") || !strings.HasSuffix(tail, "***end") ||
+			strings.Trim(strings.TrimPrefix(head, "seen***"), "界😀") != "" ||
+			strings.Trim(strings.TrimSuffix(tail, "***end"), "界😀") != "" {
+			t.Fatalf("split=%d: %q / %q", split, head, tail)
+		}
 	}
 }

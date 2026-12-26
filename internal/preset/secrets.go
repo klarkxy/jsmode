@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 const (
@@ -249,12 +250,11 @@ func (s *SecretScrubber) Redact(text string) string {
 	if s == nil || text == "" {
 		return text
 	}
-	s.mu.RLock()
-	vals := s.sorted
-	s.mu.RUnlock()
-	if len(vals) == 0 {
-		return text
-	}
+	vals, _ := s.snapshot()
+	return redactLiterals(text, vals)
+}
+
+func redactLiterals(text string, vals []string) string {
 	out := text
 	for _, secret := range vals {
 		if strings.Contains(out, secret) {
@@ -262,6 +262,30 @@ func (s *SecretScrubber) Redact(text string) string {
 		}
 	}
 	return out
+}
+
+// RedactPreviewEdge protects a prefix or suffix cut from a longer value.
+// A match crossing the inner cut can leave up to longest-1 raw bytes there.
+// Literal replacements only shrink, so reserving that many bytes *after*
+// replacement also excludes any surviving fragment, even after many masks.
+// Take the guard and replacements from the same registration snapshot.
+func (s *SecretScrubber) RedactPreviewEdge(text string, tail bool) (string, bool) {
+	vals, _ := s.snapshot()
+	if len(vals) == 0 {
+		return text, false
+	}
+	guard := len(vals[0]) - 1
+	masked := redactLiterals(text, vals)
+	if len(masked) <= guard {
+		return "", true
+	}
+	if tail {
+		for guard < len(masked) && !utf8.RuneStart(masked[guard]) {
+			guard++
+		}
+		return masked[guard:], masked != text
+	}
+	return truncateUTF8Bytes(masked, len(masked)-guard), masked != text
 }
 
 // RedactPreservingLines replaces every registered secret in text with "***"

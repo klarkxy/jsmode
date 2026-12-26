@@ -188,6 +188,13 @@ type Options struct {
 	// that inspect source envelopes. It never affects the live JS result.
 	SamplePreviews bool
 
+	// RedactPreviewEdge optionally applies Redact to an incomplete prefix
+	// or suffix (tail=true). It must withhold any partial matches at the
+	// cut and report whether masking invalidated the original offsets.
+	// Without it, sampled previews with Redact only use bounded, complete
+	// strings and omit text when safe boundaries cannot be established.
+	RedactPreviewEdge func(text string, tail bool) (safe string, redacted bool)
+
 	// MaxCallStackSize bounds maximum JS function call depth per session.
 	// Zero or negative values use DefaultMaxCallStackSize (1024).
 	MaxCallStackSize int
@@ -383,6 +390,7 @@ func New(opts Options) (*Session, error) {
 		ModuleLimits:            opts.ModuleLimits,
 		MaxResultBytes:          opts.MaxResultBytes,
 		SamplePreviews:          opts.SamplePreviews,
+		RedactPreviewEdge:       opts.RedactPreviewEdge,
 		MaxCallStackSize:        opts.MaxCallStackSize,
 		InterruptGrace:          opts.InterruptGrace,
 		UnavailableCapabilities: opts.UnavailableCapabilities,

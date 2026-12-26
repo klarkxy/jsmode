@@ -170,6 +170,9 @@ type RuntimeOptions struct {
 	// SamplePreviews opts into head/tail samples and JS coverage metadata.
 	SamplePreviews bool
 
+	// RedactPreviewEdge also protects partial matches at a raw window cut.
+	RedactPreviewEdge func(text string, tail bool) (safe string, redacted bool)
+
 	// MaxCallStackSize bounds maximum JS function call depth per runtime.
 	// Zero or negative values use DefaultMaxCallStackSize (1024).
 	MaxCallStackSize int
@@ -257,6 +260,7 @@ type Runtime struct {
 	onTimerError         func(*EvalError)
 	onUnhandledRejection func(PromiseRejectionEvent)
 	redact               func(string) string
+	redactPreviewEdge    func(string, bool) (string, bool)
 
 	inputLimits     InputLimits
 	maxResultBytes  int
@@ -616,6 +620,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		inputLimits:          opts.InputLimits.normalize(),
 		maxResultBytes:       normalizeMaxResultBytes(opts.MaxResultBytes),
 		samplePreviews:       opts.SamplePreviews,
+		redactPreviewEdge:    opts.RedactPreviewEdge,
 		interruptGrace:       grace,
 		baseCtx:              baseCtx,
 		baseCancel:           baseCancel,

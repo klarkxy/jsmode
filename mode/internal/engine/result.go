@@ -512,6 +512,15 @@ func (f *previewFormatter) writeValue(v goja.Value, depth int) {
 	}
 	if js, ok := v.(goja.String); ok {
 		maxUnquoted := f.previewLimit()
+		if depth > 0 && f.rt.samplePreviews && f.rt.redact != nil {
+			// Protect the raw cut before quoting or clipping a nested field.
+			first, _, w := f.rt.stringEdges(js, maxUnquoted)
+			f.writeStr(strconv.Quote(trimToUTF8Bytes(first, maxUnquoted)))
+			if !w.whole || len(first) > maxUnquoted {
+				f.truncated = true
+			}
+			return
+		}
 		str := previewString(js, maxUnquoted)
 		if depth == 0 {
 			f.writeStr(str)

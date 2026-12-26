@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/klarkxy/doro/internal/preset"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func TestMCPPreviewRedactsWholeKeys(t *testing.T) {
@@ -42,5 +45,67 @@ func TestMCPPreviewRedactsWholeKeys(t *testing.T) {
 	_, out, err := srv.handleRunCode(t.Context(), nil, RunCodeInput{Session: "fields", Code: `_1["fixture-sensitive-field"]`})
 	if err != nil || out.Result != int64(1) {
 		t.Fatalf("live object changed: %+v (%v)", out, err)
+	}
+}
+
+func TestMCPPreviewSecretWindowBoundaries(t *testing.T) {
+	const budget = 256
+	const left, right = "LEFT-RESIDUE!", "RIGHT-RESIDUE"
+	const boundary = left + right
+	block := strings.Repeat("Q", 270)
+	// The raw windows end and start halfway through boundary. Replacing
+	// the adjacent complete blocks pulls both partial matches into view.
+	run := strings.Repeat(block, 16)
+	pad := strings.Repeat(".", budget+4096-len(run)-len(left))
+	middle := strings.Repeat("m", 100000)
+	split := pad + run + boundary + middle + boundary + run + pad
+	long := left + strings.Repeat("Z", 8192) + right
+	shortKeys := preset.NewSecretScrubber(boundary, block)
+	longKey := preset.NewSecretScrubber(long)
+	for _, tc := range []struct {
+		name, code, source string
+		secrets            *preset.SecretScrubber
+	}{
+		{"shrink", "inputs.source", split, shortKeys},
+		{"native", `"界" + inputs.source + "界"`, split, shortKeys},
+		{"long", "inputs.source", long + middle + long, longKey},
+		{"nested", `({body: inputs.source})`, long + middle, longKey},
+		{"opaque", "inputs.source", split, nil},
+		{"normal", "inputs.source", "visible-" + boundary + middle + boundary + "-end", shortKeys},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{TrustMode: true, DisableArchive: true, MaxResultBytes: budget, Secrets: tc.secrets}
+			if tc.secrets == nil {
+				cfg.Redact = shortKeys.Redact // no way to inspect partial matches
+			}
+			srv, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cs, _, closeClient := connectTestClient(t, srv)
+			defer closeClient()
+			res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: RunCodeToolName, Arguments: map[string]any{
+				"session": tc.name, "code": tc.code, "inputs": map[string]any{"source": tc.source},
+			}})
+			if err != nil || res.IsError {
+				t.Fatalf("run_code failed: %v (%v)", res, err)
+			}
+			out := decodeRunCodeOutput(t, res)
+			wire, err := json.Marshal(res) // check both text and structured content
+			result, _ := json.Marshal(out.Result)
+			if err != nil || !out.HasResult || !out.Preview || !out.Truncated || len(result) > budget ||
+				strings.Contains(string(wire), "RESID") || strings.ContainsAny(string(result), "ZQ") {
+				t.Fatalf("unsafe preview: %s (%v)", wire, err)
+			}
+			if tc.name != "nested" && !strings.Contains(out.Notice, "offsets unavailable") {
+				t.Fatalf("unsafe offsets: %s", wire)
+			}
+			if tc.name == "normal" {
+				p := out.Result.(string)
+				if !strings.HasPrefix(p, "visible-***") || !strings.HasSuffix(p, "***-end") {
+					t.Fatalf("missing safe edges: %s", p)
+				}
+			}
+		})
 	}
 }

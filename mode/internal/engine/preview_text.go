@@ -82,33 +82,64 @@ func utf16Units(s string) int64 {
 	return units
 }
 
-// stringEdges only decodes the edges of a JS-created UTF-16 value.
-// For a direct Go string, return -1 to defer the full length scan until
-// a top-level receipt needs it. Repeated nested samples stay bounded.
-func (r *Runtime) stringEdges(js goja.String, limit int) (first, last string, total int64) {
-	if hasDirectString(js, r.hostStringType) {
+type stringWindow struct {
+	total           int64 // -1 defers imported UTF-8 length accounting to top-level results
+	whole, redacted bool
+}
+
+// stringEdges returns safe text before the caller applies the display budget.
+// Overlapping windows are one bounded field. Opaque redactors must also see a
+// whole field: bound the extra work and suppress larger unverifiable samples.
+func (r *Runtime) stringEdges(js goja.String, limit int) (first, last string, w stringWindow) {
+	direct := hasDirectString(js, r.hostStringType)
+	var n int
+	if direct {
+		n = len(js.String())
+		w.total = -1
+	} else {
+		n = js.Length()
+		w.total = int64(n)
+	}
+	opaque := r.redact != nil && r.redactPreviewEdge == nil
+	// Allow one extra code unit per edge for straddling surrogate pairs.
+	if n <= limit || n-limit-2 <= limit || opaque && n <= DefaultMaxResultBytes {
+		w.whole = true
 		s := js.String()
-		start := max(0, len(s)-limit)
-		for start < len(s) && !utf8.RuneStart(s[start]) {
+		if r.redact != nil {
+			masked := r.redact(s)
+			w.redacted = masked != s
+			s = masked
+		}
+		return s, s, w
+	}
+	if opaque {
+		w.redacted = true
+		return "", "", w
+	}
+	if direct {
+		s := js.String()
+		start := n - limit
+		for start < n && !utf8.RuneStart(s[start]) {
 			start++
 		}
-		return trimToUTF8Bytes(s, limit), s[start:], -1
+		first, last = trimToUTF8Bytes(s, limit), s[start:]
+	} else {
+		end, start := limit, n-limit
+		if utf16.IsSurrogate(rune(js.CharAt(end - 1))) {
+			end++
+		}
+		if utf16.IsSurrogate(rune(js.CharAt(start))) {
+			start--
+		}
+		first, last = js.Substring(0, end).String(), js.Substring(start, n).String()
 	}
-	n := js.Length()
-	if n <= limit {
-		s := js.String()
-		return s, s, int64(n)
+	if r.redact != nil {
+		var a, b bool
+		first, a = r.redactPreviewEdge(first, false)
+		last, b = r.redactPreviewEdge(last, true)
+		w.redacted = a || b
 	}
-	end, start := limit, n-limit
-	// Boundaries are outside the displayed sample. Include the adjoining
-	// code unit for pairs straddling the redaction lookahead.
-	if utf16.IsSurrogate(rune(js.CharAt(end - 1))) {
-		end++
-	}
-	if utf16.IsSurrogate(rune(js.CharAt(start))) {
-		start--
-	}
-	return js.Substring(0, end).String(), js.Substring(start, n).String(), int64(n)
+	return first, last, w
 }
 
 // Go replaces unpaired UTF-16 surrogates with U+FFFD. Keep only the part
@@ -137,28 +168,16 @@ func reproducibleEdge(js goja.String, text string, tail bool) string {
 
 func (r *Runtime) textPreview(js goja.String, maxBytes int) ExecResult {
 	lookahead := min(maxBytes, math.MaxInt-previewRedactSlackBytes) + previewRedactSlackBytes
-	first, last, total := r.stringEdges(js, lookahead)
-	if total < 0 {
-		total = utf16Units(js.String())
+	first, last, w := r.stringEdges(js, lookahead)
+	if w.total < 0 {
+		w.total = utf16Units(js.String())
 	}
-	c := PreviewCoverage{Kind: "string", Total: total}
-	if r.redact != nil {
-		if total-utf16Units(first) <= utf16Units(last) {
-			// Together the windows cover the entire string. Redact it once
-			// so shrinking replacements cannot expose the same sample twice.
-			whole := js.String()
-			if masked := r.redact(whole); masked != whole {
-				c.Redacted = true
-				text, _ := fitPreview(masked, maxBytes)
-				return ExecResult{HasResult: true, Preview: true, Truncated: true, Value: text, Coverage: c}
-			}
-		} else {
-			a, b := r.redact(first), r.redact(last)
-			c.Redacted = a != first || b != last
-			first, last = a, b
-		}
-	}
+	c := PreviewCoverage{Kind: "string", Total: w.total, Redacted: w.redacted}
 	room := maxBytes - 2
+	if w.whole && w.redacted && len(takeJSONText(first, room, false)) == len(first) {
+		// A shrinking mask can make the entire field fit.
+		return ExecResult{HasResult: true, Preview: true, Truncated: true, Value: first, Coverage: c}
+	}
 	marker := truncatedResultSuffix
 	if room < len(marker)+2*utf8.UTFMax {
 		marker = "…"
