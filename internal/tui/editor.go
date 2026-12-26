@@ -138,10 +138,7 @@ func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode input
 		defer e.editor.BindKey(keys.CtrlUnderbar, nil)
 	}
 
-	e.editor.PromptWriter = func(w io.Writer) (int, error) {
-		return io.WriteString(w, prompt)
-	}
-	line, err := e.editor.ReadLine(ctx)
+	line, err := readWithPrompt(ctx, e.editor, prompt)
 	if toggle && err == nil {
 		return ".mode toggle", nil
 	}

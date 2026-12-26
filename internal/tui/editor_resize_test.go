@@ -1,0 +1,150 @@
+package tui
+
+import (
+	"bytes"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/nyaosorg/go-readline-ny"
+	"github.com/nyaosorg/go-readline-ny/keys"
+	"github.com/nyaosorg/go-ttyadapter/auto"
+)
+
+// Unlike auto.Pilot (always open), register the same resize callback as a TTY.
+type resizePilot struct {
+	auto.Pilot
+	resize func(int, int)
+}
+
+func (p *resizePilot) IsOpen() bool { return p.resize != nil }
+func (p *resizePilot) Open(resize func(int, int)) error {
+	p.resize = resize
+	return nil
+}
+func (p *resizePilot) Close() error { p.resize = nil; return nil }
+
+func TestReadlineResizeDuringEdit(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		mode  inputMode
+		depth int
+		color bool
+	}{
+		{"JS", jsInput, 0, false},
+		{"nested AI", aiInput, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prompt := FormatPromptForRole("user ["+string(tc.mode)+"]", tc.depth, true, DefaultTheme(tc.color))
+			columns := int(readline.GetStringWidth(StripANSI(prompt)))
+			var out bytes.Buffer
+			p := &resizePilot{Pilot: auto.Pilot{Width: 80, Text: []string{
+				"中文", keys.CtrlA, "前", keys.CtrlE, "长文本横向滚动", keys.Left, "插", keys.Enter,
+			}}}
+			p.OnGetKey = func(pilot *auto.Pilot) error {
+				var sizes []int
+				switch pilot.Text[0] {
+				case "前":
+					// The previous prompt width leaves zero editable columns.
+					sizes = []int{columns + int(readline.ScrollMargin), 7, 4, 16}
+				case "插":
+					// Grow just enough for an inline label, then back to full width.
+					sizes = []int{columns + 8, 80}
+				}
+				for _, width := range sizes {
+					pilot.Width = width
+					out.Reset()
+					p.resize(width, 24)
+					redraw := out.String()
+					column := 1
+					if width >= columns+8 {
+						column = columns + 1
+					}
+					if !strings.Contains(redraw, fmt.Sprintf("\x1b[%dG", column)) {
+						t.Errorf("width %d: expected fresh input at column %d before next key, got %q", width, column, redraw)
+					}
+					if pilot.Text[0] == "前" && !strings.Contains(StripANSI(redraw), "中") {
+						t.Errorf("width %d hid the wide character at the cursor: %q", width, redraw)
+					}
+					if width == 80 && !strings.Contains(StripANSI(redraw), "前中文长文本横向滚动") {
+						t.Errorf("widening lost the left part of the input: %q", redraw)
+					}
+				}
+				return nil
+			}
+			ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Color: tc.color, Tty: p})
+			defer ed.Close()
+			got, err := ed.readLine(t.Context(), prompt, tc.mode, true)
+			if err != nil || got != "前中文长文本横向滚插动" || p.IsOpen() {
+				t.Fatalf("got %q, err=%v, open=%t", got, err, p.IsOpen())
+			}
+		})
+	}
+}
+
+// Some terminals show non-BMP runes as a single wide cell such as <1F600>.
+// A viewport that fits CJK alone could still scroll past the cursor here.
+func TestReadlineResizeWideCellAndQuotedKey(t *testing.T) {
+	var out bytes.Buffer
+	p := &resizePilot{Pilot: auto.Pilot{Width: 80, Text: []string{
+		"😀", keys.CtrlA, keys.CtrlV, "前", keys.CtrlL, keys.Enter,
+	}}}
+	p.OnGetKey = func(pilot *auto.Pilot) error {
+		switch pilot.Text[0] {
+		case keys.CtrlV:
+			pilot.Width = 20
+			p.resize(20, 24)
+			pilot.Width = 80
+			p.resize(80, 24)
+			out.Reset()
+		case "前":
+			// Ctrl+V is a nested read under readline's command lock.
+			pilot.Width = 8
+			p.resize(8, 24)
+		case keys.CtrlL:
+			if !strings.Contains(out.String(), "\x1b[1G") {
+				t.Fatalf("queued resize was lost: %q", out.String())
+			}
+		}
+		return nil
+	}
+	ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+	defer ed.Close()
+	if got, err := ed.ReadLine(t.Context(), "user [JS] › "); err != nil || got != "前😀" {
+		t.Fatalf("got %q, err=%v", got, err)
+	}
+}
+
+func TestReadlineResizeCallbackBelongsToOneRead(t *testing.T) {
+	var out bytes.Buffer
+	p := &resizePilot{Pilot: auto.Pilot{Width: 80, Text: []string{"中", keys.CtrlA, "A", keys.Enter, "文", keys.Enter}}}
+	var previous func(int, int)
+	p.OnGetKey = func(pilot *auto.Pilot) error {
+		switch pilot.Text[0] {
+		case "中":
+			// Resize on the notification goroutine before the first key.
+			previous = p.resize
+			pilot.Width = 16
+			done := make(chan struct{})
+			go func() {
+				previous(16, 24)
+				close(done)
+			}()
+			<-done
+		case "文":
+			out.Reset()
+			previous(80, 24)
+			if out.Len() != 0 {
+				t.Fatalf("previous read redrew over current prompt: %q", out.String())
+			}
+		}
+		return nil
+	}
+	ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+	defer ed.Close()
+	for _, want := range []string{"A中", "文"} {
+		if got, err := ed.ReadLine(t.Context(), "user [JS] › "); err != nil || got != want {
+			t.Fatalf("got %q, err=%v, want %q", got, err, want)
+		}
+	}
+}
