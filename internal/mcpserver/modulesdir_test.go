@@ -208,6 +208,58 @@ func TestModuleMountRejectsChangedLinkDuringInit(t *testing.T) {
 	}
 }
 
+func TestModuleMountLoaderWhileUnavailable(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "modules")
+	writeLocalModule(t, dir, "ok.js", "original")
+	writeLocalModule(t, dir, "vendor/hidden/index.js", "protected")
+	mount, err := NewModuleMount(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mount.Close()
+	moved := dir + "-old"
+	if err := os.Rename(dir, moved); err != nil {
+		t.Fatal(err)
+	}
+	cfg := preset.PathGuardConfig{ProtectedPaths: []string{"vendor/hidden"}}
+	if _, err := mount.Loader([]string{parent, dir}, cfg); err == nil {
+		t.Fatal("missing explicit workspace must still fail validation")
+	}
+	loader, err := mount.Loader([]string{t.TempDir()}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := loader.(mode.PackageLister).ListPackages
+	checkUnavailable := func() {
+		t.Helper()
+		if src, err := loader.Load("/node_modules/ok.js"); !errors.Is(err, mode.ErrInvalidSpecifier) || src != nil {
+			t.Fatalf("unexpected module read: %q, %v", src, err)
+		}
+		if names := list(); len(names) != 0 {
+			t.Fatalf("unexpected module names: %v", names)
+		}
+	}
+	checkUnavailable()
+	writeLocalModule(t, dir, "ok.js", "replacement")
+	checkUnavailable()
+	if err := os.Rename(dir, dir+"-replacement"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(moved, dir); err != nil {
+		t.Fatal(err)
+	}
+	if src, err := loader.Load("/node_modules/ok.js"); err != nil || string(src) != "original" {
+		t.Fatalf("restored module read: %q, %v", src, err)
+	}
+	if _, err := loader.Load("/node_modules/vendor/hidden/index.js"); !errors.Is(err, mode.ErrInvalidSpecifier) {
+		t.Fatalf("lost mount-relative guard on recovery: %v", err)
+	}
+	if names := list(); !slices.Equal(names, []string{"ok"}) {
+		t.Fatalf("restored module names: %v", names)
+	}
+}
+
 func TestModuleMountClose(t *testing.T) {
 	dir := t.TempDir()
 	writeLocalModule(t, dir, "ok.js", "ok")

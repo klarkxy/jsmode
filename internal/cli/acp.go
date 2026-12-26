@@ -348,10 +348,12 @@ func (a *App) runACP(args []string) int {
 					homeDir := homeDirForEnv(a.getenv, customEnv)
 					loaded, loadErr := loadConfigFile(wsFile, true, false, defaultPath, homeDir)
 					if loadErr != nil {
-						return mode.Options{}, nil, loadErr
+						return mode.Options{}, nil, acpWorkspaceError(loadErr, "cannot load workspace .doro.json")
 					}
 					sessCommon.Guardrails.ProtectedPaths = appendUniqueStrings(sessCommon.Guardrails.ProtectedPaths, loaded.workspace.Guardrails.ProtectedPaths...)
 					sessCommon.Guardrails.ProtectedWritePaths = appendUniqueStrings(sessCommon.Guardrails.ProtectedWritePaths, loaded.workspace.Guardrails.ProtectedWritePaths...)
+				} else if !errors.Is(statErr, os.ErrNotExist) {
+					return mode.Options{}, nil, errors.New("cannot inspect workspace .doro.json")
 				}
 			}
 
@@ -368,12 +370,12 @@ func (a *App) runACP(args []string) int {
 
 			loader, err := mount.Loader(sessCommon.WorkDirs, sessCommon.Guardrails)
 			if err != nil {
-				return mode.Options{}, nil, err
+				return mode.Options{}, nil, acpWorkspaceError(err, "cannot initialize workspace module rules")
 			}
 
 			perSessRes, buildErr := a.presetRegistry().Build(buildCtx, pinnedPresets, a.applyOptionsForFlags(sessCommon, baseSecrets), loader)
 			if buildErr != nil {
-				return mode.Options{}, nil, buildErr
+				return mode.Options{}, nil, acpWorkspaceError(buildErr, "cannot initialize workspace presets")
 			}
 			if len(sessCommon.CLI) > 0 {
 				if err := addCLIMetadata(perSessRes.Registry, sessCommon, preset.NewSecretScrubberFromEnv(os.Environ(), baseSecrets...)); err != nil {
@@ -449,6 +451,20 @@ func (a *App) runACP(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// Both session/new and later VM rebuilds can forward builder errors to the
+// client. Preserve actionable policy errors without their host path context.
+func acpWorkspaceError(err error, fallback string) error {
+	for _, public := range []error{
+		ErrWorkspaceAllowlistNotAllowed, ErrWorkspaceConfinementNotAllowed,
+		context.Canceled, context.DeadlineExceeded,
+	} {
+		if errors.Is(err, public) {
+			return public
+		}
+	}
+	return errors.New(fallback)
 }
 
 func clonePathGuardConfig(cfg preset.PathGuardConfig) preset.PathGuardConfig {
