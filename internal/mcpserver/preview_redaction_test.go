@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"encoding/json"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/klarkxy/doro/internal/preset"
@@ -50,6 +51,41 @@ func TestMCPPreviewRedactsWholeKeys(t *testing.T) {
 	_, out, err := srv.handleRunCode(t.Context(), nil, RunCodeInput{Session: "fields", Code: `_1["fixture-sensitive-field"]`})
 	if err != nil || out.Result != int64(1) {
 		t.Fatalf("live object changed: %+v (%v)", out, err)
+	}
+}
+
+func TestMCPPreviewUsesFirstStringMask(t *testing.T) {
+	const budget = 64
+	const source = "private-fixture-😀"
+	for _, mask := range []string{strings.Repeat("MASK", 24), "MASK" + strings.Repeat("&", 12) + "MASK"} {
+		var calls atomic.Int32
+		srv, err := New(Config{TrustMode: true, DisableArchive: true, MaxResultBytes: budget,
+			Redact: func(s string) string {
+				if s == source && calls.Add(1) == 1 {
+					return mask
+				}
+				return s
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cs, _, closeClient := connectTestClient(t, srv)
+		defer closeClient()
+		res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: RunCodeToolName, Arguments: map[string]any{
+			"session": "snapshot", "code": "inputs.source", "inputs": map[string]any{"source": source},
+		}})
+		if err != nil || res.IsError {
+			t.Fatalf("run_code failed: %v (%v)", res, err)
+		}
+		out := decodeRunCodeOutput(t, res)
+		wire, err := json.Marshal([]any{res.Content, res.StructuredContent})
+		result, _ := json.Marshal(out.Result)
+		if err != nil || calls.Load() != 1 || !out.Preview || !out.Truncated || len(result) > budget ||
+			!strings.Contains(string(result), "MASK") || strings.Contains(string(wire), "private") ||
+			!strings.Contains(out.Notice, "18 UTF-16 code units") || !strings.Contains(out.Notice, "offsets unavailable") {
+			t.Fatalf("calls=%d output=%s (%v)", calls.Load(), wire, err)
+		}
 	}
 }
 

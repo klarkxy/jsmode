@@ -93,6 +93,7 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 	}
 	val, ok := st.convert(v, 0)
 	if ok {
+		rawText, _ := val.(string)
 		if r.redact != nil {
 			val = st.redactValue(val, r.redact)
 		}
@@ -109,14 +110,15 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 					Value:     val,
 				}
 			}
-			// Keep the already redacted snapshot. Re-reading an object here
-			// would run getters or proxy traps twice and could reveal raw keys.
-			// Only a top-level string needs the original JS slice coordinates.
-			if _, text := v.(goja.String); !r.samplePreviews || !text {
-				preview, _ := clip(string(encoded), maxBytes)
-				return ExecResult{HasResult: true, Value: preview, Preview: true, Truncated: true}
+			// Reuse the first snapshot. Redactors, getters and proxy traps
+			// can all return different values on a second read.
+			if js, text := v.(goja.String); r.samplePreviews && text {
+				masked := val.(string)
+				w := stringWindow{whole: true, redacted: masked != rawText, total: utf16Units(rawText)}
+				return r.fitTextPreview(js, maxBytes, masked, masked, w)
 			}
-			st.oversized = true
+			preview, _ := clip(string(encoded), maxBytes)
+			return ExecResult{HasResult: true, Value: preview, Preview: true, Truncated: true}
 		}
 	}
 

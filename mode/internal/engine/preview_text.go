@@ -230,6 +230,12 @@ func (r *Runtime) textPreview(js goja.String, maxBytes int) ExecResult {
 			return ExecResult{}
 		}
 	}
+	return r.fitTextPreview(js, maxBytes, first, last, w)
+}
+
+// fitTextPreview budgets already redacted text. Only unmodified samples
+// need the original JS value to check for unpaired surrogates.
+func (r *Runtime) fitTextPreview(js goja.String, maxBytes int, first, last string, w stringWindow) ExecResult {
 	c := PreviewCoverage{Kind: "string", Total: w.total, Redacted: w.redacted}
 	room := maxBytes - 2
 	if w.whole && w.redacted && len(takeJSONText(first, room, false)) == len(first) {
