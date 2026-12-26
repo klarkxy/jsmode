@@ -99,6 +99,7 @@ func directLookup(t *testing.T, ctx context.Context, spec preset.MCPServerSpec) 
 
 func shopRegistry(t *testing.T, ctx context.Context, specs []preset.MCPServerSpec) *mode.StaticRegistry {
 	t.Helper()
+	isolateModelEnv(t)
 	bridge, err := preset.ConnectMCPBridge(ctx, specs, func([]string) []string { return []string{} })
 	check(t, err)
 	t.Cleanup(func() { check(t, bridge.Close()) })

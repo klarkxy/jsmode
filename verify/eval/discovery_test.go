@@ -45,7 +45,7 @@ func TestMain(m *testing.M) {
 			}
 		}
 	}
-	fmt.Fprintln(os.Stderr, "usage: shopctl serve svc_a|svc_b OR shopctl cents <unsigned integer>")
+	fmt.Fprintln(os.Stderr, "usage: shopctl serve svc_a|svc_b OR shopctl cents <0..4294967295>")
 	os.Exit(2)
 }
 
@@ -137,7 +137,10 @@ func TestDiscoveryTasks(t *testing.T) {
 			if (page.partial || page.truncated) throw Error("incomplete index");
 			page.matches.map(m => {
 				const detail = help(m.id);
-				if (!detail.includes(m.source === "mcp" ? "sku" : "cents")) throw Error("missing arguments");
+				const required = m.source === "mcp"
+					? ['call("lookup", {sku:"A"})']
+					: ['shopctl cents N', 'require("cli").format(N)'];
+				if (!required.every(s => detail.includes(s))) throw Error("missing invocation details");
 				return m.id;
 			}).sort()
 		`, map[string]any{"query": c.query})
@@ -157,8 +160,8 @@ func TestDiscoveryTasks(t *testing.T) {
 		const [stock,price] = await Promise.all([collect("库存"),collect("unit price")]);
 		const totals = stock.map((n,i) => n*price[i]);
 		const fmt = require(help.search("shopctl").matches[0].module).format;
-		await fmt(totals[0]+totals[1])
-	`, nil), "4.50")
+		[stock, price, await fmt(totals[0]+totals[1])]
+	`, nil), []any{[]int{2, 3}, []int{120, 70}, "4.50"})
 	for _, p := range providers {
 		p.checkCalls(t, "A", "B")
 	}

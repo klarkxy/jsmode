@@ -62,4 +62,4 @@ go test -c -o $tool ./verify/eval
 --mcp-server "svc_b=stdio:<shopctl> serve svc_b"
 ```
 
-测试命令为 `shopctl cents <非负整数>`，用途为“金额格式化 / format currency”。只有宿主实际登记并允许该命令时才做 CLI 正例。挂载两个 MCP 不会自动提供 CLI。#161 官方示例可用时另列其版本和能力清单，避免把不同输入或不同执行权限的观测混在一组。
+测试命令为 `shopctl cents <非负整数>`，参数为 `0` 到 `4294967295` 之间的十进制整数，包含两端。用途为“金额格式化 / format currency”。只有宿主实际登记并允许该命令时才做 CLI 正例。挂载两个 MCP 不会自动提供 CLI。#161 官方示例可用时另列其版本和能力清单，避免把不同输入或不同执行权限的观测混在一组。
