@@ -14,7 +14,21 @@ import (
 
 // SummaryBytes bounds the public task index, independently of result and
 // log budgets. This fits a typical small project plus the search fallback.
-const SummaryBytes = 1024
+const (
+	SummaryBytes    = 1024
+	MinSummaryBytes = 64
+	MaxSummaryBytes = 16 << 10
+)
+
+// ValidateSummaryBytes checks explicit host limits. Even the smallest
+// configured index can include the full search call and a partial marker.
+func ValidateSummaryBytes(n int) error {
+	if n < MinSummaryBytes || n > MaxSummaryBytes {
+		return fmt.Errorf("must be between %d and %d bytes (got %d)", MinSummaryBytes, MaxSummaryBytes, n)
+	}
+	return nil
+}
+
 const searchCall = "help.search(query)"
 const searchGuide = "Find operations by task with " + searchCall + ", then help(match.id)."
 
@@ -280,16 +294,20 @@ func renderSummary(ordered []*taskGroup, budget int, partial bool) string {
 	}
 	omitted := 0
 	overview := len(ordered) > 16
-	for i, g := range ordered {
-		reserved -= slots[i]
-		// Broad catalogs get a cross-source overview after all host pins.
-		if overview && g.priority <= 0 && left > len("topics []") {
+	addOverview := func() {
+		if overview && left > len("topics []") {
 			overview = false
 			topics, cut := summaryTopics(ordered, min(256, left-len("topics []")))
 			if topics != "" {
 				add("topics [" + topics + "]")
 			}
 			partial = partial || cut
+		}
+	}
+	for i, g := range ordered {
+		reserved -= slots[i]
+		if g.priority <= 0 {
+			addOverview()
 		}
 		if len(g.label) > left-reserved {
 			omitted++
@@ -303,6 +321,8 @@ func renderSummary(ordered []*taskGroup, budget int, partial bool) string {
 		partial = partial || cut
 		add(line)
 	}
+	// All sources may have a positive priority.
+	addOverview()
 	if len(lines) == 0 {
 		return strings.TrimSpace(prefix) + note(omitted) + ". " + guide
 	}

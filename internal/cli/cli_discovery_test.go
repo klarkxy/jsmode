@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -52,6 +53,11 @@ func TestCLIDiscoveryMatchesMountedExecution(t *testing.T) {
 				}
 				ops[cap.Name] = cap.Operation
 			}
+		}
+		index := preset.CapabilitySummaryWithBudget(res.Registry, nil, 96)
+		if strings.Contains(index, "cli/demotool [封面转换") != (ops["demotool"].Status == "on_path") ||
+			strings.Contains(index, "not-present") || strings.Contains(index, "hidden-literal") {
+			t.Fatalf("index does not match visible commands: %s", index)
 		}
 		return ops
 	}

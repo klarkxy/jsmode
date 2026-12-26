@@ -161,6 +161,9 @@ type Config struct {
 	// MaxLogBytes bounds foreground logs and background_logs buffers. Zero uses DefaultMaxLogBytes (32 KiB).
 	MaxLogBytes int
 
+	// MaxSummaryBytes bounds each startup task index. Zero uses preset.SummaryBytes.
+	MaxSummaryBytes int
+
 	// ModuleLimits optionally bounds CommonJS loading depth, count, and total bytes per session.
 	ModuleLimits mode.ModuleLimits
 
@@ -276,6 +279,12 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.MaxLogBytes < 0 {
 		return nil, fmt.Errorf("invalid --max-log-bytes %d: must be > 0", cfg.MaxLogBytes)
+	}
+	if cfg.MaxSummaryBytes == 0 {
+		cfg.MaxSummaryBytes = preset.SummaryBytes
+	}
+	if err := preset.ValidateSummaryBytes(cfg.MaxSummaryBytes); err != nil {
+		return nil, fmt.Errorf("--max-summary-bytes %w", err)
 	}
 
 	maxHotVMs := cfg.MaxHotVMs
@@ -441,12 +450,16 @@ func New(cfg Config) (*Server, error) {
 		destroyedReason: make(map[host.SessionKey]string),
 	}
 
+	var summary string
 	toolDesc, serverInstructions := describeMCPCapabilities(reg, hasLocalModules, virtualModules, cfg.Presets, cfg.MCPServerNames)
 	if cfg.ModuleFactory != nil {
 		// The factory replaces the startup registry. It may vary by session.
 		toolDesc, serverInstructions = describeMCPCapabilities(nil, false, nil, nil, nil)
-		toolDesc = "Capabilities vary by window. Use help.search(query). " + toolDesc
-	} else if summary := preset.CapabilitySummary(reg, redact); summary != "" {
+		summary = "Capabilities vary by window. Use help.search(query)."
+	} else {
+		summary = preset.CapabilitySummaryWithBudget(reg, redact, cfg.MaxSummaryBytes)
+	}
+	if summary != "" {
 		toolDesc = summary + " " + toolDesc
 		serverInstructions = summary + " " + serverInstructions
 	}
