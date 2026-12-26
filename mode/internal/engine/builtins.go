@@ -346,6 +346,11 @@ type ownPropInfo struct {
 }
 
 func (r *Runtime) safeOwnPropDesc(vm *goja.Runtime, obj *goja.Object, key string) ownPropInfo {
+	// Goja materializes a lazy Error.stack even for a descriptor lookup,
+	// which can call user-defined name and message getters.
+	if key == "stack" && obj != nil && !isJSProxy(obj) && obj.ClassName() == "Error" {
+		return ownPropInfo{readErr: errors.New("cannot safely inspect Error.stack")}
+	}
 	return r.safeOwnPropDescKey(obj, vm.ToValue(key))
 }
 
@@ -364,9 +369,6 @@ func (r *Runtime) safeOwnPropDescKey(obj *goja.Object, key goja.Value) ownPropIn
 	descObj, ok := res.(*goja.Object)
 	if !ok {
 		return ownPropInfo{readErr: errors.New("unexpected descriptor object")}
-	}
-	if unred := descObj.Get("unreadable"); unred != nil && unred.ToBoolean() {
-		return ownPropInfo{readErr: errors.New("property descriptor obscured")}
 	}
 	enumerable := false
 	if enumVal := descObj.Get("enumerable"); enumVal != nil {

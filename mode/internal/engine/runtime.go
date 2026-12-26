@@ -296,6 +296,8 @@ const slotBootstrapJS = `(function(takePendingErr) {
   const uncurryThis = Function.prototype.bind.bind(Function.prototype.call);
   const hasOwn = uncurryThis(Object.prototype.hasOwnProperty);
   const propIsEnum = uncurryThis(Object.prototype.propertyIsEnumerable);
+  const lookupGetter = uncurryThis(Object.prototype.__lookupGetter__);
+  const lookupSetter = uncurryThis(Object.prototype.__lookupSetter__);
   const createObj = Object.create;
   // Keep local require help as long as its function is reachable, even across reloads.
   const requireDocs = new WeakMap();
@@ -501,23 +503,15 @@ const slotBootstrapJS = `(function(takePendingErr) {
     return out;
   }
   function safeGetOwnDesc(obj, key) {
-    const d = getOwnDesc(obj, key);
-    if (!d) return null;
+    // Goja builds descriptors by assignment, which can call prototype
+    // setters. Check ownership first so neither lookup walks a proxy prototype.
+    if (!hasOwn(obj, key)) return null;
     const out = createObj(null);
-    out.enumerable = !!propIsEnum(obj, key);
-    const hasVal = hasOwn(d, "value");
-    const hasGetProp = hasOwn(d, "get");
-    const hasSetProp = hasOwn(d, "set");
-    if (!hasVal && !hasGetProp && !hasSetProp) {
-      out.unreadable = true;
-      return out;
-    }
-    const hasGet = hasGetProp && d.get !== undefined;
-    const hasSet = hasSetProp && d.set !== undefined;
-    out.isAccessor = hasGet || hasSet || (!hasVal && (hasGetProp || hasSetProp));
-    out.hasGet = hasGet;
-    out.hasSet = hasSet;
-    out.value = (!out.isAccessor && hasVal) ? d.value : undefined;
+    out.enumerable = propIsEnum(obj, key);
+    out.hasGet = lookupGetter(obj, key) !== undefined;
+    out.hasSet = lookupSetter(obj, key) !== undefined;
+    out.isAccessor = out.hasGet || out.hasSet;
+    if (!out.isAccessor) out.value = obj[key];
     return out;
   }
   function safeOwnNames(obj, limit) {
