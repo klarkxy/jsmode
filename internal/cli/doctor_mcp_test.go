@@ -38,6 +38,13 @@ func TestMain(m *testing.M) {
 			}
 			_ = srv.Run(context.Background(), &mcp.StdioTransport{})
 			os.Exit(0)
+		case "doctor-downstream":
+			// Only an erroneous attempt to start a configured downstream
+			// service can create this marker in the test fixture.
+			if f, err := os.OpenFile(os.Getenv("DOCTOR_TEST_MARKER"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600); err == nil {
+				_ = f.Close()
+			}
+			os.Exit(1)
 		case "doctor-bad-handshake":
 			fmt.Fprintln(os.Stderr, "private-child-stderr")
 			fmt.Fprintln(os.Stdout, "private-invalid-json")

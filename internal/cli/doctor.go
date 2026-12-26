@@ -64,8 +64,12 @@ func (a *App) runDoctor(args []string) int {
 	fs.SetOutput(io.Discard) // flag errors echo the offending argument
 	common := DefaultCommonFlagsForMode(ModeMCP)
 	pool := DefaultMCPPoolFlags()
+	var presets presetListFlag
+	fs.Var(&presets, "preset", "check an MCP preset declaration (repeatable)")
+	fs.StringVar(&common.ModulesDir, "modules-dir", "", "inspect local module names without loading code")
+	fs.Var((*mcpServerListFlag)(&common.MCPServers), "mcp-server", "validate a downstream name=URL or name=stdio:command without connecting (repeatable)")
 	fs.StringVar(&common.ConfigPath, "config", "", "user/model JSON file (default: DORO_CONFIG or normal discovery)")
-	fs.StringVar(&pool.ConfigPath, "mcp-config", "", "inspect a doro mcp --config file offline")
+	fs.StringVar(&pool.ConfigPath, "mcp-config", "", "inspect a doro mcp --config file offline (the stdio probe uses isolated defaults, see DOCTOR.md)")
 	fs.Var(&workdirListFlag{dst: &common}, "workdir", "workspace to check (repeatable)")
 	fs.BoolVar(&common.TrustMode, "trust-mode", true, "inspect MCP trust policy")
 	fs.StringVar(&pool.ArchiveDir, "archive-dir", "", "check session directory permissions without writing")
@@ -86,6 +90,7 @@ func (a *App) runDoctor(args []string) int {
 
 	r.pass("version", a.versionString())
 	a.doctorModel(r, common)
+	common.Presets = presets.Values()
 	visited := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
 	pool.ArchiveDirSet = visited["archive-dir"]
@@ -139,7 +144,7 @@ func (a *App) doctorMCPConfig(r *doctorReport, common CommonFlags, pool MCPPoolF
 		cfg, err := LoadMCPConfigFileForWorkDirs(pool.ConfigPath, common.EffectiveWorkDirs(a.workDir()))
 		if err != nil {
 			r.fail("mcp config", "Check --mcp-config readability, JSON fields and conflicting settings.")
-			r.skip("mcp workdir / storage / trust", "Fix MCP configuration first.")
+			r.skip("mcp workdir / storage / trust / capabilities", "Fix MCP configuration first.")
 			return
 		}
 		applyMCPConfigFile(cfg, &common, &pool, visited)
@@ -157,6 +162,7 @@ func (a *App) doctorMCPConfig(r *doctorReport, common CommonFlags, pool MCPPoolF
 		r.workdirs("mcp workdir", dirs)
 		r.storage(pool, dirs)
 	}
+	r.capabilities(a.presetRegistry(), common)
 	if CheckTrustMode(ModeMCP, common.TrustMode, nil) != nil {
 		r.pass("trust", "Disabled. doro mcp will refuse to start. Enable only for trusted callers.")
 	} else {
