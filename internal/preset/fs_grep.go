@@ -176,7 +176,15 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 			return err
 		}
 		fi, err := os.Stat(filePath)
-		if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxGrepFileBytes {
+		if err != nil {
+			p.ioError = true
+			return nil
+		}
+		if !fi.Mode().IsRegular() {
+			return nil
+		}
+		if fi.Size() > maxGrepFileBytes {
+			p.oversized = true
 			return nil
 		}
 		if scannedFiles >= grepMaxScannedFiles {
@@ -188,6 +196,7 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 
 		f, err := os.Open(filePath)
 		if err != nil {
+			p.ioError = true
 			return nil
 		}
 		defer f.Close()
@@ -226,6 +235,7 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 
 		entries, err := os.ReadDir(dir)
 		if err != nil {
+			p.ioError = true
 			return nil
 		}
 		// os.ReadDir sorts entries by lexical UTF-8 filename order, guaranteeing
@@ -247,16 +257,21 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 			}
 
 			// PathGuard confinement and sensitive-path rules ALWAYS apply, even with noIgnore: true.
-			if !w.guard.EntryAllowed(full, d) {
+			if w.guard.IsSensitiveForTraversal(full) {
 				continue
 			}
-			if w.guard.IsSensitiveForTraversal(full) {
+			allowed, guardErr := w.guard.checkEntry(full, d)
+			if guardErr != nil {
+				p.ioError = true
+			}
+			if !allowed {
 				continue
 			}
 			isLink := d.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0
 			if isLink {
 				resolved, evalErr := filepath.EvalSymlinks(full)
 				if evalErr != nil {
+					p.ioError = true
 					continue
 				}
 				if w.guard.IsSensitiveForTraversal(resolved) {
@@ -282,7 +297,11 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 
 			if globFilter != nil {
 				rel, relErr := filepath.Rel(absTarget, full)
-				if relErr != nil || !globFilter.Match(filepath.ToSlash(rel)) {
+				if relErr != nil {
+					p.ioError = true
+					continue
+				}
+				if !globFilter.Match(filepath.ToSlash(rel)) {
 					continue
 				}
 			}
@@ -312,6 +331,7 @@ type grepPage struct {
 	seenItems, emittedContextLines, emittedBytes int
 	truncated                                    bool
 	truncatedReason                              string
+	ioError, oversized, textClipped              bool
 }
 
 var errGrepLimitReached = errors.New("grep match limit reached")
@@ -338,28 +358,74 @@ func (p *grepPage) emitItem(item any, byteCost int) error {
 	return nil
 }
 
-func (p *grepPage) formatLine(line []byte) string {
+func (p *grepPage) formatLine(line []byte) (string, bool) {
 	if len(line) > maxGrepLineChars && p.secrets.MaxSecretLen() == 0 {
-		return string(truncateUTF8Bytes(line, maxGrepLineChars)) + "..."
+		return string(truncateUTF8Bytes(line, maxGrepLineChars)) + "...", true
 	}
 	text := p.secrets.Redact(string(line))
 	if len(text) > maxGrepLineChars {
-		text = truncateUTF8Bytes(text, maxGrepLineChars) + "..."
+		return truncateUTF8Bytes(text, maxGrepLineChars) + "...", true
 	}
-	return text
+	return text, false
 }
 
-func (p *grepPage) buildResult() map[string]any {
+// A page can contain clipped lines and also omit matches. Keep these
+// signals separate, and never infer more matches from a scan limit alone.
+func (p *grepPage) buildResult() any {
+	reason := p.truncatedReason
+	if reason == "" {
+		switch {
+		case p.ioError:
+			reason = "ioError"
+		case p.oversized:
+			reason = "maxFileBytes"
+		}
+	}
 	res := map[string]any{
-		"mode":      p.grepMode,
-		"matches":   p.matches,
-		"offset":    int64(p.offset),
-		"truncated": p.truncated,
+		"mode": p.grepMode, "matches": p.matches, "offset": int64(p.offset),
+		"truncated": p.truncated || p.ioError || p.oversized,
 	}
-	if p.truncated && p.truncatedReason != "" {
-		res["truncatedReason"] = p.truncatedReason
+	if reason != "" {
+		res["truncatedReason"] = reason
 	}
-	return res
+	if p.textClipped {
+		res["textTruncated"] = true
+		if reason == "" {
+			reason = "maxLineBytes"
+		}
+	}
+	if reason == "" {
+		return res
+	}
+
+	warning := &mode.SourceWarning{Source: "fs.grep", Reason: reason}
+	switch reason {
+	case "maxMatches", "maxOutput":
+		warning.Truncated = true
+		if reason == "maxOutput" && p.contextLines > 0 && p.grepMode == "content" {
+			// A partial hunk counts as an item. Changing context can also
+			// merge or split earlier hunks, invalidating every offset.
+			warning.Hint = fmt.Sprintf("Discard this page. Retry the same offset (%d) with smaller maxMatches and unchanged context. If changing context, restart at offset 0 and replace earlier pages.", p.offset)
+		} else {
+			warning.NextOffset = p.offset + len(p.matches)
+			warning.Hint = fmt.Sprintf("Repeat the search with offset: %d to continue.", warning.NextOffset)
+		}
+	case "maxFiles":
+		warning.Hint = "Narrow path or glob and search the remaining files separately."
+	case "maxLineBytes":
+		warning.Truncated = true
+	}
+	if p.textClipped {
+		warning.Hint += " Match text was clipped. Use fs.read with startLine/endLine for complete lines."
+	}
+	if p.oversized {
+		warning.Hint += " Large files exceeded the per-file scan limit. Inspect them separately with fs.read."
+	}
+	if p.ioError {
+		warning.Hint += " Some files could not be read. Check access and retry."
+	}
+	warning.Hint = strings.TrimSpace(warning.Hint)
+	return mode.HostResult{Value: res, SourceWarning: warning}
 }
 
 // Reuse buffers within one traversal. Probe only the first 8 KiB for binary
@@ -403,7 +469,11 @@ func (p *grepPage) scanReader(ctx context.Context, buffers *grepBuffers, r io.Re
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if (err != nil && !errors.Is(err, io.EOF)) || bytes.IndexByte(header, 0) >= 0 {
+	if err != nil && !errors.Is(err, io.EOF) {
+		p.ioError = true
+		return nil
+	}
+	if bytes.IndexByte(header, 0) >= 0 {
 		return nil
 	}
 	var source io.Reader = buffers.header
@@ -448,6 +518,7 @@ func (p *grepPage) scanReader(ctx context.Context, buffers *grepBuffers, r io.Re
 		// results, including consumed offsets and output budgets.
 		clear(p.matches[len(before.matches):])
 		*p = before
+		p.ioError = true
 		return nil
 	}
 	return err
@@ -475,12 +546,14 @@ func (p *grepPage) scanMatches(ctx context.Context, lines *bufio.Scanner, displa
 				p.seenItems++
 				continue
 			}
-			text := p.formatLine(line)
+			text, clipped := p.formatLine(line)
 			if err := p.emitItem(map[string]any{
 				"path": displayPath, "line": int64(lineNo), "text": text,
 			}, len(displayPath)+len(text)+48); err != nil {
 				return err
 			}
+			// Ignore clipped lookahead lines that did not enter this page.
+			p.textClipped = p.textClipped || clipped
 		}
 	}
 	if count > 0 {
@@ -507,16 +580,18 @@ func (p *grepPage) scanHunks(ctx context.Context, lines *bufio.Scanner, displayP
 	trailingRemaining := 0
 	hunkStartLine := 0
 	hunkEndLine := 0
+	var hunkClipped bool
 	var hunkMatchLines []any
 	var hunkLines []any
 
 	appendHunkLine := func(ln int, raw []byte, isMatch bool) bool {
-		ft := p.formatLine(raw)
+		ft, clipped := p.formatLine(raw)
 		cost := len(ft) + 48
 		if p.emittedContextLines >= grepMaxContextLines || p.emittedBytes+cost > grepMaxOutputBytes {
 			return false
 		}
 		p.emittedContextLines++
+		hunkClipped = hunkClipped || clipped
 		p.emittedBytes += cost
 		if hunkStartLine == 0 {
 			hunkStartLine = ln
@@ -539,6 +614,7 @@ func (p *grepPage) scanHunks(ctx context.Context, lines *bufio.Scanner, displayP
 		}
 		p.seenItems++
 		if hunkEmitting && len(hunkMatchLines) > 0 {
+			p.textClipped = p.textClipped || hunkClipped
 			p.matches = append(p.matches, map[string]any{
 				"path":       displayPath,
 				"startLine":  int64(hunkStartLine),
@@ -553,6 +629,7 @@ func (p *grepPage) scanHunks(ctx context.Context, lines *bufio.Scanner, displayP
 		trailingRemaining = 0
 		hunkStartLine = 0
 		hunkEndLine = 0
+		hunkClipped = false
 		hunkMatchLines = nil
 		hunkLines = nil
 		gapBuf = gapBuf[:0]
@@ -626,16 +703,19 @@ func (p *grepPage) scanHunks(ctx context.Context, lines *bufio.Scanner, displayP
 					}
 					formattedGap := make([]string, len(gapBuf))
 					neededBytes := 0
+					gapClipped := false
 					for i, gl := range gapBuf {
-						ft := p.formatLine(gl.raw)
+						ft, clipped := p.formatLine(gl.raw)
+						gapClipped = gapClipped || clipped
 						formattedGap[i] = ft
 						neededBytes += len(ft) + 48
 					}
-					formattedMatch := p.formatLine(rawLine)
+					formattedMatch, matchClipped := p.formatLine(rawLine)
 					neededBytes += len(formattedMatch) + 48
 					if p.emittedBytes+neededBytes > grepMaxOutputBytes {
 						return hitOutputCap()
 					}
+					hunkClipped = hunkClipped || gapClipped || matchClipped
 					for i, gl := range gapBuf {
 						p.emittedContextLines++
 						p.emittedBytes += len(formattedGap[i]) + 48

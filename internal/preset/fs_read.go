@@ -102,12 +102,7 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read %q: %w", displayPath, err)
 		}
-		return map[string]any{
-			"path":      displayPath,
-			"content":   content,
-			"bytes":     int64(len(content)),
-			"truncated": truncated,
-		}, nil
+		return readResult(displayPath, content, truncated), nil
 	}
 
 	// Read iteratively with lookahead so multiple redacted secrets shortening the
@@ -117,12 +112,21 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 		return nil, fmt.Errorf("read %q failed", displayPath)
 	}
 
-	return map[string]any{
-		"path":      displayPath,
-		"content":   content,
-		"bytes":     int64(len(content)),
-		"truncated": truncated,
-	}, nil
+	return readResult(displayPath, content, truncated), nil
+}
+
+// A line range is the requested input. Ending at endLine isn't a
+// truncation. The byte or scan limit can cut through a line, so the
+// returned byte count is not a safe offset into the original file.
+func readResult(path, content string, truncated bool) any {
+	res := map[string]any{"path": path, "content": content, "bytes": int64(len(content)), "truncated": truncated}
+	if !truncated {
+		return res
+	}
+	return mode.HostResult{Value: res, SourceWarning: &mode.SourceWarning{
+		Source: "fs.read", Reason: "readLimit", Truncated: true,
+		Hint: "Retry with smaller startLine/endLine ranges or a larger maxBytes. Check truncated before using .content.",
+	}}
 }
 
 func boundedReadLimit(maxBytes, lookahead int) int64 {
