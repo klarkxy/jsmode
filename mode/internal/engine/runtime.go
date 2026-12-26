@@ -1225,6 +1225,9 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			if scope.aborted.Load() {
 				return
 			}
+			if opts.Internal {
+				r.captureGlobalHelp(vm)
+			}
 			res := r.buildResult(vm, v)
 			res.TurnSeq = seq
 			r.flushUnhandledRejections()

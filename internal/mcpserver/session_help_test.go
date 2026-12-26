@@ -1,0 +1,43 @@
+package mcpserver
+
+import "testing"
+
+func TestSessionHelpDoesNotResolveLazyFacade(t *testing.T) {
+	c := openWindowClient(t, t.TempDir(), "", "readonly")
+	defer c.close()
+	c.want(t, "", `String(!dir().includes("session") &&
+		!require.available().includes("session") && help.search("session.history").total === 0 &&
+		!help("session").includes("vm_generation"))`, "true")
+
+	c.want(t, "docs", `
+		const markers = {
+			status: "turn_count", history: "result_summary", archive: "restorable",
+			restore: "skipped", reset: "Live bindings", close: "deletes"
+		};
+		const matches = Object.entries(markers).every(([key, marker]) => {
+			const hit = help.search("session." + key).matches[0];
+			const fn = session[key];
+			return hit.module === "session" && help(hit.id).includes(marker) &&
+				help(fn).includes(marker) && help(fn).includes("(async)") &&
+				help(fn).includes("Example:") && !hit.summary.includes("Example:");
+		});
+		String(matches && dir().includes("session") && dir(session).length === 6 &&
+			help(session).includes("session.status()") && !help("session").includes("Example:") &&
+			!help("session").includes("session.save") && !require.list().includes("session"))
+	`, "true")
+
+	// Inspecting even the destructive actions did not close/reset the VM.
+	c.want(t, "docs", `String(matches && !require.list().includes("session") &&
+		(await session.status()).turn_count >= 1 && require.list().includes("session") &&
+		help(require("session").history).includes("result_summary") &&
+		(await session.history(1)).length === 1)`, "true")
+	c.want(t, "docs", `
+		const statusFn = session.status;
+		let invoked = false;
+		Object.defineProperty(session, "status", {get(){invoked = true}});
+		const inspected = help(session);
+		globalThis.session = {status: function(){}};
+		String(!invoked && inspected.includes("Getter") && help(statusFn).includes("turn_count") &&
+			!help(session.status).includes("turn_count"))
+	`, "true")
+}
