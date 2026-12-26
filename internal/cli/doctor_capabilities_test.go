@@ -250,6 +250,24 @@ func TestDoctorCustomPresetNamedCoding(t *testing.T) {
 	requireDoctorOutput(t, out.String(), "SKIP  preset names", "SKIP  CLI visibility  1 restricted", "SKIP  summary")
 }
 
+func TestDoctorCapabilitiesUseAllWorkspaces(t *testing.T) {
+	app, out, _ := doctorFixture(t)
+	flags := DefaultCommonFlagsForMode(ModeMCP)
+	flags.Presets = []string{"readonly"}
+	flags.WorkDirs = []string{app.WorkDir, filepath.Join(app.WorkDir, "bad-private-root")}
+	if _, problem := app.readDoctorCapabilities(flags); problem == "" || strings.Contains(problem, "bad-private-root") {
+		t.Fatalf("invalid second workspace: %q", problem)
+	}
+	// An empty bounded scan cannot establish that no modules were configured.
+	dir := t.TempDir()
+	if code := app.Run([]string{"doctor", "--modules-dir", dir, "--no-archive"}); code != 0 {
+		t.Fatalf("empty module directory: exit %d: %s", code, out)
+	}
+	if !strings.Contains(out.String(), "completeness unverified") || strings.Contains(out.String(), "No optional MCP capabilities") {
+		t.Fatalf("empty module scan presented as conclusive: %s", out)
+	}
+}
+
 func TestDoctorSharedSummary(t *testing.T) {
 	app, _, _ := doctorFixture(t)
 	exe, err := os.Executable()

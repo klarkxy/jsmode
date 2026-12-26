@@ -20,7 +20,7 @@ type doctorCapabilities struct {
 	customPresets, unverifiedNames int
 	cli, onPath, missing           int
 	summaryBytes                   int
-	trustRestricted                bool
+	trustRestricted, hasModuleDir  bool
 }
 
 // Freeze the name scan for both catalog consumers. Even CommonJS resolution
@@ -117,11 +117,20 @@ func (a *App) readDoctorCapabilities(flags CommonFlags) (doctorCapabilities, str
 	}
 	var packages doctorPackages
 	if dir := strings.TrimSpace(flags.ModulesDir); dir != "" {
-		local, err := mcpserver.NewDirModuleRegistry(dir)
-		if err != nil || !doctorDirectoryAccess(host.ResolveWorkspaceDir(dir), doctorListWorkspace) {
+		c.hasModuleDir = true
+		mount, err := mcpserver.NewModuleMount(dir)
+		if err != nil {
 			return c, "Check that --modules-dir exists and can be listed."
 		}
-		packages = local.ListSourcePackages()
+		defer mount.Close()
+		if !doctorDirectoryAccess(host.ResolveWorkspaceDir(dir), doctorListWorkspace) {
+			return c, "Check that --modules-dir exists and can be listed."
+		}
+		loader, err := mount.Loader(flags.EffectiveWorkDirs(a.workDir()), flags.Guardrails)
+		if err != nil {
+			return c, "Cannot check local modules. Verify all working directories and workspace rules."
+		}
+		packages = mode.NewStaticRegistry(loader).ListSourcePackages()
 		for _, name := range packages {
 			if names[name] {
 				return c, "Local module name conflict. Check preset, session and downstream MCP names."
@@ -161,7 +170,8 @@ func (c *doctorCapabilities) inspectCatalog(flags CommonFlags, builtins []string
 	// and exec.run metadata. Never build the caller's registry, attach a
 	// bridge, bootstrap a VM or pass a directory loader to this snapshot.
 	snapshot, err := preset.DefaultRegistry().Build(context.Background(), builtins, preset.ApplyOptions{
-		TrustMode: flags.TrustMode, WorkDir: flags.PrimaryWorkDir(a.workDir()), InitialEnv: []string{},
+		TrustMode: flags.TrustMode, WorkDir: flags.PrimaryWorkDir(a.workDir()),
+		WorkDirs: flags.EffectiveWorkDirs(a.workDir()), InitialEnv: []string{},
 	}, packages)
 	if err != nil {
 		return "Cannot inspect built-in module metadata. Check the working directory."
@@ -200,7 +210,10 @@ func (r *doctorReport) capabilities(c doctorCapabilities, problem string) {
 		r.skip("summary", "Resolve the declaration errors first.")
 		return
 	}
-	if c.presets+c.downstream+c.local+c.cli == 0 {
+	if c.hasModuleDir {
+		r.skip("module scan", "Bounded name scan only. Nested directory access and completeness unverified.")
+	}
+	if c.presets+c.downstream+c.local+c.cli == 0 && !c.hasModuleDir {
 		r.skip("capabilities", "No optional MCP capabilities registered. The default window supports pure JS.")
 		r.skip("summary", "No optional names to advertise.")
 		return
