@@ -112,9 +112,9 @@ func catalog(lookup func(string) (*modules.NativeModule, bool), visible []module
 			return
 		}
 		id := op.Source + ":" + module + ":" + op.Name
-		if len(op.Summary) > 1024 {
+		if len(op.Summary) > modules.MaxSummaryBytes {
 			partial = true
-			op.Summary = trimToUTF8Bytes(op.Summary, 1024)
+			op.Summary = trimToUTF8Bytes(op.Summary, modules.MaxSummaryBytes)
 		}
 		if len(op.Keywords) > 32 {
 			partial = true
@@ -149,6 +149,7 @@ func catalog(lookup func(string) (*modules.NativeModule, bool), visible []module
 			continue
 		}
 		if mod == nil {
+			partial = partial || modules.DescriptionClipped(info)
 			add(name, modules.Operation{Source: "package", Name: name, Summary: info.Description, Status: "snapshot"})
 			continue
 		}
