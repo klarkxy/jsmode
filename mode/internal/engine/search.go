@@ -39,6 +39,8 @@ func (r *Runtime) installSearch(vm *goja.Runtime, help *goja.Object) {
 		}
 		return searchPage(vm, r.modLoader.capabilities(), query, offset)
 	})
+	// Error construction may consult the name property when formatting a stack.
+	_ = fn.ToObject(vm).DefineDataProperty("name", vm.ToValue("search"), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
 	r.recordHostDoc(fn.ToObject(vm), hostDoc{Name: "help.search(query, offset?)", Description: "Find visible operations by task, alias or name. Inspect help(match.id); continue with nextOffset.", Sync: true, Builtin: true})
 	_ = help.DefineDataProperty("search", fn, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
 }
@@ -49,7 +51,10 @@ func matchRank(c modules.Capability, q string, terms []string) int {
 	if q == "" {
 		return 1
 	}
-	if strings.EqualFold(c.Name, q) || strings.EqualFold(c.ID, q) {
+	if strings.EqualFold(c.ID, q) || strings.EqualFold(c.Module+"."+c.Name, q) {
+		return 5
+	}
+	if strings.EqualFold(c.Name, q) {
 		return 4
 	}
 	for _, k := range c.Keywords {
@@ -116,7 +121,7 @@ func searchPage(vm *goja.Runtime, catalog []modules.Capability, query string, of
 }
 
 func (r *Runtime) describeCapability(id string) (string, bool) {
-	if !strings.Contains(id, ":") {
+	if len(id) > 386 || !strings.Contains(id, ":") {
 		return "", false
 	}
 	for _, c := range r.modLoader.capabilities() {
@@ -127,11 +132,13 @@ func (r *Runtime) describeCapability(id string) (string, bool) {
 		switch c.Source {
 		case "builtin":
 			detail = "Window global: " + c.Name
-		case "package", "module":
-			detail = fmt.Sprintf("require(%q)", c.Module)
+		case "package":
+			detail = "VM startup snapshot. Confirm with require(" + jsStringLiteral(c.Module) + "); use a new VM to rescan packages."
+		case "module":
+			detail = "require(" + jsStringLiteral(c.Module) + ")"
 		}
-		line := fmt.Sprintf("%s (%s) [%s]", c.Name, c.Source, c.Status)
-		for _, s := range []string{c.Summary, detail} {
+		line := fmt.Sprintf("%s (%s) [%s] · %s", c.Name, c.Source, c.Status, c.Module)
+		for _, s := range []string{c.Summary, trimToUTF8Bytes(detail, maxHelpBytes)} {
 			if s != "" {
 				line += "\n" + s
 			}

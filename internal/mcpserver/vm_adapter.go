@@ -80,12 +80,11 @@ func (r *vmOverlayRegistry) ListAvailable() []mode.ModuleInfo {
 		}
 	}
 	if r.sessionExports != nil {
-		if _, exists := seen["session"]; !exists {
-			seen["session"] = mode.ModuleInfo{
-				Name:        "session",
-				Kind:        "native",
-				Description: "Logical session controls (status, history, archive, restore, reset, close)",
-			}
+		// The native control module shadows any virtual package named session.
+		seen["session"] = mode.ModuleInfo{
+			Name:        "session",
+			Kind:        "native",
+			Description: "Logical session controls (status, history, archive, restore, reset, close)",
 		}
 	}
 	out := make([]mode.ModuleInfo, 0, len(seen))

@@ -105,7 +105,7 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 	if js, ok := v.(goja.String); ok {
 		text, _ := fitJSString(js, r.importedStringType(vm), math.MaxInt)
 		name := strings.TrimSpace(text)
-		if detail, found := r.describeCapability(name); found {
+		if detail, found := r.describeCapability(text); found {
 			return detail
 		}
 		if reason, ok := r.unavailableCaps[name]; ok {
