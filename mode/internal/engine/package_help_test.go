@@ -9,6 +9,26 @@ import (
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
+func TestSingleFileCJSHelp(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	for _, name := range []string{"helper", "@team/helper"} {
+		if err := reg.RegisterSourceWithHelp("/node_modules/"+name+".cjs", []byte("module.exports = () => 42"), &modules.PackageHelp{Summary: "cjs test", Detail: "cjs details"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `["helper", "@team/helper"].every(name =>
+		help.search(name).matches.some(m => m.module === name) &&
+		help(name).includes("cjs details") && help(require(name)).includes("cjs details"))`, nil)
+	if got.Value != true {
+		t.Fatalf("CJS help: %v", got.Value)
+	}
+}
+
 func TestPackageHelpUsesVisibleEntryAndOwnDataOnly(t *testing.T) {
 	reg := modules.NewStaticRegistry(nil)
 	const path = "/node_modules/demo/index.js"

@@ -529,7 +529,7 @@ func virtualPackageNameFromPath(vp string) (string, bool) {
 	if len(parts) == 1 {
 		// Support single-file virtual modules like /node_modules/foo.js or /node_modules/foo.json.
 		file := parts[0]
-		for _, ext := range []string{".js", ".json"} {
+		for _, ext := range []string{".js", ".cjs", ".json"} {
 			if strings.HasSuffix(file, ext) {
 				pkg := strings.TrimSuffix(file, ext)
 				return pkg, isValidPackageName(pkg)
@@ -540,7 +540,7 @@ func virtualPackageNameFromPath(vp string) (string, bool) {
 	if strings.HasPrefix(parts[0], "@") {
 		if len(parts) == 2 {
 			file := parts[1]
-			for _, ext := range []string{".js", ".json"} {
+			for _, ext := range []string{".js", ".cjs", ".json"} {
 				if strings.HasSuffix(file, ext) {
 					pkg := parts[0] + "/" + strings.TrimSuffix(file, ext)
 					return pkg, isValidPackageName(pkg)

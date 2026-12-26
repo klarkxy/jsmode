@@ -48,7 +48,11 @@ func (m *moduleLoader) bindPackageHelp(vm *goja.Runtime, info modules.ModuleInfo
 		}
 	}
 	record(obj, info.Name, info.Description, info.Help.Detail)
+	scope := m.rt.getScope(m.rt.loop.CurrentExecScope())
 	for member, detail := range info.Help.Members {
+		if scope != nil && (scope.aborted.Load() || scope.ctx.Err() != nil) {
+			return
+		}
 		// Even looking up an accessor on Goja's lazy Error.stack can
 		// read user-defined name and message properties.
 		if member == "stack" && obj.ClassName() == "Error" {
