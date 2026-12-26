@@ -29,6 +29,7 @@ type promptTTY struct {
 	minWidth  int // scroll margin plus the widest display cell
 	ownsTTY   bool
 	wrapped   bool
+	clipped   bool
 	buffer    *readline.Buffer
 	inCommand bool
 
@@ -180,25 +181,17 @@ func (t *promptTTY) GetKey() (string, error) {
 	return key, err
 }
 
-// Keep WriteTo and Len intact for submission, history, undo and composition.
-type clippedMoji struct{ readline.Moji }
-
-func (clippedMoji) Width() readline.WidthT { return 1 }
-func (clippedMoji) PrintTo(w io.Writer)    { io.WriteString(w, "?") }
-
 // ResetViewStart includes the cell under the cursor. Check between commands
 // so an edit in front of a newly inserted or recalled cell cannot scroll
 // past it. Only clip cells that cannot fit even with the label on its own row.
 func (t *promptTTY) fitCells() (int, bool) {
 	need, changed := minEditWidth, false
 	column := 0
+	t.clipped = false
 	for i := range t.buffer.Buffer {
 		cell := &t.buffer.Buffer[i]
-		m := cell.Moji
-		clipped, wasClipped := m.(clippedMoji)
-		if wasClipped {
-			m = clipped.Moji
-		}
+		_, wasClipped := cell.Moji.(clippedMoji)
+		m := originalMoji(cell.Moji)
 		// readline repositions tabs at repaint time. Use the same display
 		// prefix (including placeholders) before it resets ViewStart.
 		if tab, ok := m.(*moji.Tab); ok {
@@ -214,6 +207,7 @@ func (t *promptTTY) fitCells() (int, bool) {
 			}
 		}
 		if clip {
+			t.clipped = true
 			column++
 		} else {
 			column += width
