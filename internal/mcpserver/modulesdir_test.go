@@ -90,6 +90,43 @@ func TestDirPackagesSingleFilesInBothLayouts(t *testing.T) {
 	}
 }
 
+func TestLocalPackageListingHonorsRegistryPrecedence(t *testing.T) {
+	root := t.TempDir()
+	for _, path := range []string{"keep.js", "native.js", "node_modules/@scope/blocked.js", "extra.js"} {
+		writeLocalModule(t, root, path, "module.exports = 1")
+	}
+	loader, err := NewDirSourceLoader(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loader.(*dirSourceLoader).Close()
+	reg := mode.NewStaticRegistry(loader)
+	if err := reg.RegisterNative("native", map[string]any{"value": 42}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterPackage("@scope/blocked", map[string]string{
+		"package.json": `{"exports":{"./other":"./other.js"}}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterPackage("extra", map[string]string{"notes.txt": "notes"}); err != nil {
+		t.Fatal(err)
+	}
+	if names := reg.ListSourcePackages(); !slices.Equal(names, []string{"keep"}) {
+		t.Fatalf("loader-only summary includes a shadowed name: %v", names)
+	}
+	if reg.CanResolvePackage("@scope/blocked") {
+		t.Fatal("fixture must reject the unexported package root")
+	}
+	var visible []string
+	for _, m := range reg.ListAvailable() {
+		visible = append(visible, m.Kind+":"+m.Name)
+	}
+	if !slices.Equal(visible, []string{"package:extra", "package:keep", "native:native"}) {
+		t.Fatalf("available names disagree with resolution: %v", visible)
+	}
+}
+
 func TestDirPackagesLimitInvalidCandidates(t *testing.T) {
 	root := t.TempDir()
 	writeLocalModule(t, root, "a.cjs", "visible")

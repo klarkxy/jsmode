@@ -321,8 +321,9 @@ func (r *StaticRegistry) ListNative() []string {
 	return names
 }
 
-// ListSourcePackages reports only names advertised by the configured loader,
-// keeping local module discovery separate from in-memory preset packages.
+// ListSourcePackages reports names provided solely by the loader. A native
+// or in-memory package owns its name in the registry. ListAvailable resolves
+// those packages separately, including their export and fallback rules.
 func (r *StaticRegistry) ListSourcePackages() []string {
 	if r == nil {
 		return nil
@@ -337,6 +338,22 @@ func (r *StaticRegistry) ListSourcePackages() []string {
 			names = append(names, name)
 		}
 	}
+	// Never hold the registry lock over the loader's directory I/O.
+	if len(names) == 0 {
+		return nil
+	}
+	r.mu.RLock()
+	owned := make(map[string]bool)
+	for path := range r.sources {
+		if name, ok := virtualPackageNameFromPath(path); ok {
+			owned[name] = true
+		}
+	}
+	names = slices.DeleteFunc(names, func(name string) bool {
+		_, native := r.native[name]
+		return native || owned[name]
+	})
+	r.mu.RUnlock()
 	slices.Sort(names)
 	return slices.Compact(names)
 }
