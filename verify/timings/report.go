@@ -2,9 +2,12 @@ package timings
 
 import (
 	"context"
+	"crypto/sha256"
 	"debug/buildinfo"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -31,6 +34,7 @@ func metrics(s Sample) map[string]int64 {
 		v["with_startup_us"] = s.ElapsedUS + s.StartupUS
 	}
 	for _, m := range s.Calls {
+		v["rpc_elapsed_us"] += m.ElapsedUS
 		v["sent_bytes"] += m.Sent
 		v["received_bytes"] += m.Received
 		v["encode_us"] += m.EncodeUS
@@ -77,6 +81,7 @@ func (all series) summary() map[string]map[string]distribution {
 }
 
 type Report struct {
+	Host        *hostRun                           `json:"host,omitempty"`
 	Environment map[string]any                     `json:"environment"`
 	Unavailable []string                           `json:"unavailable"`
 	Checks      []Check                            `json:"checks"`
@@ -84,11 +89,18 @@ type Report struct {
 	Summary     map[string]map[string]distribution `json:"summary"`
 }
 
+func validate(n, rows int) error {
+	if n < 1 || rows < 1 || rows > 25000 {
+		return errors.New("require n >= 1 and 1..25000 rows per shard")
+	}
+	return nil
+}
+
 // Run performs n repetitions. Paired runs alternate recorder order to avoid
 // consistently charging the first process launch to the same configuration.
 func Run(ctx context.Context, binary string, n, rows int, paired bool) (*Report, error) {
-	if n < 1 || rows < 1 || rows > 25000 {
-		return nil, errors.New("require n >= 1 and 1..25000 rows per shard")
+	if err := validate(n, rows); err != nil {
+		return nil, err
 	}
 	bin, err := filepath.Abs(binary)
 	if err != nil {
@@ -98,8 +110,21 @@ func Run(ctx context.Context, binary string, n, rows int, paired bool) (*Report,
 	if err != nil {
 		return nil, fmt.Errorf("read doro build info: %w", err)
 	}
+	// Local builds may omit revision metadata. Identify the measured binary
+	// without storing its path, flags or environment.
+	f, err := os.Open(bin)
+	if err != nil {
+		return nil, err
+	}
+	digest := sha256.New()
+	_, err = io.Copy(digest, f)
+	_ = f.Close()
+	if err != nil {
+		return nil, err
+	}
 	env := map[string]any{
-		"clock": clockName, "debug_tag": false, "os": runtime.GOOS, "arch": runtime.GOARCH, "logical_cpus": runtime.NumCPU(),
+		"doro_sha256": fmt.Sprintf("%x", digest.Sum(nil)),
+		"clock":       clockName, "debug_tag": false, "os": runtime.GOOS, "arch": runtime.GOARCH, "logical_cpus": runtime.NumCPU(),
 		"driver_go": runtime.Version(), "doro_go": build.GoVersion, "protocol": protocol,
 		"preset": "coding", "rows_per_shard": rows, "paired": paired,
 	}
@@ -111,7 +136,7 @@ func Run(ctx context.Context, binary string, n, rows int, paired bool) (*Report,
 			env["debug_tag"] = slices.Contains(strings.Split(setting.Value, ","), "debug")
 		}
 	}
-	r := &Report{Environment: env, Unavailable: []string{"server_queue", "js_only", "server_encode", "pipe_transit", "external_host_wait"}}
+	r := &Report{Environment: env, Unavailable: []string{"server_queue", "vm_only", "js_only", "server_encode", "pipe_transit", "external_host_wait"}}
 	all := series{}
 	for rep := 1; rep <= n; rep++ {
 		for index, task := range workloads(rows) {

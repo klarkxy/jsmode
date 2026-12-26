@@ -165,6 +165,7 @@ func TestRealStdio(t *testing.T) {
 	if _, ok := r.Summary["stdio/false/noop/reuse"]["handler_ms"]; ok {
 		t.Error("invented missing measurement")
 	}
+	checkPlan(t, r)
 }
 
 func TestNearestRank(t *testing.T) {

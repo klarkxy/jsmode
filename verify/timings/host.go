@@ -1,0 +1,171 @@
+package timings
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"math"
+	"os"
+	"regexp"
+	"slices"
+
+	"github.com/klarkxy/doro/internal/mcpserver"
+)
+
+type plannedCall struct {
+	Task      string                 `json:"task"`
+	Phase     string                 `json:"phase"`
+	Trial     int                    `json:"trial"`
+	ID        string                 `json:"id"`
+	Arguments mcpserver.RunCodeInput `json:"arguments"`
+}
+
+// PrepareHost emits the synthetic inputs only on explicit request. One line
+// is one run_code submission. The operator controls host restarts and clocks.
+func PrepareHost(dir string, n, rows int, dst io.Writer) error {
+	if err := validate(n, rows); err != nil {
+		return err
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		return err
+	}
+	if err := fixture(dir, rows); err != nil {
+		return err
+	}
+	e := json.NewEncoder(dst)
+	for rep := 1; rep <= n; rep++ {
+		for index, task := range workloads(rows) {
+			session := sessionName(rep, index, false)
+			for _, phase := range []string{"cold", "reuse", "wake"} {
+				first := 0
+				if phase == "wake" {
+					first = -1
+				}
+				for i := first; i < len(task.scripts); i++ {
+					id := callID(session, phase, i)
+					args := mcpserver.RunCodeInput{Session: session, Code: task.scripts[max(i, 0)], Inputs: trace(id)}
+					if err := e.Encode(plannedCall{task.name, phase, rep, id, args}); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+type hostRun struct {
+	Host        string     `json:"host"`
+	Version     string     `json:"version"`
+	OS          string     `json:"os"`
+	Arch        string     `json:"arch"`
+	DoroVersion string     `json:"doro_version"`
+	Rows        int        `json:"rows_per_shard"`
+	Calls       []hostCall `json:"calls"`
+}
+
+type hostCall struct {
+	ID         string `json:"id"`
+	Status     string `json:"status"`
+	Generation int    `json:"vm_generation"`
+	TurnSeq    int64  `json:"turn_seq"`
+	Elapsed    *int64 `json:"elapsed_us"`
+	Wait       *int64 `json:"host_wait_us,omitempty"`
+	Sent       *int64 `json:"sent_bytes,omitempty"`
+	Received   *int64 `json:"received_bytes,omitempty"`
+	Handler    *int64 `json:"handler_ms,omitempty"`
+	Lookup     *int64 `json:"lookup_us,omitempty"`
+	Active     *int64 `json:"active_us,omitempty"`
+
+	// Checked against the reference, then discarded before output.
+	Result  *int   `json:"result,omitempty"`
+	Session string `json:"session_id,omitempty"`
+}
+
+func (h hostCall) matches(m *Call) bool {
+	return h.Status == m.Status && h.Generation == m.Generation && h.TurnSeq == m.TurnSeq &&
+		h.Session != "" && ((h.Result == nil && m.expected == nil) ||
+		(h.Result != nil && m.expected != nil && *h.Result == *m.expected))
+}
+
+// CompareHost accepts whole tasks only. The paired stdio subset always uses
+// the recorder-off variant. Host measurements never fill missing stdio data.
+func (r *Report) CompareHost(src io.Reader) error {
+	var run hostRun
+	d := json.NewDecoder(src)
+	d.DisallowUnknownFields()
+	if err := d.Decode(&run); err != nil || d.Decode(new(any)) != io.EOF {
+		return errors.New("invalid host report; check fields against the timing README")
+	}
+	label := regexp.MustCompile(`^[A-Za-z0-9._+-]{1,80}$`)
+	for _, v := range []string{run.Host, run.Version, run.OS, run.Arch, run.DoroVersion} {
+		if !label.MatchString(v) {
+			return errors.New("missing or invalid host environment label")
+		}
+	}
+	if run.Rows != r.Environment["rows_per_shard"] || len(run.Calls) == 0 || r.Host != nil {
+		return errors.New("host sample set empty, repeated, or fixture size mismatch")
+	}
+	byID := map[string]*hostCall{}
+	for i := range run.Calls {
+		h := &run.Calls[i]
+		if byID[h.ID] != nil || h.Elapsed == nil || *h.Elapsed < 0 ||
+			(h.Wait != nil && (*h.Wait < 0 || *h.Wait > *h.Elapsed)) ||
+			(h.Handler != nil && ((h.Active != nil && *h.Active/1000 > *h.Handler) || (h.Lookup != nil && *h.Lookup/1000 > *h.Handler))) {
+			return errors.New("duplicate host ID or invalid duration/bytes")
+		}
+		byID[h.ID] = h
+	}
+	all := series{}
+	sessions := map[string]string{}
+	hasWait := false
+	for _, s := range r.Samples {
+		if s.Profile || byID[s.Calls[0].ID] == nil {
+			continue
+		}
+		v := map[string]int64{"rpc_calls": int64(len(s.Calls))}
+		missing := map[string]bool{}
+		for _, m := range s.Calls {
+			h := byID[m.ID]
+			if h == nil || !h.matches(m) || (sessions[m.sessionID] != "" && sessions[m.sessionID] != h.Session) {
+				return fmt.Errorf("%s: incomplete host task, wrong result or window mismatch", m.ID)
+			}
+			sessions[m.sessionID] = h.Session
+			for key, n := range map[string]*int64{
+				"rpc_elapsed_us": h.Elapsed, "host_wait_us": h.Wait, "sent_bytes": h.Sent, "received_bytes": h.Received,
+				"handler_ms": h.Handler, "lookup_us": h.Lookup, "active_us": h.Active,
+			} {
+				if n == nil {
+					missing[key] = true
+					continue
+				}
+				if *n < 0 || *n > math.MaxInt64-v[key] {
+					return fmt.Errorf("%s: invalid %s", m.ID, key)
+				}
+				v[key] += *n
+			}
+			h.Session, h.Result = "", nil
+			delete(byID, m.ID)
+		}
+		for key := range missing {
+			delete(v, key)
+		}
+		if !missing["host_wait_us"] {
+			hasWait = true
+		}
+		key := s.Task + "/" + s.Phase
+		all.add("host/"+key, v)
+		all.add("matched_stdio/"+key, metrics(s))
+	}
+	if len(byID) != 0 {
+		return errors.New("unknown host ID or incomplete task; check -n and include both wake beats")
+	}
+	if hasWait {
+		r.Unavailable = slices.DeleteFunc(r.Unavailable, func(k string) bool { return k == "external_host_wait" })
+	}
+	maps.Copy(r.Summary, all.summary())
+	r.Host = &run
+	return nil
+}
