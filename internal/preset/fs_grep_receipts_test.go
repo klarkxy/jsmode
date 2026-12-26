@@ -50,6 +50,9 @@ func TestGrepExcludedLinksDoNotInvalidateSearch(t *testing.T) {
 			t.Skipf("cannot create symbolic link: %v", err)
 		}
 	}
+	if err := os.Symlink(".env", filepath.Join(root, "protected.go")); err != nil {
+		t.Fatal(err)
+	}
 	s, cleanup := buildCodingSession(t, root)
 	defer cleanup()
 	complete := submitFS(t, s, `return (await require("fs").grep("hit",{glob:"*.go"})).matches.length`)
@@ -59,6 +62,32 @@ func TestGrepExcludedLinksDoNotInvalidateSearch(t *testing.T) {
 	unverified := submitFS(t, s, `return (await require("fs").grep("hit",{glob:"*.go",noIgnore:true})).matches.length`)
 	if len(unverified.SourceWarnings) != 1 || unverified.SourceWarnings[0].Reason != "ioError" {
 		t.Fatalf("eligible link not reported: %+v", unverified)
+	}
+}
+
+func TestGrepOnlyProbesEligibleDirectories(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, dir string
+		want         bool
+	}{
+		{"*.go", "other/deep", true}, {"/only.go", "other", false},
+		{"src/*.go", "src", true}, {"src/*.go", "src/sub", false},
+		{"src/**/x", "src/sub", true}, {"src/**/x", "other", false},
+		{"{src,app}/*.go", "app", true}, {"docs/", "docs/sub", true},
+	} {
+		m, err := compileGrepGlob(tc.pattern)
+		if err != nil || m == nil || m.mayDescend(tc.dir) != tc.want {
+			t.Fatalf("%s %s: %v", tc.pattern, tc.dir, err)
+		}
+	}
+}
+
+func TestGrepKnownTextLossSurvivesAnUnverifiedFile(t *testing.T) {
+	p := testGrepPage("content", 0)
+	p.oversized, p.textClipped = true, true
+	w := p.buildResult().(mode.HostResult).SourceWarning
+	if !w.Truncated || w.Reason != "maxFileBytes" || !strings.Contains(w.Hint, "clipped") {
+		t.Fatalf("combined limits: %+v", w)
 	}
 }
 

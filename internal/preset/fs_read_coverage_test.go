@@ -21,10 +21,24 @@ func readLineRange(ctx context.Context, r io.Reader, startLine, endLine, maxByte
 	return s, state != readComplete, err
 }
 
+func TestReadScanStoppedInsideRequestedRange(t *testing.T) {
+	in := io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(errLineScanLimit))
+	value, state, err := readRangeCoverage(t.Context(), in, 1, 2, 128, false, nil, 0)
+	if err != nil || state != scanClipped || value != "partial" {
+		t.Fatalf("read: %q %d %v", value, state, err)
+	}
+	for _, s := range []readCoverage{scanClipped, scanUnverified} {
+		w := readResult("doc", value, s).(mode.HostResult).SourceWarning
+		if w.Truncated != (s == scanClipped) || !strings.Contains(w.Hint, "cannot extend") {
+			t.Fatalf("%d: %+v", s, w)
+		}
+	}
+}
+
 func TestReadReceiptNeedsEvidenceOfOmittedContent(t *testing.T) {
 	check := func(value string, state readCoverage, err error) {
 		t.Helper()
-		if err != nil || state != readUnverified {
+		if err != nil || (state != readUnverified && state != scanUnverified) {
 			t.Fatalf("expected uncertain range, got %d: %v", state, err)
 		}
 		out := readResult("doc", value, state).(mode.HostResult)

@@ -123,7 +123,18 @@ const (
 	readComplete readCoverage = iota
 	readClipped
 	readUnverified
+	scanUnverified
+	scanClipped
 )
+
+// The scan reader saw at least one additional raw byte. If masking can
+// change its representation, avoid claiming additional output is certain.
+func lineLimitCoverage(secrets *SecretScrubber) readCoverage {
+	if secrets.MaxSecretLen() > 0 {
+		return scanUnverified
+	}
+	return scanClipped
+}
 
 // A line range is the requested input. Ending at endLine isn't a
 // truncation. The byte or scan limit can cut through a line, so the
@@ -134,9 +145,13 @@ func readResult(path, content string, coverage readCoverage) any {
 	if !truncated {
 		return res
 	}
+	hint := "Retry with smaller startLine/endLine ranges or a larger maxBytes. Check truncated before using .content."
+	if coverage == scanUnverified || coverage == scanClipped {
+		hint = fmt.Sprintf("Line scanning stopped at %d bytes from the start. Changing startLine or maxBytes cannot extend this limit. Use a smaller input file.", maxLineScanFileBytes)
+	}
 	return mode.HostResult{Value: res, SourceWarning: &mode.SourceWarning{
-		Source: "fs.read", Reason: "readLimit", Truncated: coverage == readClipped,
-		Hint: "Retry with smaller startLine/endLine ranges or a larger maxBytes. Check truncated before using .content.",
+		Source: "fs.read", Reason: "readLimit", Truncated: coverage == readClipped || coverage == scanClipped,
+		Hint: hint,
 	}}
 }
 
@@ -242,7 +257,7 @@ func readRangeCoverage(ctx context.Context, r io.Reader, startLine, endLine, max
 		case io.EOF:
 			return "", readComplete, nil
 		case errLineScanLimit:
-			return "", readUnverified, nil
+			return "", scanUnverified, nil
 		default:
 			return "", readComplete, err
 		}
@@ -275,7 +290,7 @@ func readRangeCoverage(ctx context.Context, r io.Reader, startLine, endLine, max
 			return truncateUTF8Bytes(out.String(), maxBytes), readClipped, nil
 		}
 		if err == errLineScanLimit {
-			return truncateUTF8Bytes(out.String(), maxBytes), readUnverified, nil
+			return truncateUTF8Bytes(out.String(), maxBytes), lineLimitCoverage(secrets), nil
 		}
 		if continuing {
 			continue
@@ -287,7 +302,7 @@ func readRangeCoverage(ctx context.Context, r io.Reader, startLine, endLine, max
 			// Probe only the next byte after an exactly fitting line.
 			_, err = br.Peek(1)
 			if err == errLineScanLimit {
-				return out.String(), readUnverified, nil
+				return out.String(), lineLimitCoverage(secrets), nil
 			}
 			if err != nil && !errors.Is(err, io.EOF) {
 				return "", readComplete, err

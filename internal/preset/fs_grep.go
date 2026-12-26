@@ -265,13 +265,14 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 				continue
 			}
 
-			if !isDir && globFilter != nil {
+			if globFilter != nil {
 				rel, relErr := filepath.Rel(absTarget, full)
 				if relErr != nil {
 					p.ioError = true
 					continue
 				}
-				if !globFilter.Match(filepath.ToSlash(rel)) {
+				rel = filepath.ToSlash(rel)
+				if (isDir && !globFilter.mayDescend(rel)) || (!isDir && !globFilter.Match(rel)) {
 					continue
 				}
 			}
@@ -287,6 +288,12 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 			if isLink {
 				resolved, evalErr := filepath.EvalSymlinks(full)
 				if evalErr != nil {
+					// A broken link may still have a known, explicitly excluded
+					// target. An unknown eligible target remains an I/O failure.
+					target, display, hops, e := w.guard.resolvePathFrom(activeCWD, full, true)
+					if e == nil && w.guard.CheckOperationWithHops(PathOpGrep, full, target, display, hops) != nil {
+						continue
+					}
 					p.ioError = true
 					continue
 				}
@@ -318,6 +325,33 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 		return nil, walkErr
 	}
 	return p.buildResult(), nil
+}
+
+// Prune only anchored prefixes that cannot contain a matching file.
+// A recursive ** or an unanchored basename still warrants a visit.
+func (m *grepGlobMatcher) mayDescend(dir string) bool {
+	parts := splitSlashSegments(dir)
+patterns:
+	for _, p := range m.patterns {
+		if !p.anchored {
+			return true
+		}
+		for i, name := range parts {
+			if i >= len(p.segs) {
+				continue patterns
+			}
+			if p.segs[i] == "**" {
+				return true
+			}
+			if !fnmatchSegment(p.segs[i], name, m.fold, false) {
+				continue patterns
+			}
+		}
+		if len(parts) < len(p.segs) {
+			return true
+		}
+	}
+	return false
 }
 
 // grepPage holds pagination and output budgets for one search, across files.
@@ -423,6 +457,7 @@ func (p *grepPage) buildResult() any {
 		warning.Truncated = true
 	}
 	if p.textClipped {
+		warning.Truncated = true
 		warning.Hint += " Match text was clipped. Use fs.read with startLine/endLine for complete lines."
 	}
 	if p.oversized {
