@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -84,23 +83,23 @@ func DefaultMCPPoolFlags() MCPPoolFlags {
 
 // ResolvedMCPConfig is the validated, parsed result of LoadMCPConfigFile.
 type ResolvedMCPConfig struct {
-	Path                string
-	Presets             []string
-	WorkDirs            []string
-	ConfineWorkDir      *bool
-	Guardrails          preset.PathGuardConfig
-	ModulesDir          string
-	MCPServers          []string
-	TrustMode           *bool
-	Timeout             *time.Duration
-	MaxResultBytes      *int
-	MaxLogBytes         *int
-	MaxHotVMs           *int
-	IdleTTL             *time.Duration
-	ArchiveDir          string
-	ArchiveDisabled     *bool
-	ArchiveRetention    *time.Duration
-	Namespace           string
+	Path             string
+	Presets          []string
+	WorkDirs         []string
+	ConfineWorkDir   *bool
+	Guardrails       preset.PathGuardConfig
+	ModulesDir       string
+	MCPServers       []string
+	TrustMode        *bool
+	Timeout          *time.Duration
+	MaxResultBytes   *int
+	MaxLogBytes      *int
+	MaxHotVMs        *int
+	IdleTTL          *time.Duration
+	ArchiveDir       string
+	ArchiveDisabled  *bool
+	ArchiveRetention *time.Duration
+	Namespace        string
 }
 
 // LoadMCPConfigFile reads, strictly decodes (DisallowUnknownFields), and validates a
@@ -446,49 +445,6 @@ func evalSymlinksWithAncestors(abs string) string {
 			return filepath.Clean(filepath.Join(parts...))
 		}
 	}
-}
-
-// mergeEnvOverrides overlays overrides onto base (replacing matching keys using
-// platform-appropriate case sensitivity) before ChildEnv re-enforces recursion-guard markers.
-func mergeEnvOverrides(base []string, overrides map[string]string) []string {
-	if len(overrides) == 0 {
-		return slices.Clone(base)
-	}
-	envKeyEqual := func(a, b string) bool {
-		if runtime.GOOS == "windows" {
-			return strings.EqualFold(a, b)
-		}
-		return a == b
-	}
-	out := make([]string, 0, len(base)+len(overrides))
-	for _, entry := range base {
-		k, _, ok := strings.Cut(entry, "=")
-		if ok {
-			replaced := false
-			for ovKey := range overrides {
-				if envKeyEqual(k, ovKey) {
-					replaced = true
-					break
-				}
-			}
-			if replaced {
-				continue
-			}
-		}
-		out = append(out, entry)
-	}
-	keys := make([]string, 0, len(overrides))
-	for k := range overrides {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
-		if strings.TrimSpace(k) == "" {
-			continue
-		}
-		out = append(out, k+"="+overrides[k])
-	}
-	return out
 }
 
 func cleanStringList(in []string) []string {

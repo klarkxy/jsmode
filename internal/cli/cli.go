@@ -9,7 +9,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"os/signal"
 	"strings"
@@ -283,6 +282,7 @@ func (a *App) printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  doro [flags]                            Open IPython-style JS window (joins Agent when model configured; pure JS REPL otherwise)")
 	fmt.Fprintln(w, "  doro -p <prompt> [flags]                Run one-shot Agent task (--json for event stream)")
+	fmt.Fprintln(w, "  doro -p --help                         Show help locally (use -p=--help for a literal prompt)")
 	fmt.Fprintln(w, "  doro run [flags] <file> [args...]       Execute a JavaScript file with coding host layer (no model)")
 	fmt.Fprintln(w, "  doro repl [flags]                       Interactive persistent JS window without Agent (alias for pure JS window)")
 	fmt.Fprintln(w, "  doro mcp [flags]                        Start the MCP stdio server exposing run_code (no model)")
@@ -386,6 +386,11 @@ func (a *App) runAgent(args []string) int {
 			emitCLIConfigErrorJSON(a.stdout(), err.Error())
 		}
 		return 2
+	}
+
+	if promptRequestsHelp(fs, args, promptVal) {
+		a.printUsage(a.stdout())
+		return ExitOK
 	}
 
 	promptSet := false
@@ -755,6 +760,31 @@ func (a *App) runAgent(args []string) int {
 		InterruptCh:    interruptCh,
 		DebugRecorder:  debugRec,
 	})
+}
+
+// flag.StringVar consumes a following help switch as a string value. For
+// these two ambiguous values, distinguish "-p --help" from "-p=--help".
+// Walk only parsed options, skipping values of other flags and honoring
+// the last prompt assignment, just as FlagSet does.
+func promptRequestsHelp(fs *flag.FlagSet, args []string, value string) bool {
+	if value != "-h" && value != "--help" {
+		return false
+	}
+	show := false
+	for i := 0; i < len(args)-fs.NArg(); i++ {
+		name, _, assigned := strings.Cut(strings.TrimLeft(args[i], "-"), "=")
+		f := fs.Lookup(name)
+		if f == nil {
+			break
+		}
+		if name == "p" || name == "prompt" {
+			show = !assigned
+		}
+		if b, ok := f.Value.(interface{ IsBoolFlag() bool }); !assigned && (!ok || !b.IsBoolFlag()) {
+			i++
+		}
+	}
+	return show
 }
 
 func argsLookLikePromptJSON(args []string) bool {
@@ -1228,52 +1258,6 @@ func (a *App) runMCP(args []string) int {
 	debugRec := a.openDebugRecorder(ModeMCP, common, common.PrimaryWorkDir(a.workDir()))
 	defer debugRec.Close()
 
-	var moduleFactory func(ctx context.Context, spec host.VMSpec) (mode.ModuleRegistry, func() error, error)
-	if len(common.Presets) > 0 {
-		moduleFactory = func(vmCtx context.Context, spec host.VMSpec) (mode.ModuleRegistry, func() error, error) {
-			if len(spec.Env) == 0 {
-				return modulesReg, nil, nil
-			}
-			applyOpts := a.applyOptionsForFlags(common, nil)
-			envCopy := maps.Clone(spec.Env)
-			baseChildEnv := applyOpts.ChildEnv
-			applyOpts.ChildEnv = func(base []string) []string {
-				merged := mergeEnvOverrides(base, envCopy)
-				if baseChildEnv != nil {
-					return baseChildEnv(merged)
-				}
-				return ChildEnv(merged)
-			}
-			var loader mode.SourceLoader
-			if strings.TrimSpace(common.ModulesDir) != "" {
-				var lErr error
-				loader, lErr = mcpserver.NewDirSourceLoader(common.ModulesDir)
-				if lErr != nil {
-					return nil, nil, lErr
-				}
-			}
-			perVMRes, bErr := a.presetRegistry().Build(vmCtx, common.Presets, applyOpts, loader)
-			if bErr != nil {
-				return nil, nil, bErr
-			}
-			if modulesReg != nil {
-				reg := perVMRes.EnsureRegistry(loader)
-				for _, name := range modulesReg.ListNative() {
-					if _, exists := reg.LookupNative(name); exists {
-						continue
-					}
-					if mod, ok := modulesReg.LookupNative(name); ok && mod != nil {
-						if rErr := reg.RegisterNative(name, mod.Exports); rErr != nil {
-							_ = perVMRes.Close()
-							return nil, nil, rErr
-						}
-					}
-				}
-			}
-			return perVMRes.Registry, perVMRes.Close, nil
-		}
-	}
-
 	srv, err := mcpserver.New(mcpserver.Config{
 		Version:             a.version(),
 		TrustMode:           common.TrustMode,
@@ -1282,7 +1266,6 @@ func (a *App) runMCP(args []string) int {
 		MCPServerNames:      mcpNames,
 		ModulesDir:          common.ModulesDir,
 		Modules:             modulesReg,
-		ModuleFactory:       moduleFactory,
 		HasLocalModules:     strings.TrimSpace(common.ModulesDir) != "",
 		WorkDirs:            workDirs,
 		Namespace:           pool.Namespace,

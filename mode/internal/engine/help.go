@@ -1,0 +1,595 @@
+package engine
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/dop251/goja"
+	"github.com/klarkxy/doro/mode/internal/modules"
+)
+
+// --- help() implementation ---
+
+func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
+	var b strings.Builder
+	b.WriteString("Window Help:\n")
+
+	// 1. Available modules
+	avail := r.modLoader.listAvailableInfos()
+	b.WriteString("\nModules (load with require(\"<name>\")):\n")
+	if len(avail) == 0 {
+		b.WriteString("  (none registered)\n")
+	} else {
+		for _, info := range avail {
+			status := ""
+			if r.modLoader.isAvailableLoaded(info) {
+				status = " [loaded]"
+			}
+			line := fmt.Sprintf("  - %s (%s)%s", info.Name, info.Kind, status)
+			if info.Description != "" {
+				line += ": " + info.Description
+			}
+			if info.Kind == "native" && r.modLoader.reg != nil {
+				if nm, ok := r.modLoader.reg.LookupNative(info.Name); ok && nm != nil && len(nm.Exports) > 0 {
+					keys := make([]string, 0, len(nm.Exports))
+					for k := range nm.Exports {
+						keys = append(keys, k)
+					}
+					slices.Sort(keys)
+					if len(keys) > 12 {
+						keys = append(keys[:12], fmt.Sprintf("...+%d", len(keys)-12))
+					}
+					line += " [" + strings.Join(keys, ", ") + "]"
+				}
+			}
+			b.WriteString(line + "\n")
+		}
+	}
+
+	// 2. Unavailable capabilities
+	if len(r.unavailableCapsList) > 0 {
+		b.WriteString("\nUnavailable capabilities:\n")
+		for _, uc := range r.unavailableCapsList {
+			b.WriteString(fmt.Sprintf("  - %s: unavailable (%s)\n", uc.Name, uc.Reason))
+		}
+	}
+
+	// 3. Builtins
+	b.WriteString("\nBuiltins:\n")
+	b.WriteString("  - help([x]): inspect window overview, module, function, or value\n")
+	b.WriteString("  - dir([x]): list visible window symbols or own property names of x\n")
+	b.WriteString("  - sleep(ms): async Promise delay honoring soft-interrupt cancellation\n")
+	b.WriteString("  - exit([code]): stop current turn and signal exit to host frontend\n")
+	b.WriteString("  - require(name), require.list(), require.available(): CommonJS modules\n")
+	b.WriteString("  - _, _error, _n: last result, last error, and turn n result history\n")
+
+	// 4. User top-level globals & history
+	if slots, err := r.listSlotsOnLoop(vm); err == nil && len(slots) > 0 {
+		b.WriteString("\nGlobals:\n")
+		limit := min(len(slots), maxHelpItems)
+		for i := range limit {
+			s := slots[i]
+			kind := "let"
+			if s.isConst {
+				kind = "const"
+			}
+			b.WriteString(fmt.Sprintf("  - %s (%s %s)\n", s.name, kind, r.safeTypeSummary(vm, s.value)))
+		}
+		if len(slots) > limit {
+			b.WriteString(fmt.Sprintf("  ... (%d more globals)\n", len(slots)-limit))
+		}
+	}
+
+	hist := r.listHistoryVarsOnLoop()
+	if len(hist) > 0 {
+		if len(hist) > 16 {
+			hist = hist[len(hist)-16:]
+		}
+		b.WriteString("\nHistory vars: " + strings.Join(hist, ", ") + "\n")
+	}
+
+	out, _ := truncateUTF8(strings.TrimRight(b.String(), "\n"), maxHelpBytes)
+	return out
+}
+
+func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
+	if v == nil || goja.IsUndefined(v) {
+		return "undefined"
+	}
+	if goja.IsNull(v) {
+		return "null"
+	}
+	if js, ok := v.(goja.String); ok {
+		text, _ := fitJSString(js, r.importedStringType(vm), math.MaxInt)
+		name := strings.TrimSpace(text)
+		if reason, ok := r.unavailableCaps[name]; ok {
+			return fmt.Sprintf("%s: unavailable — %s", name, reason)
+		}
+		if r.modLoader != nil && r.modLoader.reg != nil {
+			if nm, ok := r.modLoader.reg.LookupNative(name); ok && nm != nil {
+				return r.formatNativeModuleSpecHelp(nm)
+			}
+			if mod, ok := r.modLoader.lookupLoadedPackage(name); ok && mod.moduleObj != nil {
+				if expVal, ok := safeGetProp(mod.moduleObj, "exports"); ok && expVal != nil {
+					if expObj, ok := expVal.(*goja.Object); ok {
+						return r.formatLoadedModuleHelp(vm, expObj, moduleDoc{Name: name})
+					}
+					return fmt.Sprintf("module %q (package, loaded): %s", name, r.safeTypeSummary(vm, expVal))
+				}
+			}
+			for _, info := range r.modLoader.listAvailableInfos() {
+				if info.Name == name {
+					return fmt.Sprintf("module %q (%s, not yet loaded): load with require(%q)", info.Name, info.Kind, info.Name)
+				}
+			}
+		}
+		return fmt.Sprintf("string(%d): %s", len(text), strconv.Quote(trimToUTF8Bytes(text, 256)))
+	}
+
+	obj, ok := v.(*goja.Object)
+	if !ok {
+		return fmt.Sprintf("%s: %s", r.safeTypeSummary(vm, v), safeValueString(v))
+	}
+	if isJSProxy(obj) {
+		return "[Proxy (opaque; traps not invoked)]"
+	}
+	if doc, ok := r.lookupHostDoc(obj); ok {
+		return formatHostDoc(doc)
+	}
+	if mdoc, ok := r.modDocs[obj]; ok {
+		return r.formatLoadedModuleHelp(vm, obj, mdoc)
+	}
+
+	// Generic bounded trap-free & getter-free inspection.
+	var b strings.Builder
+	visiting := make(map[*goja.Object]struct{})
+	r.writeSafeInspect(vm, &b, v, 0, visiting)
+	out, _ := truncateUTF8(b.String(), maxHelpBytes)
+	return out
+}
+
+func formatHostDoc(doc hostDoc) string {
+	mode := "async"
+	if doc.Sync {
+		mode = "sync"
+	}
+	if doc.Builtin {
+		if doc.Description != "" {
+			return fmt.Sprintf("%s: %s", doc.Name, doc.Description)
+		}
+		return doc.Name
+	}
+	if doc.Description != "" {
+		return fmt.Sprintf("%s (%s): %s", doc.Name, mode, doc.Description)
+	}
+	return fmt.Sprintf("%s (%s)", doc.Name, mode)
+}
+
+func (r *Runtime) formatNativeModuleSpecHelp(nm *modules.NativeModule) string {
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("module %q (native)", nm.Name))
+	if nm.Description != "" {
+		b.WriteString(": " + nm.Description)
+	}
+	b.WriteString("\n")
+	keys := make([]string, 0, len(nm.Exports))
+	for k := range nm.Exports {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	limit := min(len(keys), maxHelpItems)
+	for i := range limit {
+		k := keys[i]
+		val := nm.Exports[k]
+		if hf, ok := val.(*HostFunc); ok && hf != nil {
+			mode := "async"
+			if hf.IsSync() {
+				mode = "sync"
+			}
+			if hf.Description() != "" {
+				b.WriteString(fmt.Sprintf("  - %s (%s): %s\n", k, mode, hf.Description()))
+			} else {
+				b.WriteString(fmt.Sprintf("  - %s (%s)\n", k, mode))
+			}
+		} else {
+			b.WriteString(fmt.Sprintf("  - %s (%T)\n", k, val))
+		}
+	}
+	if len(keys) > limit {
+		b.WriteString(fmt.Sprintf("  ... (%d more exports)\n", len(keys)-limit))
+	}
+	out, _ := truncateUTF8(strings.TrimRight(b.String(), "\n"), maxHelpBytes)
+	return out
+}
+
+func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdoc moduleDoc) string {
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("module %q (native)", mdoc.Name))
+	if mdoc.Description != "" {
+		b.WriteString(": " + mdoc.Description)
+	}
+	b.WriteString("\n")
+	names, total, _ := r.safeOwnPropNames(vm, obj, maxHelpItems)
+	slices.Sort(names)
+	for _, k := range names {
+		info := r.safeOwnPropDesc(vm, obj, k)
+		if info.readErr != nil {
+			b.WriteString(fmt.Sprintf("  - %s: [Unreadable]\n", k))
+			continue
+		}
+		if !info.exists {
+			continue
+		}
+		if info.isAccessor {
+			b.WriteString(fmt.Sprintf("  - %s: %s\n", k, info.accessorLabel))
+			continue
+		}
+		if childObj, ok := info.value.(*goja.Object); ok {
+			if doc, hasDoc := r.lookupHostDoc(childObj); hasDoc {
+				mode := "async"
+				if doc.Sync {
+					mode = "sync"
+				}
+				if doc.Description != "" {
+					b.WriteString(fmt.Sprintf("  - %s (%s): %s\n", k, mode, doc.Description))
+				} else {
+					b.WriteString(fmt.Sprintf("  - %s (%s)\n", k, mode))
+				}
+				continue
+			}
+		}
+		b.WriteString(fmt.Sprintf("  - %s: %s\n", k, r.safeTypeSummary(vm, info.value)))
+	}
+	if total > len(names) {
+		b.WriteString(fmt.Sprintf("  ... (%d more exports)\n", total-len(names)))
+	}
+	out, _ := truncateUTF8(strings.TrimRight(b.String(), "\n"), maxHelpBytes)
+	return out
+}
+
+func (r *Runtime) writeSafeInspect(vm *goja.Runtime, b *strings.Builder, v goja.Value, depth int, visiting map[*goja.Object]struct{}) {
+	if b.Len() >= maxHelpBytes {
+		return
+	}
+	if v == nil || goja.IsUndefined(v) {
+		b.WriteString("undefined")
+		return
+	}
+	if goja.IsNull(v) {
+		b.WriteString("null")
+		return
+	}
+	if goja.IsBigInt(v) {
+		b.WriteString(safeValueString(v) + "n")
+		return
+	}
+	if sym, ok := v.(*goja.Symbol); ok {
+		b.WriteString("Symbol(" + sym.String() + ")")
+		return
+	}
+	if obj, ok := v.(*goja.Object); ok {
+		if isJSProxy(obj) {
+			b.WriteString("[Proxy]")
+			return
+		}
+		if doc, hasDoc := r.lookupHostDoc(obj); hasDoc {
+			b.WriteString(formatHostDoc(doc))
+			return
+		}
+		if _, isFn := goja.AssertFunction(obj); isFn {
+			name := r.safeFuncName(vm, obj)
+			if name != "" {
+				b.WriteString("[Function: " + name + "]")
+			} else {
+				b.WriteString("[Function (anonymous)]")
+			}
+			return
+		}
+		if et := obj.ExportType(); et != nil && et.String() == "*goja.Promise" {
+			b.WriteString("[Promise]")
+			return
+		}
+		if _, seen := visiting[obj]; seen {
+			b.WriteString("[Circular]")
+			return
+		}
+		if depth >= maxHelpDepth {
+			b.WriteString("[" + r.safeTypeSummary(vm, obj) + "]")
+			return
+		}
+
+		visiting[obj] = struct{}{}
+		defer delete(visiting, obj)
+
+		cls := obj.ClassName()
+		if cls == "Array" {
+			rawLen, ok := r.safeArrayLength(vm, obj)
+			if !ok {
+				b.WriteString("[Array]")
+				return
+			}
+			if rawLen == 0 {
+				b.WriteString("[]")
+				return
+			}
+			b.WriteString("[ ")
+			limit := int(min(rawLen, int64(maxHelpItems)))
+			for i := range limit {
+				if b.Len() >= maxHelpBytes {
+					break
+				}
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				info := r.safeOwnPropDesc(vm, obj, strconv.Itoa(i))
+				if info.readErr != nil {
+					b.WriteString("[Unreadable]")
+					continue
+				}
+				if !info.exists {
+					b.WriteString("<empty>")
+					continue
+				}
+				if info.isAccessor {
+					b.WriteString(info.accessorLabel)
+					continue
+				}
+				r.writeSafeInspect(vm, b, info.value, depth+1, visiting)
+			}
+			if rawLen > int64(limit) {
+				b.WriteString(fmt.Sprintf(", ... %d more items", rawLen-int64(limit)))
+			}
+			b.WriteString(" ]")
+			return
+		}
+
+		names, total, ok := r.safeOwnPropNames(vm, obj, maxHelpItems)
+		if !ok {
+			b.WriteString("[" + cls + "]")
+			return
+		}
+		if total == 0 {
+			if cls != "Object" {
+				b.WriteString(cls + " {}")
+			} else {
+				b.WriteString("{}")
+			}
+			return
+		}
+		if cls != "Object" {
+			b.WriteString(cls + " ")
+		}
+		b.WriteString("{ ")
+		for i, k := range names {
+			if b.Len() >= maxHelpBytes {
+				break
+			}
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString(k + ": ")
+			info := r.safeOwnPropDesc(vm, obj, k)
+			if info.readErr != nil {
+				b.WriteString("[Unreadable]")
+				continue
+			}
+			if !info.exists {
+				b.WriteString("undefined")
+				continue
+			}
+			if info.isAccessor {
+				b.WriteString(info.accessorLabel)
+				continue
+			}
+			r.writeSafeInspect(vm, b, info.value, depth+1, visiting)
+		}
+		if total > len(names) {
+			b.WriteString(fmt.Sprintf(", ... %d more keys", total-len(names)))
+		}
+		b.WriteString(" }")
+		return
+	}
+	if js, ok := v.(goja.String); ok {
+		s := previewString(js, 128)
+		if len(s) > 128 {
+			s = trimToUTF8Bytes(s, 128) + "..."
+		}
+		b.WriteString(strconv.Quote(s))
+		return
+	}
+	if goja.IsNumber(v) {
+		b.WriteString(safeValueString(v))
+		return
+	}
+	if bv, ok := v.Export().(bool); ok {
+		if bv {
+			b.WriteString("true")
+		} else {
+			b.WriteString("false")
+		}
+		return
+	}
+	b.WriteString(safeValueString(v))
+}
+
+func (r *Runtime) safeTypeSummary(vm *goja.Runtime, v goja.Value) string {
+	if v == nil || goja.IsUndefined(v) {
+		return "undefined"
+	}
+	if goja.IsNull(v) {
+		return "null"
+	}
+	if goja.IsBigInt(v) {
+		return "bigint"
+	}
+	if _, ok := v.(*goja.Symbol); ok {
+		return "symbol"
+	}
+	if obj, ok := v.(*goja.Object); ok {
+		if isJSProxy(obj) {
+			return "proxy"
+		}
+		if _, isFn := goja.AssertFunction(obj); isFn {
+			if doc, hasDoc := r.lookupHostDoc(obj); hasDoc && !doc.Builtin {
+				return "host_function"
+			}
+			return "function"
+		}
+		if et := obj.ExportType(); et != nil && et.String() == "*goja.Promise" {
+			return "promise"
+		}
+		cls := obj.ClassName()
+		switch cls {
+		case "Array":
+			if n, ok := r.safeArrayLength(vm, obj); ok {
+				return fmt.Sprintf("array(%d)", n)
+			}
+			return "array"
+		case "Object":
+			// Pass limit=1 so we read total count without copying keys into Go.
+			if _, total, ok := r.safeOwnPropNames(vm, obj, 1); ok {
+				return fmt.Sprintf("object(%d keys)", total)
+			}
+			return "object"
+		default:
+			return strings.ToLower(cls)
+		}
+	}
+	if goja.IsString(v) {
+		return "string"
+	}
+	if goja.IsNumber(v) {
+		return "number"
+	}
+	if _, ok := v.Export().(bool); ok {
+		return "boolean"
+	}
+	return "unknown"
+}
+
+// --- Actionable Misuse Hints ---
+
+func (r *Runtime) requireHint(spec string) string {
+	for _, h := range r.misuseHints {
+		if h.Member == "" && h.Module == spec && h.Message != "" {
+			return "hint: " + h.Message
+		}
+	}
+	if reason, ok := r.unavailableCaps[spec]; ok {
+		return "unavailable: " + reason
+	}
+
+	hasAvail := func(name string) bool {
+		return r.modLoader != nil && r.modLoader.hasModule(name)
+	}
+
+	switch spec {
+	case "node:fs", "fs/promises", "node:fs/promises":
+		if hasAvail("fs") {
+			return `hint: use require("fs") and call help("fs") for available methods`
+		}
+		if reason, ok := r.unavailableCaps["fs"]; ok {
+			return fmt.Sprintf(`hint: "fs" is unavailable (%s)`, reason)
+		}
+	case "child_process", "node:child_process":
+		if hasAvail("exec") {
+			return `hint: use require("exec") and call help("exec") for available methods`
+		}
+		if reason, ok := r.unavailableCaps["exec"]; ok {
+			return fmt.Sprintf(`hint: "exec" is unavailable (%s)`, reason)
+		}
+	case "http", "https", "node:http", "node:https", "node-fetch":
+		if hasAvail("net") {
+			return `hint: use require("net") and call help("net")`
+		}
+		if hasAvail("fetch") {
+			return `hint: use require("fetch") and call help("fetch")`
+		}
+	case "os", "node:os", "process", "node:process":
+		return `hint: Node.js core modules are not exposed in this sandboxed window; call help() or require.available()`
+	}
+
+	if r.modLoader != nil {
+		avail := r.modLoader.listAvailableInfos()
+		if len(avail) > 0 {
+			names := make([]string, 0, min(len(avail), 8))
+			for i := range min(len(avail), 8) {
+				names = append(names, avail[i].Name)
+			}
+			return fmt.Sprintf("available modules: %s; call help() for details", strings.Join(names, ", "))
+		}
+	}
+	return "call help() or require.available() to inspect mounted capabilities"
+}
+
+func (r *Runtime) enrichRuntimeError(ev *EvalError) {
+	if ev == nil || ev.Kind != ErrKindRuntime || ev.Message == "" || strings.Contains(ev.Message, "(hint:") {
+		return
+	}
+	if !strings.HasPrefix(ev.Message, "TypeError:") {
+		return
+	}
+	member := extractMissingMember(ev.Message)
+	if member == "" {
+		return
+	}
+
+	moduleActive := func(mod string) bool {
+		if mod == "" {
+			return true
+		}
+		return r.modLoader != nil && r.modLoader.hasModule(mod)
+	}
+
+	// 1. Host-registered custom hints take precedence (scoped to active/registered module when specified).
+	for _, h := range r.misuseHints {
+		if h.Member == member && h.Message != "" && moduleActive(h.Module) {
+			ev.Message = fmt.Sprintf("%s (hint: %s)", ev.Message, h.Message)
+			return
+		}
+	}
+
+	// 2. Built-in common Node.js member misuse hints (only when the target module is registered/available).
+	if h, ok := defaultMemberHints[member]; ok {
+		if moduleActive(h.Module) {
+			ev.Message = fmt.Sprintf("%s (hint: %s)", ev.Message, h.Message)
+		} else if reason, unavail := r.unavailableCaps[h.Module]; unavail {
+			ev.Message = fmt.Sprintf("%s (hint: %q is unavailable: %s)", ev.Message, h.Module, reason)
+		}
+	}
+}
+
+func extractMissingMember(msg string) string {
+	// Goja emits exact TypeError formats:
+	//   "TypeError: Object has no member 'readFileSync'"
+	//   "TypeError: Property 'readFileSync' of object ... is not a function"
+	//   "TypeError: fs.readFileSync is not a function"
+	const prefix1 = "TypeError: Object has no member '"
+	if strings.HasPrefix(msg, prefix1) && strings.HasSuffix(msg, "'") {
+		cand := msg[len(prefix1) : len(msg)-1]
+		if !strings.ContainsAny(cand, "' \t\n\r") && cand != "" {
+			return cand
+		}
+	}
+	const prefix2 = "TypeError: Property '"
+	if strings.HasPrefix(msg, prefix2) && strings.HasSuffix(msg, " is not a function") {
+		rest := msg[len(prefix2):]
+		if end := strings.IndexByte(rest, '\''); end > 0 {
+			return rest[:end]
+		}
+	}
+	const suffix3 = " is not a function"
+	if strings.HasPrefix(msg, "TypeError: ") && strings.HasSuffix(msg, suffix3) {
+		expr := strings.TrimSpace(msg[len("TypeError: ") : len(msg)-len(suffix3)])
+		if dot := strings.LastIndex(expr, "."); dot >= 0 && dot+1 < len(expr) {
+			cand := expr[dot+1:]
+			if !strings.ContainsAny(cand, " \t\n\r'\"") && isValidJSIdentifier(cand) {
+				return cand
+			}
+		}
+	}
+	return ""
+}

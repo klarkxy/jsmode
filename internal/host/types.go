@@ -217,8 +217,10 @@ type PersistedSession struct {
 	Key          SessionKey        `json:"key"`
 	VMGeneration int               `json:"vm_generation"`
 	TurnCount    int               `json:"turn_count"`
+	InitialCWD   string            `json:"initial_cwd,omitempty"`
 	CWD          string            `json:"cwd,omitempty"`
 	Env          map[string]string `json:"env,omitempty"`
+	UnsetEnv     []string          `json:"unset_env,omitempty"`
 	History      []TurnRecord      `json:"history,omitempty"`
 	CreatedAt    time.Time         `json:"created_at"`
 	LastActiveAt time.Time         `json:"last_active_at"`
@@ -236,6 +238,7 @@ type SessionSnapshot struct {
 	Busy         bool              `json:"busy"`
 	CWD          string            `json:"cwd,omitempty"`
 	Env          map[string]string `json:"env,omitempty"`
+	UnsetEnv     []string          `json:"unset_env,omitempty"`
 	History      []TurnRecord      `json:"history,omitempty"`
 	CreatedAt    time.Time         `json:"created_at"`
 	LastActiveAt time.Time         `json:"last_active_at"`
@@ -290,6 +293,17 @@ type SubmitOptions struct {
 	// for public TurnRecord history metadata.
 	Participant string
 
+	// LogicalTurnSeq aligns the VM's _n, filenames and receipts with
+	// persisted host history. TurnCount tracks the last public number,
+	// including gaps from MinTurnSeq. Requests rejected before allocation
+	// do not enter history. Per-generation runners leave this disabled.
+	LogicalTurnSeq bool
+
+	// OmitPreviousArchive skips the caller-owned snapshot copy when a
+	// frontend only uses the wake notice. Restore and ArchiveInfo still
+	// have access to the complete archive held by the manager.
+	OmitPreviousArchive bool
+
 	// CWD sets the initial logical working directory if a brand-new logical session is created.
 	CWD string
 
@@ -297,9 +311,17 @@ type SubmitOptions struct {
 	Env map[string]string
 }
 
+func (o SubmitOptions) previousArchive(rec *ArchiveRecord) *ArchiveRecord {
+	if o.OmitPreviousArchive {
+		return nil
+	}
+	return cloneArchiveRecord(rec)
+}
+
 // SubmitResult describes the outcome of Manager.Submit or Manager.RunEphemeral.
 // SessionID is always the stable logical Session identity across VM generations;
-// VMID and Result.SessionID identify the physical VM instance for that turn.
+// VMID identifies the VM after any scheduled reset. Result.SessionID is
+// the physical VM that ran the turn.
 type SubmitResult struct {
 	SessionID       string         `json:"session_id,omitempty"`
 	Key             SessionKey     `json:"key,omitempty"`
@@ -309,6 +331,7 @@ type SubmitResult struct {
 	Turn            int            `json:"turn,omitempty"`
 	Ephemeral       bool           `json:"ephemeral,omitempty"`
 	WokeFromArchive bool           `json:"woke_from_archive,omitempty"`
+	ResetAfterTurn  bool           `json:"reset_after_turn,omitempty"`
 	CodeExecuted    bool           `json:"code_executed"`
 	Notice          string         `json:"notice,omitempty"`
 	PreviousArchive *ArchiveRecord `json:"previous_archive,omitempty"`
@@ -436,9 +459,8 @@ func mergeArchiveRecord(base ArchiveRecord, enriched *ArchiveRecord) ArchiveReco
 	if len(base.Snapshots) > 0 {
 		combined := cloneSnapshotMap(base.Snapshots)
 		for k, v := range merged.Snapshots {
-			cp := make(json.RawMessage, len(v))
-			copy(cp, v)
-			combined[k] = cp
+			// merged already owns these bytes, including overlapping keys.
+			combined[k] = v
 		}
 		merged.Snapshots = combined
 	}
@@ -453,13 +475,6 @@ func mergeArchiveRecord(base ArchiveRecord, enriched *ArchiveRecord) ArchiveReco
 		merged.Extra = combined
 	}
 	return merged
-}
-
-func cloneHistory(in []TurnRecord) []TurnRecord {
-	if len(in) == 0 {
-		return nil
-	}
-	return append([]TurnRecord(nil), in...)
 }
 
 func trimAndCloneHistory(in []TurnRecord, maxEntries int) []TurnRecord {

@@ -41,6 +41,21 @@ func DefaultArchiveDir() (string, error) {
 	return filepath.Join(home, ".doro", "sessions"), nil
 }
 
+// ResolveWorkspaceDir pins a configured root once, before entering a VM.
+// Leave an absent root empty so that a preset can choose its own default.
+func ResolveWorkspaceDir(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
+	return filepath.Clean(dir)
+}
+
 // NamespaceForWorkspaces derives a deterministic, path-safe namespace identifier from
 // a set of workspace directories so same-name sessions (e.g. "main") in different
 // projects never collide across restarts.
@@ -52,13 +67,7 @@ func NamespaceForWorkspaces(workspaces ...string) string {
 		if s == "" {
 			continue
 		}
-		if abs, err := filepath.Abs(s); err == nil {
-			s = abs
-		}
-		if resolved, err := filepath.EvalSymlinks(s); err == nil {
-			s = resolved
-		}
-		s = filepath.ToSlash(filepath.Clean(s))
+		s = filepath.ToSlash(ResolveWorkspaceDir(s))
 		if runtime.GOOS == "windows" {
 			s = strings.ToLower(s)
 		}
@@ -255,7 +264,7 @@ type FileArchiveStore struct {
 
 	// Lock order: pruneMu must always be acquired before mu.
 	pruneMu   sync.Mutex
-	mu        sync.Mutex
+	mu        sync.RWMutex
 	lastPrune time.Time
 }
 
@@ -364,7 +373,7 @@ func (s *FileArchiveStore) Save(ctx context.Context, snap PersistedSession, vm V
 	snap.Archive = rec
 
 	if s.disabled {
-		return cloneArchiveRecord(&rec), nil
+		return &rec, nil
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -376,11 +385,12 @@ func (s *FileArchiveStore) Save(ctx context.Context, snap PersistedSession, vm V
 		ArchivedAt: rec.ArchivedAt,
 		Session:    snap,
 	}
-	payload, err := json.MarshalIndent(env, "", "  ")
-	if err != nil {
+	// Encoder keeps the trailing newline without indenting the entire
+	// history and every value snapshot on each save.
+	var payload bytes.Buffer
+	if err := json.NewEncoder(&payload).Encode(env); err != nil {
 		return nil, fmt.Errorf("host: marshal archive %q: %w", key, err)
 	}
-	payload = append(payload, '\n')
 
 	s.mu.Lock()
 	if err := ctx.Err(); err != nil {
@@ -393,7 +403,7 @@ func (s *FileArchiveStore) Save(ctx context.Context, snap PersistedSession, vm V
 		s.mu.Unlock()
 		return nil, fmt.Errorf("host: create archive dir: %w", err)
 	}
-	if err := writeFileAtomic(scopePath, filePath, payload); err != nil {
+	if err := writeFileAtomic(scopePath, filePath, payload.Bytes()); err != nil {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("host: write archive %q: %w", key, err)
 	}
@@ -426,7 +436,7 @@ func (s *FileArchiveStore) Save(ctx context.Context, snap PersistedSession, vm V
 		}
 	}
 
-	return cloneArchiveRecord(&rec), nil
+	return &rec, nil
 }
 
 // Load retrieves a persisted archive for key. Returns (nil, nil) if disabled, absent,
@@ -446,15 +456,8 @@ func (s *FileArchiveStore) Load(ctx context.Context, key SessionKey) (*Persisted
 		return nil, nil
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	scopePath, filePath := s.pathsForKey(key)
-	raw, err := os.ReadFile(filePath)
+	_, filePath := s.pathsForKey(key)
+	raw, info, err := s.readArchiveFile(ctx, filePath, nil)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -466,8 +469,7 @@ func (s *FileArchiveStore) Load(ctx context.Context, key SessionKey) (*Persisted
 	if err := json.Unmarshal(raw, &env); err != nil || env.Version != ArchiveSchemaVersion {
 		// Remove corrupt or incompatible archive files so a damaged file never permanently
 		// bricks wake-up or CloseSession for this session key.
-		_ = os.Remove(filePath)
-		removeDirIfEmpty(scopePath)
+		_, _ = s.removeIfUnchanged(filePath, info, true)
 		return nil, nil
 	}
 	if env.Session.Key.Normalize() != key {
@@ -476,28 +478,24 @@ func (s *FileArchiveStore) Load(ctx context.Context, key SessionKey) (*Persisted
 	}
 
 	if s.isExpired(env.Session.Archive.ArchivedAt, s.clock()) {
-		_ = os.Remove(filePath)
-		removeDirIfEmpty(scopePath)
+		_, _ = s.removeIfUnchanged(filePath, info, true)
 		return nil, nil
 	}
 
-	cp := env.Session
-	cp.Env = cloneStringMap(cp.Env)
-	cp.History = cloneHistory(cp.History)
-	cp.Archive = *cloneArchiveRecord(&cp.Archive)
-	if len(cp.Archive.Snapshots) > 0 {
-		compacted := make(map[string]json.RawMessage, len(cp.Archive.Snapshots))
-		for name, raw := range cp.Archive.Snapshots {
-			var buf bytes.Buffer
-			if json.Compact(&buf, raw) == nil {
-				compacted[name] = append(json.RawMessage(nil), buf.Bytes()...)
-			} else {
-				compacted[name] = raw
-			}
+	// Unmarshal allocated a fresh session, including each RawMessage. No
+	// other reader can observe these buffers, so compact them in place in
+	// the map without cloning the entire archive first.
+	for name, raw := range env.Session.Archive.Snapshots {
+		// Scalars and values without whitespace are already compact.
+		if len(raw) == 0 || (raw[0] != '{' && raw[0] != '[') || !bytes.ContainsAny(raw, " \n\r\t") {
+			continue
 		}
-		cp.Archive.Snapshots = compacted
+		var buf bytes.Buffer
+		if json.Compact(&buf, raw) == nil {
+			env.Session.Archive.Snapshots[name] = buf.Bytes()
+		}
 	}
-	return &cp, nil
+	return &env.Session, nil
 }
 
 // Delete removes any persisted archive for key. Idempotent when absent or disabled.
@@ -572,11 +570,8 @@ func (s *FileArchiveStore) List(ctx context.Context, namespace string) ([]Persis
 	}
 
 	ns := strings.TrimSpace(namespace)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	scopePath := filepath.Join(s.dir, scopeDirName(ns))
-	return s.listScopeLocked(ctx, scopePath, &ns)
+	return s.listScope(ctx, scopePath, &ns)
 }
 
 // ListAll returns all non-expired persisted archives across all namespaces,
@@ -592,10 +587,7 @@ func (s *FileArchiveStore) ListAll(ctx context.Context) ([]PersistedSession, err
 		return nil, nil
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	entries, err := os.ReadDir(s.dir)
+	entries, err := s.readScopeEntries(s.dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -612,7 +604,7 @@ func (s *FileArchiveStore) ListAll(ctx context.Context) ([]PersistedSession, err
 			continue
 		}
 		scopePath := filepath.Join(s.dir, entry.Name())
-		items, err := s.listScopeLocked(ctx, scopePath, nil)
+		items, err := s.listScope(ctx, scopePath, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -628,8 +620,8 @@ func (s *FileArchiveStore) ListAll(ctx context.Context) ([]PersistedSession, err
 	return out, nil
 }
 
-func (s *FileArchiveStore) listScopeLocked(ctx context.Context, scopePath string, wantNamespace *string) ([]PersistedSession, error) {
-	files, err := os.ReadDir(scopePath)
+func (s *FileArchiveStore) listScope(ctx context.Context, scopePath string, wantNamespace *string) ([]PersistedSession, error) {
+	files, err := s.readScopeEntries(scopePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -647,8 +639,11 @@ func (s *FileArchiveStore) listScopeLocked(ctx context.Context, scopePath string
 			continue
 		}
 		fullPath := filepath.Join(scopePath, f.Name())
-		raw, err := os.ReadFile(fullPath)
+		raw, info, err := s.readArchiveFile(ctx, fullPath, nil)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			continue
 		}
 		var env diskArchiveEnvelope
@@ -656,7 +651,7 @@ func (s *FileArchiveStore) listScopeLocked(ctx context.Context, scopePath string
 			continue
 		}
 		if s.isExpired(env.Session.Archive.ArchivedAt, now) {
-			_ = os.Remove(fullPath)
+			_, _ = s.removeIfUnchanged(fullPath, info, false)
 			continue
 		}
 		if wantNamespace != nil && env.Session.Key.Normalize().Namespace != *wantNamespace {
@@ -664,7 +659,11 @@ func (s *FileArchiveStore) listScopeLocked(ctx context.Context, scopePath string
 		}
 		out = append(out, env.Session)
 	}
-	removeDirIfEmpty(scopePath)
+	if len(out) == 0 {
+		s.mu.Lock()
+		removeDirIfEmpty(scopePath)
+		s.mu.Unlock()
+	}
 
 	slices.SortFunc(out, func(a, b PersistedSession) int {
 		return cmp.Compare(a.Key.Name, b.Key.Name)
@@ -673,7 +672,7 @@ func (s *FileArchiveStore) listScopeLocked(ctx context.Context, scopePath string
 }
 
 func (s *FileArchiveStore) pruneExpiredUnlocked(ctx context.Context, now time.Time) (int, error) {
-	entries, err := os.ReadDir(s.dir)
+	entries, err := s.readScopeEntries(s.dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return 0, nil
@@ -691,7 +690,7 @@ func (s *FileArchiveStore) pruneExpiredUnlocked(ctx context.Context, now time.Ti
 			continue
 		}
 		scopePath := filepath.Join(s.dir, entry.Name())
-		files, err := os.ReadDir(scopePath)
+		files, err := s.readScopeEntries(scopePath)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) && firstErr == nil {
 				firstErr = err
@@ -706,24 +705,16 @@ func (s *FileArchiveStore) pruneExpiredUnlocked(ctx context.Context, now time.Ti
 				continue
 			}
 			fullPath := filepath.Join(scopePath, f.Name())
-			origInfo, version, archivedAt, err := readArchiveHeader(fullPath)
+			origInfo, version, archivedAt, err := s.readArchiveHeader(fullPath)
 			if err != nil || version != ArchiveSchemaVersion {
 				continue
 			}
 			if s.isExpired(archivedAt, now) {
-				s.mu.Lock()
-				curInfo, statErr := os.Stat(fullPath)
-				if statErr == nil &&
-					os.SameFile(origInfo, curInfo) &&
-					origInfo.ModTime().Equal(curInfo.ModTime()) &&
-					origInfo.Size() == curInfo.Size() {
-					if rmErr := os.Remove(fullPath); rmErr == nil {
-						pruned++
-					} else if !errors.Is(rmErr, os.ErrNotExist) && firstErr == nil {
-						firstErr = rmErr
-					}
+				if removed, err := s.removeIfUnchanged(fullPath, origInfo, false); removed {
+					pruned++
+				} else if err != nil && firstErr == nil {
+					firstErr = err
 				}
-				s.mu.Unlock()
 			}
 		}
 		s.mu.Lock()
@@ -738,7 +729,13 @@ func (s *FileArchiveStore) pruneExpiredUnlocked(ctx context.Context, now time.Ti
 // payload or snapshots. It stops as soon as top-level version and archived_at are read,
 // and falls back to streaming session.archive.archived_at for existing v1 files that
 // predate the top-level archived_at field.
-func readArchiveHeader(path string) (os.FileInfo, int, time.Time, error) {
+func (s *FileArchiveStore) readArchiveHeader(path string) (os.FileInfo, int, time.Time, error) {
+	// On Windows a scan handle can block rename or removal. Hold a read
+	// lock for this one file, never for the whole prune pass.
+	if runtime.GOOS == "windows" {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, 0, time.Time{}, err

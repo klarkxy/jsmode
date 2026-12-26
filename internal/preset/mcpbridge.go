@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -347,7 +348,7 @@ func (b *MCPBridge) Register(reg *mode.StaticRegistry) error {
 			}
 			return out, nil
 		}),
-		"tools": mode.NewFunc("mcp.tools", func(ctx context.Context, args []any) (any, error) {
+		"tools": mode.NewFunc("mcp.tools", debuglog.Measure("mcp.tools", func(ctx context.Context, args []any) (any, error) {
 			if len(args) < 1 {
 				return nil, fmt.Errorf("%w: mcp.tools(serverName) requires serverName", mode.ErrInvalidArgument)
 			}
@@ -356,8 +357,8 @@ func (b *MCPBridge) Register(reg *mode.StaticRegistry) error {
 				return nil, fmt.Errorf("%w: mcp.tools serverName must be a non-empty string", mode.ErrInvalidArgument)
 			}
 			return b.listTools(ctx, strings.TrimSpace(serverName))
-		}),
-		"call": mode.NewFunc("mcp.call", func(ctx context.Context, args []any) (any, error) {
+		})),
+		"call": mode.NewFunc("mcp.call", debuglog.Measure("mcp.call", func(ctx context.Context, args []any) (any, error) {
 			if len(args) < 2 {
 				return nil, fmt.Errorf("%w: mcp.call(serverName, toolName, args?) requires serverName and toolName", mode.ErrInvalidArgument)
 			}
@@ -378,7 +379,7 @@ func (b *MCPBridge) Register(reg *mode.StaticRegistry) error {
 				callArgs = m
 			}
 			return b.callTool(ctx, strings.TrimSpace(serverName), strings.TrimSpace(toolName), callArgs)
-		}),
+		})),
 	}
 
 	if err := reg.RegisterNative("mcp", rootExports); err != nil {
@@ -389,10 +390,10 @@ func (b *MCPBridge) Register(reg *mode.StaticRegistry) error {
 		serverName := name
 		modExports := map[string]any{
 			"name": serverName,
-			"tools": mode.NewFunc("mcp/"+serverName+".tools", func(ctx context.Context, _ []any) (any, error) {
+			"tools": mode.NewFunc("mcp/"+serverName+".tools", debuglog.Measure("mcp.tools", func(ctx context.Context, _ []any) (any, error) {
 				return b.listTools(ctx, serverName)
-			}),
-			"call": mode.NewFunc("mcp/"+serverName+".call", func(ctx context.Context, args []any) (any, error) {
+			})),
+			"call": mode.NewFunc("mcp/"+serverName+".call", debuglog.Measure("mcp.call", func(ctx context.Context, args []any) (any, error) {
 				if len(args) < 1 {
 					return nil, fmt.Errorf("%w: mcp/%s.call(toolName, args?) requires toolName", mode.ErrInvalidArgument, serverName)
 				}
@@ -409,7 +410,7 @@ func (b *MCPBridge) Register(reg *mode.StaticRegistry) error {
 					callArgs = m
 				}
 				return b.callTool(ctx, serverName, strings.TrimSpace(toolName), callArgs)
-			}),
+			})),
 		}
 		if err := reg.RegisterNative("mcp/"+serverName, modExports); err != nil {
 			return fmt.Errorf("register mcp/%s module: %w", serverName, err)

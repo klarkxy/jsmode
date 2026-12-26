@@ -4,6 +4,18 @@ package preset
 
 import "testing"
 
+func TestWindowsAmbiguousCodePageChunk(t *testing.T) {
+	raw := []byte{0xc2, 0xb7, 0xd6, 0xd0, '\n'}
+	var live string
+	w := newRedactingStreamWriter("stdout", 1024, nil, func(_ string, s string) { live += s })
+	_, _ = w.Write(raw[:3])
+	_, _ = w.Write(raw[3:])
+	w.Flush(false)
+	if want := decodeProcessOutput(raw); live != want {
+		t.Errorf("live=%q complete=%q", live, want)
+	}
+}
+
 func TestWindowsCodePageGBKDecoding(t *testing.T) {
 	// "中文输出" encoded in CP936 / GBK:
 	// 中 = 0xD6 0xD0, 文 = 0xCE 0xC4, 输 = 0xCA 0xE4, 出 = 0xB3 0xF6

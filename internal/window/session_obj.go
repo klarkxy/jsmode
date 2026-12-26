@@ -336,6 +336,12 @@ func (w *Window) sessionShow(turnNum int64) (map[string]any, error) {
 	return out, nil
 }
 
+func newSessionSaveFunc(handler mode.HostFuncHandler) *mode.HostFunc {
+	return mode.NewHostFunc(mode.HostFuncOptions{
+		Name: "session.save", CaptureContext: preset.CaptureCWD,
+	}, handler)
+}
+
 func (w *Window) sessionSave(ctx context.Context, rawPath string) (map[string]any, error) {
 	p := strings.TrimSpace(rawPath)
 	if p == "" {
@@ -600,9 +606,7 @@ func (w *Window) buildSessionExports() map[string]any {
 	}
 	// Mount `session.save` ONLY when an explicit host-authorized SaveFileFunc is supplied.
 	if w.cfg.SaveFileFunc != nil {
-		exports["save"] = mode.NewFunc("session.save", func(ctx context.Context, args []any) (any, error) {
-			return w.sessionSaveJS(ctx, args)
-		})
+		exports["save"] = newSessionSaveFunc(w.sessionSaveJS)
 	}
 	return exports
 }

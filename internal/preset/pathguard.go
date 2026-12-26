@@ -44,16 +44,40 @@ func WithCWD(ctx context.Context, dir string) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, cwdContextKey{}, strings.TrimSpace(dir))
+	// A resolved path can legitimately end in whitespace on POSIX.
+	return context.WithValue(ctx, cwdContextKey{}, dir)
 }
 
-// CWDFromContext extracts the per-session working directory stored by WithCWD.
+// CaptureCWD freezes the live window's directory for an asynchronous
+// filesystem operation. It does no filesystem I/O on the JS event loop.
+func CaptureCWD(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	if _, ok := ctx.Value(cwdContextKey{}).(string); ok {
+		return ctx
+	}
+	if binding, ok := ctx.Value(windowStateCtxKey{}).(*windowBinding); ok {
+		// Before the first preset call an empty CWD means the configured
+		// root. Capture that choice too, hiding any later binding changes.
+		return WithCWD(ctx, binding.currentCWD())
+	}
+	if state := WindowStateFromContext(ctx); state != nil {
+		return WithCWD(ctx, state.CWD())
+	}
+	return ctx
+}
+
+// CWDFromContext returns an explicit WithCWD override or the live window cwd.
 func CWDFromContext(ctx context.Context) string {
 	if ctx == nil {
 		return ""
 	}
 	if v, ok := ctx.Value(cwdContextKey{}).(string); ok {
-		return strings.TrimSpace(v)
+		return v
+	}
+	if b, ok := ctx.Value(windowStateCtxKey{}).(*windowBinding); ok {
+		return b.currentCWD()
 	}
 	return ""
 }
@@ -82,9 +106,9 @@ type PathGuardConfig struct {
 // built-in + custom sensitive path/file guardrails across Windows and POSIX path styles.
 // PathGuard is immutable after construction and safe for concurrent use across sessions.
 type PathGuard struct {
-	roots             []string // canonical workspace roots (roots[0] is primary)
-	normRoots         []string // normalizeForMatch(r) for each root
-	confineWorkDir    bool
+	roots          []string // canonical workspace roots (roots[0] is primary)
+	normRoots      []string // normalizeForMatch(r) for each root
+	confineWorkDir bool
 
 	homeDir           string
 	homeSSH           string
@@ -288,7 +312,11 @@ func (g *PathGuard) Confined() bool {
 
 // EffectiveCWD returns the working directory for ctx, falling back to PrimaryRoot.
 func (g *PathGuard) EffectiveCWD(ctx context.Context) string {
-	if override := CWDFromContext(ctx); override != "" {
+	return g.effectiveCWD(CWDFromContext(ctx))
+}
+
+func (g *PathGuard) effectiveCWD(override string) string {
+	if override != "" {
 		if abs, err := filepath.Abs(override); err == nil {
 			if eval, err := filepath.EvalSymlinks(abs); err == nil {
 				abs = eval
@@ -323,11 +351,16 @@ func (g *PathGuard) ResolvePathCtx(ctx context.Context, rawPath string, allowRoo
 // returns any intermediate symlink/junction hop paths encountered so callers can
 // pass them into CheckOperationWithHops (preventing chained-symlink bypasses).
 func (g *PathGuard) ResolvePathWithHopsCtx(ctx context.Context, rawPath string, allowRoot bool) (absPath string, displayPath string, hops []string, err error) {
+	return g.resolvePathFrom(g.EffectiveCWD(ctx), rawPath, allowRoot)
+}
+
+// resolvePathFrom takes a cwd already resolved by this guard. All target
+// checks still run on each invocation, including intermediate link checks.
+func (g *PathGuard) resolvePathFrom(cwd, rawPath string, allowRoot bool) (absPath string, displayPath string, hops []string, err error) {
 	if strings.ContainsRune(rawPath, '\x00') {
 		return "", "", nil, fmt.Errorf("%w: path %q contains NUL byte", ErrPathGuardDenied, rawPath)
 	}
 
-	cwd := g.EffectiveCWD(ctx)
 	if strings.TrimSpace(rawPath) == "" || rawPath == "." {
 		if !allowRoot && g.isWorkspaceRoot(cwd) {
 			return "", "", nil, fmt.Errorf("%w: path %q refers to workspace root (rule: builtin:workspace-root)", ErrPathGuardDenied, rawPath)

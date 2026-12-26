@@ -84,14 +84,14 @@ type DoroParticipant struct {
 	resolveModel          func(model string) (ResolvedModelProfile, error)
 	baseCapabilities      llm.Capabilities
 
-	mu            sync.Mutex
-	model         string
-	allowedModels []string
-	allowedSet    map[string]bool
-	maxTokens     int
-	effort        llm.ReasoningEffort
-	capabilities  llm.Capabilities
-	compat        llm.CompatConfig
+	mu             sync.Mutex
+	model          string
+	allowedModels  []string
+	allowedSet     map[string]bool
+	maxTokens      int
+	effort         llm.ReasoningEffort
+	capabilities   llm.Capabilities
+	compat         llm.CompatConfig
 	maxSteps       int
 	maxToolCalls   int
 	maxDuration    time.Duration
@@ -104,9 +104,9 @@ type DoroParticipant struct {
 	modelGen        uint64
 	forgetGen       uint64
 	compactGen      uint64
-	lastSeenSeq    int64
-	totalSteps     int
-	totalToolCalls int
+	lastSeenSeq     int64
+	totalSteps      int
+	totalToolCalls  int
 }
 
 var _ Participant = (*DoroParticipant)(nil)
@@ -914,10 +914,11 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 
 	seq := r.win.record.NextSeq()
 	res, err := sess.Submit(ctx, mode.Request{
-		Actor:   r.actor,
-		Code:    req.Code,
-		Inputs:  req.Inputs,
-		Timeout: req.Timeout,
+		MinTurnSeq: seq,
+		Actor:      r.actor,
+		Code:       req.Code,
+		Inputs:     req.Inputs,
+		Timeout:    req.Timeout,
 	})
 	if res.ExitRequested {
 		r.win.recordExitRequest(res.ExitCode)

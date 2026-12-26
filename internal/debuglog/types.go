@@ -28,6 +28,7 @@ type Execution struct {
 	Code                    string
 	Inputs                  map[string]any
 	Duration                time.Duration
+	Profile                 *Profile
 	Status                  string
 	IsError                 bool
 	ErrorStatus             string
@@ -71,6 +72,7 @@ type Record struct {
 	InputsBytes             int      `json:"inputs_bytes,omitempty"`
 	InputsPreview           string   `json:"inputs_preview,omitempty"`
 	DurationMS              int64    `json:"duration_ms"`
+	Profile                 *Profile `json:"profile,omitempty"`
 	Status                  string   `json:"status"`
 	IsError                 bool     `json:"is_error,omitempty"`
 	ErrorStatus             string   `json:"error_status,omitempty"`

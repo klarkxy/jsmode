@@ -183,3 +183,32 @@ func TestServer_TimeoutOverridesSoftInterruptAndStuckRebuild(t *testing.T) {
 	_ = cs.Close()
 	<-srvErr
 }
+
+func TestMCPWindowResetAfterHardTimeout(t *testing.T) {
+	release := make(chan struct{})
+	reg := mode.NewStaticRegistry(nil)
+	err := reg.RegisterNative("probe", map[string]any{"block": mode.NewSyncFunc("probe.block", func(context.Context, []any) (any, error) { <-release; return nil, nil })})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(Config{TrustMode: true, Modules: reg, DisableArchive: true, InterruptGrace: 50 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs, _, cleanup := connectTestClient(t, srv)
+	defer cleanup()
+	defer close(release)
+	c := windowClient{srv, cs, cleanup}
+	seed := c.run(t, "reset-hard", "const beforeReset=1")
+	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: RunCodeToolName, Arguments: map[string]any{
+		"session": "reset-hard", "timeout_ms": 250, "code": `await session.reset(); require("probe").block()`,
+	}})
+	if err != nil || !res.IsError {
+		t.Fatalf("expected hard timeout: %v %v", res, err)
+	}
+	out := decodeRunCodeOutput(t, res)
+	if out.Status != "timeout" || !out.SessionRebuilt || out.SessionClosed || out.VMGeneration != seed.VMGeneration+1 || out.SessionID != seed.SessionID {
+		t.Errorf("conflicting receipt: %+v", out)
+	}
+	c.want(t, seed.SessionID, "typeof beforeReset", "undefined")
+}

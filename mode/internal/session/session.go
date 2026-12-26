@@ -164,6 +164,11 @@ type Options struct {
 	// Modules provides an optional controlled module registry exposed to require().
 	Modules modules.Registry
 
+	// WithHostContext optionally attaches session-scoped values to HostFunc
+	// contexts, including calls from background timers. It must return a
+	// derived context preserving its parent's values and cancellation.
+	WithHostContext func(context.Context) context.Context
+
 	// InputLimits bounds nesting depth and estimated byte size of structured values
 	// crossing the Go <-> JS boundary. Zero values use defaults (depth 128, 32 MiB);
 	// negative values (UnlimitedInputLimit) disable the corresponding cap.
@@ -236,6 +241,11 @@ type Request struct {
 	Inputs  map[string]any
 	Timeout time.Duration
 
+	// MinTurnSeq lets a logical session reserve its public turn number
+	// across VM generations. Zero keeps automatic numbering. A lower
+	// bound never rewinds the current VM or affects internal bootstraps.
+	MinTurnSeq int64
+
 	// Internal executes setup/bootstrap code in the live VM without allocating or
 	// incrementing TurnSeq, without binding _ / _<n> / _error, without draining
 	// BackgroundLogs, and without emitting OnTurnEvent / OnExit callbacks.
@@ -245,12 +255,15 @@ type Request struct {
 
 // Result describes the host-facing outcome of one Session.Submit call.
 type Result struct {
-	SessionID               string     `json:"session_id,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
 	// TurnSeq is the globally monotonic turn sequence number (1-based) matching turn-N.js.
 	// It is 0 only when Submit failed before sequence allocation (e.g. closed, busy,
 	// invalid input, or pre-canceled context before entering the floor).
-	TurnSeq                 int64      `json:"turn_seq,omitempty"`
-	Actor                   string     `json:"actor,omitempty"`
+	TurnSeq int64 `json:"turn_seq,omitempty"`
+	// LastTurnSeq is the highest number reserved by this submission,
+	// including nested public turns. It is host bookkeeping only.
+	LastTurnSeq int64  `json:"-"`
+	Actor       string `json:"actor,omitempty"`
 	// FloorDepth is the 0-based floor stack index at which this turn executed (0 for root
 	// turns, 1+ for nested BorrowFloor turns). Distinct from Session.FloorDepth(), which
 	// returns the current count of active frames on the stack.
@@ -348,6 +361,7 @@ func New(opts Options) (*Session, error) {
 
 	rt, err := engine.NewRuntime(engine.RuntimeOptions{
 		Modules:                 opts.Modules,
+		WithHostContext:         opts.WithHostContext,
 		InputLimits:             opts.InputLimits,
 		ModuleLimits:            opts.ModuleLimits,
 		MaxResultBytes:          opts.MaxResultBytes,
@@ -689,6 +703,7 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 
 	execRes, err := s.rt.EvalWithOptions(evalCtx, req.Code, req.Inputs, engine.EvalOptions{
 		Internal:    req.Internal,
+		MinTurnSeq:  req.MinTurnSeq,
 		HostBaseCtx: hostBaseCtx,
 		OnLogScopeStart: func(scopeID int64) {
 			s.mu.Lock()
@@ -749,11 +764,20 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 		}
 	}
 
+	// Sample after prepareFinish has unwound unawaited children and
+	// before releaseSlot can admit another submission.
+	lastSeq := func() int64 {
+		if effectiveSeq > 0 {
+			return s.rt.LastTurnSeq()
+		}
+		return 0
+	}
 	if err == nil {
 		turnSnap := prepareFinish()
 		res := Result{
 			SessionID:               s.id,
 			TurnSeq:                 effectiveSeq,
+			LastTurnSeq:             lastSeq(),
 			Actor:                   actor,
 			FloorDepth:              depth,
 			Status:                  StatusCompleted,
@@ -782,6 +806,7 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 	}
 
 	res, submitErr := s.mapSubmitError(turnCtx, actor, depth, effectiveSeq, err, bgSnap, prepareFinish)
+	res.LastTurnSeq = lastSeq()
 	emitEnd(res)
 	releaseSlot()
 	return res, submitErr

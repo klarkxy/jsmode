@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -81,10 +82,19 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 		}
 	}
 
-	val, ok, oversized := r.tryConvertJSONResult(v, maxBytes)
+	st := jsonResultState{
+		objectProto: r.objectProto, directStringType: r.importedStringType(vm), maxBytes: maxBytes,
+		visiting: make(map[*goja.Object]struct{}),
+	}
+	val, ok := st.convert(v, 0)
 	if ok {
 		if r.redact != nil {
-			val = redactValue(val, r.redact)
+			val = st.redactValue(val, r.redact)
+		}
+		if !st.needsMarshal {
+			// No escapes, floating-point formatting or redaction changes.
+			// The preflight already counted the exact serialized size.
+			return ExecResult{HasResult: true, Value: val}
 		}
 		encoded, err := json.Marshal(val)
 		if err == nil {
@@ -105,7 +115,7 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 	}
 
 	preview, trunc := r.formatPreview(vm, v, maxBytes)
-	if oversized && !trunc {
+	if st.oversized && !trunc {
 		// Structure exceeded byte budget even if preview representation happened to fit;
 		// ensure the caller always receives an explicit Truncated signal.
 		preview = forceTruncateUTF8(preview, maxBytes)
@@ -120,11 +130,13 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 }
 
 type jsonResultState struct {
-	objectProto *goja.Object
-	maxBytes    int
-	usedBytes   int
-	oversized   bool
-	visiting    map[*goja.Object]struct{}
+	objectProto      *goja.Object
+	directStringType reflect.Type
+	maxBytes         int
+	usedBytes        int
+	oversized        bool
+	needsMarshal     bool
+	visiting         map[*goja.Object]struct{}
 }
 
 func (s *jsonResultState) addBytes(n int) bool {
@@ -136,14 +148,23 @@ func (s *jsonResultState) addBytes(n int) bool {
 	return true
 }
 
-func (r *Runtime) tryConvertJSONResult(v goja.Value, maxBytes int) (any, bool, bool) {
-	st := &jsonResultState{
-		objectProto: r.objectProto,
-		maxBytes:    maxBytes,
-		visiting:    make(map[*goja.Object]struct{}),
+// addString accounts for the unescaped string and its quotes. Keep the
+// original pre-redaction byte budget. Fall back to encoding/json for the
+// final size check whenever escaping might expand the result.
+func (s *jsonResultState) addString(str string) bool {
+	if !s.addBytes(len(str) + 2) {
+		return false
 	}
-	val, ok := st.convert(v, 0)
-	return val, ok, st.oversized
+	if !s.needsMarshal {
+		for _, ch := range str {
+			if ch < ' ' || ch == '"' || ch == '\\' || ch == '<' || ch == '>' || ch == '&' ||
+				ch == '\u2028' || ch == '\u2029' || ch == utf8.RuneError {
+				s.needsMarshal = true
+				break
+			}
+		}
+	}
+	return true
 }
 
 func (s *jsonResultState) convert(v goja.Value, depth int) (any, bool) {
@@ -165,9 +186,13 @@ func (s *jsonResultState) convert(v goja.Value, depth int) (any, bool) {
 	if obj, isObj := v.(*goja.Object); isObj {
 		return s.convertObject(obj, depth)
 	}
-	if goja.IsString(v) {
-		str := v.String()
-		if !s.addBytes(len(str) + 2) {
+	if js, ok := v.(goja.String); ok {
+		str, fits := fitJSString(js, s.directStringType, s.maxBytes-s.usedBytes-2)
+		if !fits {
+			s.oversized = true
+			return nil, false
+		}
+		if !s.addString(str) {
 			return nil, false
 		}
 		return str, true
@@ -179,15 +204,16 @@ func (s *jsonResultState) convert(v goja.Value, depth int) (any, bool) {
 		exported := v.Export()
 		switch num := exported.(type) {
 		case int64:
-			if !s.addBytes(len(strconv.FormatInt(num, 10))) {
+			if !s.addBytes(integerBytes(num)) {
 				return nil, false
 			}
 			return num, true
 		case float64:
+			s.needsMarshal = true
 			if math.IsNaN(num) || math.IsInf(num, 0) {
 				return nil, false
 			}
-			if !s.addBytes(len(strconv.FormatFloat(num, 'g', -1, 64))) {
+			if !s.addBytes(floatBytes(num)) {
 				return nil, false
 			}
 			return num, true
@@ -277,13 +303,15 @@ func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool)
 		if err != nil {
 			return nil, false
 		}
-		out := make(map[string]any, len(keys))
+		// A result with many keys can exceed the byte budget after just
+		// a few properties. Avoid reserving a full map before we know.
+		out := make(map[string]any, min(len(keys), (s.maxBytes-s.usedBytes)/4))
 		for i, k := range keys {
 			sep := 1
 			if i > 0 {
 				sep++
 			}
-			if !s.addBytes(len(k) + 2 + sep) {
+			if !s.addBytes(sep) || !s.addString(k) {
 				return nil, false
 			}
 			propVal, err := safeGetPropErr(obj, k)
@@ -301,22 +329,6 @@ func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool)
 	default:
 		return nil, false
 	}
-}
-
-func isPlainResultObject(obj *goja.Object, objectProto *goja.Object) bool {
-	if obj == nil {
-		return false
-	}
-	if et := obj.ExportType(); et != nil {
-		if et.String() == "*goja.Promise" {
-			return false
-		}
-	}
-	proto := obj.Prototype()
-	if proto == nil {
-		return true
-	}
-	return objectProto != nil && proto.SameAs(objectProto)
 }
 
 // --- Bounded deterministic preview formatter ---
@@ -348,57 +360,73 @@ func (r *Runtime) formatPreview(vm *goja.Runtime, v goja.Value, maxBytes int) (s
 	return s, false
 }
 
-// redactValue recursively applies redact to string values and map keys/values
-// in converted Go egress values without touching any live JS objects in the VM.
-func redactValue(v any, redact func(string) string) any {
-	if redact == nil || v == nil {
-		return v
-	}
+// redactValue owns the detached tree produced by convert. Reuse its slices
+// and maps without touching live JS objects. Only a renamed key requires a new
+// map, since it might otherwise overwrite another entry before we visit it.
+func (s *jsonResultState) redactValue(v any, redact func(string) string) any {
 	switch x := v.(type) {
 	case string:
-		return redact(x)
+		if masked := redact(x); masked != x {
+			s.needsMarshal = true
+			return masked
+		}
 	case []any:
-		out := make([]any, len(x))
 		for i, elem := range x {
-			out[i] = redactValue(elem, redact)
+			x[i] = s.redactValue(elem, redact)
 		}
-		return out
 	case map[string]any:
-		if len(x) == 0 {
-			return map[string]any{}
+		var small [8]string
+		keys := small[:0]
+		if len(x) > len(small) {
+			keys = make([]string, 0, len(x))
 		}
-		keys := make([]string, 0, len(x))
 		for k := range x {
 			keys = append(keys, k)
 		}
-		if len(keys) > 1 {
-			slices.Sort(keys)
-		}
-		out := make(map[string]any, len(x))
-		for _, k := range keys {
+		slices.Sort(keys)
+		var renamed map[string]any
+		var suffix map[string]int
+		for i, k := range keys {
 			rk := redact(k)
-			if _, exists := out[rk]; exists {
-				for idx := 2; ; idx++ {
-					cand := fmt.Sprintf("%s [%d]", rk, idx)
-					if _, taken := out[cand]; !taken {
-						rk = cand
+			if renamed == nil && rk == k {
+				x[k] = s.redactValue(x[k], redact)
+				continue
+			}
+			if renamed == nil {
+				s.needsMarshal = true
+				renamed = make(map[string]any, len(x))
+				for _, prev := range keys[:i] {
+					renamed[prev] = x[prev]
+				}
+			}
+			if _, exists := renamed[rk]; exists {
+				if suffix == nil {
+					suffix = make(map[string]int)
+				}
+				for idx := max(2, suffix[rk]); ; idx++ {
+					candidate := fmt.Sprintf("%s [%d]", rk, idx)
+					if _, taken := renamed[candidate]; !taken {
+						suffix[rk] = idx + 1
+						rk = candidate
 						break
 					}
 				}
 			}
-			out[rk] = redactValue(x[k], redact)
+			renamed[rk] = s.redactValue(x[k], redact)
 		}
-		return out
-	default:
-		return v
+		if renamed != nil {
+			return renamed
+		}
 	}
+	return v
 }
 
-func (f *previewFormatter) slackBytes() int {
+func (f *previewFormatter) previewLimit() int {
+	slack := previewSlackBytes
 	if f.rt != nil && f.rt.redact != nil {
-		return previewRedactSlackBytes
+		slack = previewRedactSlackBytes
 	}
-	return previewSlackBytes
+	return min(f.maxBytes, math.MaxInt-slack) + slack
 }
 
 func (f *previewFormatter) writeStr(s string) bool {
@@ -411,7 +439,7 @@ func (f *previewFormatter) writeStr(s string) bool {
 		f.truncated = true
 		return false
 	}
-	remaining := (f.maxBytes + f.slackBytes()) - f.buf.Len()
+	remaining := f.previewLimit() - f.buf.Len()
 	if len(s) > remaining {
 		if remaining > 0 {
 			f.buf.WriteString(trimToUTF8Bytes(s, remaining))
@@ -456,8 +484,9 @@ func (f *previewFormatter) writeValue(v goja.Value, depth int) {
 		f.writeObject(obj, depth)
 		return
 	}
-	if goja.IsString(v) {
-		str := v.String()
+	if js, ok := v.(goja.String); ok {
+		maxUnquoted := f.previewLimit()
+		str := previewString(js, maxUnquoted)
 		if depth == 0 {
 			f.writeStr(str)
 			return
@@ -466,7 +495,6 @@ func (f *previewFormatter) writeValue(v goja.Value, depth int) {
 		// enough slack for redaction to match long secrets near the truncation boundary.
 		// Redact the raw JS string before strconv.Quote so secrets containing quotes,
 		// backslashes, or newlines are scrubbed before escaping alters their literal form.
-		maxUnquoted := f.maxBytes + f.slackBytes()
 		bounded := str
 		clipped := false
 		if len(bounded) > maxUnquoted {

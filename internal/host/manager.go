@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -81,11 +84,12 @@ func DefaultConfig() Config {
 }
 
 type archiveWork struct {
-	session          *logicalSession
-	vm               *managedVM
-	vmAlreadyClosed  bool
-	releaseHotSlot   bool // true if finishArchive owns releasing session's hot slot after vm.Close()
-	persisted        PersistedSession
+	session         *logicalSession
+	vm              *managedVM
+	vmAlreadyClosed bool
+	releaseHotSlot  bool // true if finishArchive owns releasing session's hot slot after vm.Close()
+	returnSnapshot  bool // explicit Archive caller needs the final session view
+	persisted       PersistedSession
 }
 
 // Manager is the Host (L3) coordinator managing logical Sessions and the Hot VM pool.
@@ -322,7 +326,7 @@ func (m *Manager) Acquire(ctx context.Context, key SessionKey, opts AcquireOptio
 		Session:         snap,
 		Created:         created,
 		WokeFromArchive: woke,
-		PreviousArchive: prevArchive,
+		PreviousArchive: cloneArchiveRecord(prevArchive),
 		Notice:          notice,
 	}, nil
 }
@@ -349,6 +353,10 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 	}
 	if err := ctx.Err(); err != nil {
 		return SubmitResult{}, err
+	}
+	if opts.LogicalTurnSeq && (req.MinTurnSeq < 0 || req.MinTurnSeq > min(int64(math.MaxInt), int64(mode.MaxSafeInteger))) {
+		err := &mode.Error{Status: mode.StatusInvalidInput, Message: "turn sequence out of range", Cause: mode.ErrInvalidInput}
+		return SubmitResult{Result: mode.Result{Status: err.Status, Error: err}}, err
 	}
 	if !m.beginInFlight() {
 		return SubmitResult{}, ErrHostClosed
@@ -420,25 +428,34 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 		if woke && opts.WakePolicy == WakeTwoBeat && !continuingFromTwoBeat {
 			s.twoBeatPending = true
 			s.twoBeatTurn = s.turnCount
-			s.twoBeatPrevArchive = cloneArchiveRecord(prevArchive)
+			s.twoBeatPrevArchive = prevArchive
 			s.postTurn = postTurnNone
 			s.endBusyLocked()
 			busyReleased = true
 			now := m.now()
 			s.lastActiveAt = now
 			s.lastActiveSeq = m.nextSeqLocked()
-			twoBeatSnap = s.snapshotLocked()
+			twoBeatSnap = s.identityLocked()
 			interceptTwoBeat = true
 			return
 		}
 
 		if continuingFromTwoBeat && s.twoBeatPrevArchive != nil {
-			effectivePrev = cloneArchiveRecord(s.twoBeatPrevArchive)
+			effectivePrev = s.twoBeatPrevArchive
 		}
 
 		vm = s.vm
 		vmGen = s.vmGen
 		sessionID = s.id
+		// Number from the logical session, including turns that precede
+		// a reset or cold wake. Beat one and setup scripts do not run here.
+		if opts.LogicalTurnSeq {
+			if s.turnCount == math.MaxInt {
+				preExecErr = fmt.Errorf("%w: turn sequence exceeds host history range", mode.ErrInvalidArgument)
+				return
+			}
+			req.MinTurnSeq = max(req.MinTurnSeq, int64(s.turnCount)+1)
+		}
 		startTime = m.now()
 		s.lastActiveAt = startTime
 		s.lastActiveSeq = m.nextSeqLocked()
@@ -461,7 +478,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 			WokeFromArchive: true,
 			CodeExecuted:    false,
 			Notice:          notice,
-			PreviousArchive: prevArchive,
+			PreviousArchive: opts.previousArchive(prevArchive),
 			Result: mode.Result{
 				SessionID: twoBeatSnap.VMID,
 				Status:    StatusSessionArchived,
@@ -478,17 +495,20 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 
 	// Check VM closed status outside m.mu so external VM.Closed() never runs under the lock.
 	vmDead := res.SessionClosed || vm.raw.Closed()
+	// Marshaling a large result (or a custom VM's MarshalJSON) must not
+	// hold the pool lock and block unrelated sessions.
+	summary, errMsg := summarizeModeResult(res)
 
 	var (
-		postArchive    *archiveWork
-		turnNum        int
-		finalState     SessionState
-		finalVMID      = vm.id
-		finalVMGen     = vmGen
-		participant    = strings.Clone(strings.TrimSpace(opts.Participant))
-		scheduledAct   postTurnAction
-		actOldVM       *managedVM
-		actResetSpec   VMSpec
+		postArchive  *archiveWork
+		turnNum      int
+		finalState   SessionState
+		finalVMID    = vm.id
+		finalVMGen   = vmGen
+		participant  = strings.Clone(strings.TrimSpace(opts.Participant))
+		scheduledAct postTurnAction
+		actOldVM     *managedVM
+		actResetSpec VMSpec
 	)
 
 	m.withLock(func() {
@@ -497,21 +517,33 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 		scheduledAct = s.postTurn
 		s.postTurn = postTurnNone
 
-		s.turnCount++
-		turnNum = s.turnCount
-		summary, errMsg := summarizeModeResult(res)
-		s.recordTurnLocked(TurnRecord{
-			Turn:          turnNum,
-			VMGeneration:  vmGen,
-			Participant:   participant,
-			Timestamp:     startTime,
-			Duration:      duration,
-			Code:          req.Code,
-			Status:        res.Status,
-			HasResult:     res.HasResult,
-			ResultSummary: summary,
-			ErrorMessage:  errMsg,
-		}, m.maxHistoryEntries)
+		// A caller floor or nested evaluation can skip public numbers.
+		// Do not create a logical turn if the VM rejected the request
+		// before allocating one. Per-generation runners still count calls.
+		if !opts.LogicalTurnSeq || res.TurnSeq > 0 {
+			s.turnCount++
+			if opts.LogicalTurnSeq && res.TurnSeq > int64(s.turnCount) {
+				s.turnCount = int(res.TurnSeq)
+			}
+			turnNum = s.turnCount
+			// Nested turns own public numbers but are not separate host
+			// submissions. Preserve the outer receipt and skip those numbers.
+			if opts.LogicalTurnSeq && res.LastTurnSeq > int64(s.turnCount) {
+				s.turnCount = int(min(res.LastTurnSeq, int64(math.MaxInt)))
+			}
+			s.recordTurnLocked(TurnRecord{
+				Turn:          turnNum,
+				VMGeneration:  vmGen,
+				Participant:   participant,
+				Timestamp:     startTime,
+				Duration:      duration,
+				Code:          req.Code,
+				Status:        res.Status,
+				HasResult:     res.HasResult,
+				ResultSummary: summary,
+				ErrorMessage:  errMsg,
+			}, m.maxHistoryEntries)
+		}
 
 		if m.closed || s.closing || s.state == StateClosed {
 			scheduledAct = postTurnNone
@@ -544,7 +576,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 			s.vm = nil
 			s.state = StateArchived
 			s.startOpLocked(opResetting)
-			actResetSpec = s.vmSpecLocked(s.vmGen + 1)
+			actResetSpec = m.vmSpecLocked(s)
 			s.endBusyLocked()
 			busyReleased = true
 			finalState = StateArchived
@@ -619,11 +651,12 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 		State:           finalState,
 		VMID:            finalVMID,
 		VMGeneration:    finalVMGen,
+		ResetAfterTurn:  finalVMGen != vmGen,
 		Turn:            turnNum,
 		WokeFromArchive: woke,
 		CodeExecuted:    true,
 		Notice:          notice,
-		PreviousArchive: effectivePrev,
+		PreviousArchive: opts.previousArchive(effectivePrev),
 		Result:          res,
 	}, submitErr
 }
@@ -655,6 +688,7 @@ func (m *Manager) RunEphemeral(ctx context.Context, req mode.Request, opts Ephem
 		SessionID:    newLogicalSessionID(),
 		VMGeneration: 1,
 		Ephemeral:    true,
+		InitialCWD:   cwd,
 		CWD:          cwd,
 		Env:          cloneStringMap(opts.Env),
 	}
@@ -782,6 +816,7 @@ func (m *Manager) Archive(ctx context.Context, key SessionKey, reason ArchiveRea
 			}
 			// Keep hot slot reserved until vm.Close() finishes inside finishArchive.
 			work = m.detachForArchiveLocked(s, reason, m.now(), true)
+			work.returnSnapshot = true
 		})
 
 		if retErr != nil {
@@ -829,12 +864,12 @@ func (m *Manager) Reset(ctx context.Context, key SessionKey) (SessionSnapshot, e
 
 	for {
 		var (
-			waitCh    chan struct{}
-			s         *logicalSession
-			oldVM     *managedVM
-			victim    *archiveWork
-			spec      VMSpec
-			retErr    error
+			waitCh chan struct{}
+			s      *logicalSession
+			oldVM  *managedVM
+			victim *archiveWork
+			spec   VMSpec
+			retErr error
 		)
 		m.withLock(func() {
 			if m.closed {
@@ -876,7 +911,7 @@ func (m *Manager) Reset(ctx context.Context, key SessionKey) (SessionSnapshot, e
 			}
 
 			s.startOpLocked(opResetting)
-			spec = s.vmSpecLocked(s.vmGen + 1)
+			spec = m.vmSpecLocked(s)
 		})
 
 		if retErr != nil {
@@ -969,10 +1004,9 @@ func (m *Manager) Reset(ctx context.Context, key SessionKey) (SessionSnapshot, e
 			}
 
 			now := m.now()
-			s.vm = newVM
-			s.vmGen++
-			s.state = StateHot
+			s.publishVMLocked(newVM)
 			s.lastArchive = nil
+			s.pendingPersist = nil
 			s.twoBeatPending = false
 			s.twoBeatPrevArchive = nil
 			s.lastActiveAt = now
@@ -1020,13 +1054,13 @@ func (m *Manager) CloseSession(ctx context.Context, key SessionKey) error {
 
 	for {
 		var (
-			waitCh     chan struct{}
-			tombstone  *logicalSession
-			vm         *managedVM
-			busyWait   chan struct{}
-			cancelSub  func()
-			diskOnly   bool
-			retErr     error
+			waitCh    chan struct{}
+			tombstone *logicalSession
+			vm        *managedVM
+			busyWait  chan struct{}
+			cancelSub func()
+			diskOnly  bool
+			retErr    error
 		)
 		m.withLock(func() {
 			if m.closed {
@@ -1171,6 +1205,8 @@ func (m *Manager) CloseSession(ctx context.Context, key SessionKey) error {
 
 // UpdateEnvironment updates the logical CWD and/or Env overrides on an existing
 // Hot or Archived session so changes persist across future VM generations.
+// envUnset removes an override (including an explicit process.env deletion),
+// allowing the base environment to supply the value again.
 func (m *Manager) UpdateEnvironment(key SessionKey, cwd *string, envSet map[string]string, envUnset []string) (SessionSnapshot, error) {
 	key = key.Normalize()
 	if err := key.Validate(); err != nil {
@@ -1201,12 +1237,16 @@ func (m *Manager) UpdateEnvironment(key SessionKey, cwd *string, envSet map[stri
 			if s.env == nil {
 				s.env = make(map[string]string, len(envSet))
 			}
-			for k, v := range envSet {
-				s.env[strings.Clone(k)] = strings.Clone(v)
+			for _, k := range slices.Sorted(maps.Keys(envSet)) {
+				s.clearEnvOverrideLocked(k, s.envCaseFold)
+				s.env[strings.Clone(k)] = strings.Clone(envSet[k])
 			}
 		}
 		for _, k := range envUnset {
-			delete(s.env, k)
+			s.clearEnvOverrideLocked(k, s.envCaseFold)
+		}
+		if m.store != nil && s.state == StateArchived && (cwd != nil || len(envSet)+len(envUnset) > 0) {
+			s.queuePersistLocked()
 		}
 		snap = s.snapshotLocked()
 	})
@@ -1222,8 +1262,8 @@ func (m *Manager) Get(key SessionKey) (SessionSnapshot, bool) {
 		ok   bool
 	)
 	m.withLock(func() {
-		s, exists := m.sessions[key]
-		if !exists || !s.isInitializedLocked() || s.state == StateClosed {
+		s := m.visibleSessionLocked(key)
+		if s == nil {
 			return
 		}
 		snap = s.snapshotLocked()
@@ -1490,8 +1530,8 @@ func (m *Manager) Close() error {
 	// 5. Final cleanup pass for any straggler or previously failed-close VMs,
 	// plus best-effort persistence for any Archived session whose in-flight Save was canceled by Close.
 	var (
-		stragglers      []*managedVM
-		retryPersist    []PersistedSession
+		stragglers   []*managedVM
+		retryPersist []PersistedSession
 	)
 	m.withLock(func() {
 		for _, s := range m.sessions {
@@ -1500,9 +1540,9 @@ func (m *Manager) Close() error {
 				s.vm = nil
 			}
 			m.releaseHotSlotLocked(s)
-			if m.store != nil && s.state == StateArchived && s.needsPersist && s.lastArchive != nil {
-				s.needsPersist = false
-				retryPersist = append(retryPersist, s.persistedLocked(*s.lastArchive))
+			if m.store != nil && s.state == StateArchived && s.pendingPersist != nil {
+				retryPersist = append(retryPersist, *s.pendingPersist)
+				s.pendingPersist = nil
 			}
 		}
 		for vm := range m.ephemeralVMs {
@@ -1542,7 +1582,8 @@ func (m *Manager) Close() error {
 // ensureHotSession ensures key has a live Hot VM attached and returns a linearizable
 // snapshot captured in the same critical section. If markBusy is true, s.busy is
 // atomically acquired before returning (or ErrSessionBusy is returned if another
-// foreground Submit is already running).
+// foreground Submit is already running). The previous archive is an immutable
+// internal record. Callers copy it at the public boundary, outside m.mu.
 func (m *Manager) ensureHotSession(
 	ctx context.Context,
 	key SessionKey,
@@ -1552,16 +1593,16 @@ func (m *Manager) ensureHotSession(
 ) (s *logicalSession, snap SessionSnapshot, created bool, woke bool, prevArchive *ArchiveRecord, err error) {
 	for {
 		var (
-			waitCh           chan struct{}
-			fastHit          bool
-			checkVMClosed    *managedVM
-			checkSession     *logicalSession
-			wakeExisting     *logicalSession
-			wakeSpec         VMSpec
-			wakeVictim       *archiveWork
-			wakePrev         *ArchiveRecord
-			loadPlaceholder  *logicalSession
-			retErr           error
+			waitCh          chan struct{}
+			fastHit         bool
+			checkVMClosed   *managedVM
+			checkSession    *logicalSession
+			wakeExisting    *logicalSession
+			wakeSpec        VMSpec
+			wakeVictim      *archiveWork
+			wakePrev        *ArchiveRecord
+			loadPlaceholder *logicalSession
+			retErr          error
 		)
 
 		m.withLock(func() {
@@ -1630,19 +1671,19 @@ func (m *Manager) ensureHotSession(
 					return
 				}
 
-				wakePrev = cloneArchiveRecord(existing.lastArchive)
+				wakePrev = existing.lastArchive
 				existing.startOpLocked(opCreatingVM)
 				if markBusy {
 					existing.beginBusyLocked()
 				}
-				wakeSpec = existing.vmSpecLocked(existing.vmGen + 1)
+				wakeSpec = m.vmSpecLocked(existing)
 				wakeExisting = existing
 				wakeVictim = victim
 				return
 			}
 
 			// Not in memory: insert placeholder so concurrent callers coordinate.
-			placeholder := &logicalSession{key: key}
+			placeholder := &logicalSession{key: key, envCaseFold: runtime.GOOS == "windows"}
 			placeholder.startOpLocked(opLoading)
 			if markBusy {
 				placeholder.beginBusyLocked()
@@ -1698,9 +1739,12 @@ func (m *Manager) ensureHotSession(
 						now := m.now()
 						checkSession.lastActiveAt = now
 						checkSession.lastActiveSeq = m.nextSeqLocked()
+					} else {
+						// Only Acquire consumes the snapshot. Submit uses the
+						// busy session directly, regardless of its history size.
+						snap = checkSession.snapshotLocked()
 					}
 					s = checkSession
-					snap = checkSession.snapshotLocked()
 					confirmedHit = true
 					return
 				}
@@ -1783,9 +1827,14 @@ func (m *Manager) ensureHotSession(
 				loadPlaceholder.state = StateArchived
 				loadPlaceholder.vmGen = persisted.VMGeneration
 				loadPlaceholder.turnCount = persisted.TurnCount
+				loadPlaceholder.initialCWD = persisted.InitialCWD
+				if loadPlaceholder.initialCWD == "" {
+					loadPlaceholder.initialCWD = persisted.CWD
+				}
 				loadPlaceholder.cwd = persisted.CWD
-				loadPlaceholder.env = cloneStringMap(persisted.Env)
-				loadPlaceholder.history = trimAndCloneHistory(persisted.History, m.maxHistoryEntries)
+				loadPlaceholder.env = persisted.Env
+				loadPlaceholder.unsetEnv = persisted.UnsetEnv
+				loadPlaceholder.history = persisted.History
 				loadPlaceholder.createdAt = persisted.CreatedAt
 				if loadPlaceholder.createdAt.IsZero() {
 					loadPlaceholder.createdAt = now
@@ -1794,9 +1843,9 @@ func (m *Manager) ensureHotSession(
 				if loadPlaceholder.lastActiveAt.IsZero() {
 					loadPlaceholder.lastActiveAt = now
 				}
-				rec := *cloneArchiveRecord(&persisted.Archive)
+				rec := persisted.Archive
 				loadPlaceholder.lastArchive = &rec
-				prev = cloneArchiveRecord(&rec)
+				prev = &rec
 				isWoke = true
 			} else {
 				cwd := initCWD
@@ -1805,6 +1854,7 @@ func (m *Manager) ensureHotSession(
 				}
 				loadPlaceholder.id = newLogicalSessionID()
 				loadPlaceholder.cwd = strings.Clone(cwd)
+				loadPlaceholder.initialCWD = loadPlaceholder.cwd
 				loadPlaceholder.env = cloneStringMap(initEnv)
 				loadPlaceholder.createdAt = now
 				loadPlaceholder.lastActiveAt = now
@@ -1822,7 +1872,7 @@ func (m *Manager) ensureHotSession(
 			}
 
 			loadPlaceholder.opKind = opCreatingVM
-			spec = loadPlaceholder.vmSpecLocked(loadPlaceholder.vmGen + 1)
+			spec = m.vmSpecLocked(loadPlaceholder)
 		})
 
 		if retErr != nil {
@@ -1870,6 +1920,22 @@ func (m *Manager) loadPlaceholderFromStore(ctx context.Context, key SessionKey, 
 	cancelLoad()
 	if loadErr != nil {
 		return nil, fmt.Errorf("host: load archived session %q: %w", key, loadErr)
+	}
+	if persisted != nil {
+		// FileArchiveStore decodes into a new, exclusively owned session.
+		// A custom store may retain everything it returns. Take private
+		// copies before publishing and without holding the pool lock.
+		_, owned := m.store.(*FileArchiveStore)
+		if !owned {
+			local := *persisted
+			local.Env = cloneStringMap(persisted.Env)
+			local.UnsetEnv = slices.Clone(persisted.UnsetEnv)
+			local.Archive = *cloneArchiveRecord(&persisted.Archive)
+			persisted = &local
+		}
+		if !owned || (m.maxHistoryEntries > 0 && len(persisted.History) > m.maxHistoryEntries) {
+			persisted.History = trimAndCloneHistory(persisted.History, m.maxHistoryEntries)
+		}
 	}
 	completed = true
 	return persisted, nil
@@ -1942,12 +2008,12 @@ func (m *Manager) attachFreshVM(
 		}
 
 		now := m.now()
-		s.vm = createdVM
-		s.vmGen++
-		s.state = StateHot
+		s.publishVMLocked(createdVM)
 		s.lastActiveAt = now
 		s.lastActiveSeq = m.nextSeqLocked()
-		snap = s.snapshotLocked()
+		if !s.busy || (isWoke && m.observer != nil) {
+			snap = s.snapshotLocked()
+		}
 		// Keep s.opKind active until OnWoken completes so per-session observer events stay strictly ordered.
 		if !isWoke || m.observer == nil {
 			s.finishOpLocked()
@@ -2113,14 +2179,20 @@ func (m *Manager) finishArchive(ctx context.Context, w archiveWork) (SessionSnap
 		}
 	}
 
+	var published *ArchiveRecord
 	if m.store != nil {
 		savedRec, err := m.store.Save(ctx, persisted, hookVM)
 		if err != nil {
 			saveErr = err
 		}
 		if savedRec != nil {
-			persisted.Archive = mergeArchiveRecord(persisted.Archive, savedRec)
+			merged := mergeArchiveRecord(persisted.Archive, savedRec)
+			published = &merged
 		}
+	}
+	if published == nil {
+		// A hook may keep references to its input, even if it returned nil.
+		published = cloneArchiveRecord(&persisted.Archive)
 	}
 
 	// Always close the physical VM even if ArchiveStore.Save failed, so VMs never leak.
@@ -2133,13 +2205,18 @@ func (m *Manager) finishArchive(ctx context.Context, w archiveWork) (SessionSnap
 
 	m.withLock(func() {
 		if w.session.state == StateArchived {
-			w.session.lastArchive = cloneArchiveRecord(&persisted.Archive)
-			w.session.needsPersist = (saveErr != nil)
+			w.session.lastArchive = published
+			w.session.pendingPersist = nil
+			if saveErr != nil {
+				w.session.queuePersistLocked()
+			}
 		}
 		if w.releaseHotSlot {
 			m.releaseHotSlotLocked(w.session)
 		}
-		snap = w.session.snapshotLocked()
+		if w.returnSnapshot || m.observer != nil {
+			snap = w.session.snapshotLocked()
+		}
 		// Keep opArchiving active until OnArchived completes so per-session observer events stay strictly ordered.
 		if m.observer == nil {
 			w.session.finishOpLocked()
@@ -2315,10 +2392,9 @@ func (m *Manager) completeScheduledReset(ctx context.Context, key SessionKey, s 
 		}
 
 		now := m.now()
-		s.vm = newVM
-		s.vmGen++
-		s.state = StateHot
+		s.publishVMLocked(newVM)
 		s.lastArchive = nil
+		s.pendingPersist = nil
 		s.twoBeatPending = false
 		s.twoBeatPrevArchive = nil
 		s.lastActiveAt = now
@@ -2365,7 +2441,9 @@ func (m *Manager) restoreSessionArchive(ctx context.Context, key SessionKey, nam
 			retErr = ErrSessionNotFound
 			return
 		}
-		archiveRec = cloneArchiveRecord(s.lastArchive)
+		// Published records are immutable. buildRestorePlan makes private
+		// copies of just the selected values before calling an external VM.
+		archiveRec = s.lastArchive
 		vm = s.vm
 	})
 	if retErr != nil {

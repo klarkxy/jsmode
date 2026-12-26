@@ -273,7 +273,7 @@ func (b *HostBridge) dynamicWindowModuleExports() map[string]any {
 		}),
 	}
 	if w, err := b.activeWindow(); err == nil && w.cfg.SaveFileFunc != nil {
-		sessionExports["save"] = mode.NewFunc("session.save", func(ctx context.Context, args []any) (any, error) {
+		sessionExports["save"] = newSessionSaveFunc(func(ctx context.Context, args []any) (any, error) {
 			cur, err := b.activeWindow()
 			if err != nil {
 				return nil, err
@@ -399,6 +399,10 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 			if err != nil {
 				return nil, err
 			}
+		}
+
+		if opts.Modules != nil {
+			spec.BindWindow(&opts)
 		}
 
 		// Isolate: ephemeral runs and unrelated session keys must NEVER overwrite

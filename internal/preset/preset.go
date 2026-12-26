@@ -118,6 +118,8 @@ type ApplyOptions struct {
 	Argv []string
 
 	// Stdin optionally provides the readable stream backing process.stdin.text().
+	// Bindings of this registry share one cached read. Supply separate
+	// WindowStates when different sessions should read different streams.
 	Stdin io.Reader
 
 	// OnExit is optionally invoked by process.exit(code) before unwinding execution.

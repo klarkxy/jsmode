@@ -18,6 +18,8 @@
 
 内部 Worker 入口不列入用户命令。
 
+查看帮助可用 `doro --help`。`doro -p --help` 和 `doro --prompt -h` 也只显示本地帮助，不会调用模型。若提示词本身就是 `--help` 或 `-h`，请使用 `doro -p=--help`、`doro --prompt=-h` 或通过 `doro -p -` 从标准输入传入。
+
 ## 只给模型一个工具
 
 所有接入模型的入口（`doro` TUI、`-p`、`doro acp`、`doro mcp`）都只向模型暴露一个执行代码的工具 `run_code`。其中内置 Agent 入口（TUI、`-p`、ACP）的 `run_code` 只暴露 `code` 与 `inputs`，由前端/宿主为当前会话隐式绑定持久 `session_id`；`doro mcp` 的 `run_code` 额外暴露 `session`（与可选 `timeout_ms`）以供外部多会话调度。读写文件、执行命令（`$` / `exec`）、下游 MCP 工具以及窗口控制（`session.*`）都作为窗口里的模块或对象提供，Agent 循环本身不内置额外工具。一行表达式也是一个程序：`fs.read("go.mod")` 和几十行的批处理走同一个入口。
@@ -55,6 +57,23 @@
 | `user.ask()` | 嵌套位置出现提示符（注释返字符串，表达式返回值） | 无人值守抛可捕获异常 | 无人值守抛可捕获异常（`--json` 先发 `type="ask_prompt"` 的 `WindowEvent` JSON 行——含 `timestamp`、`actor`、`floor_depth`、`ask_prompt`——再报错） | 不适用（调用方为外部 Agent） | 映射为 ACP 客户端提问（见 [#54](https://github.com/klarkxy/doro/issues/54)） |
 
 `doro mcp` 与其他入口共用 Host 热 VM 池（默认 `MaxHotVMs = 64`、`IdleTTL = 30m`，均可配置及设 `0` 关闭），不限制逻辑 Session 总数，并支持 Host 分配全局唯一会话 ID，避免多 subagent 并发撞名。
+
+### MCP 窗口与诊断
+
+`doro mcp --preset readonly --workdir . --confine-workdir` 适合只读检查。用 `const { fs, cd, pwd } = require("readonly")` 获取文件和目录操作，用 `help(fs.grep)` 查看搜索参数。需要写文件或运行命令时可选 `--preset coding`。工作区路径约束只覆盖受控的文件操作，不为外部命令提供操作系统沙箱。
+
+同名窗口的 `cd()` 和显式环境变更会跨轮保留。重置或归档唤醒后，逻辑轮次延续，旧的 `_n` 随 VM 释放。返回 `session_archived` 时该轮代码尚未执行，可先查看 `await session.archive()` 再决定恢复哪些绑定。归档包含历史、目录和过滤后的变量变更，请将其放在私有目录。
+
+使用 `-tags debug` 构建并将 `DORO_DEBUG_LOG` 指向私有 JSONL 文件或目录，可在 MCP 执行记录中查看 `profile`。常规构建不启用这项记录。
+
+| 字段 | 含义 |
+| --- | --- |
+| `duration_ms` | 本次调用的总耗时，单位毫秒 |
+| `profile.lookup_us` | 命名会话查找时间，单位微秒，零值可省略 |
+| `profile.active_us` | 已计时的宿主操作占用的时间，重叠区间只计一次，单位微秒 |
+| `profile.operations` | 按操作名汇总调用数 `calls`、错误数 `errors`、记录时仍在执行的数量 `pending`，以及已完成调用的累计和最长耗时 `total_us`、`max_us` |
+
+并发时各操作累计耗时之和可能超过总耗时。未计入 `active_us` 的时间还可能包括排队、VM 初始化和数据转换，不能直接视为 JS 运行时间。计时字段不记录路径和参数，但调试日志的其他字段可能包含代码、输入、结果预览和错误信息。分享前务必脱敏。
 
 ## 事件流与 Headless CLI 契约
 
