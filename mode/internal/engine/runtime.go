@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -212,6 +213,9 @@ type Runtime struct {
 	listHistoryFn    goja.Callable
 	safeGetOwnDescFn goja.Callable
 	safeOwnNamesFn   goja.Callable
+	wrapReload       goja.Callable
+	getRequireDoc    goja.Callable
+	setRequireDoc    goja.Callable
 	objectCtor       *goja.Object
 	objectProto      *goja.Object
 	hostStringType   reflect.Type
@@ -274,9 +278,11 @@ var (
 	slotBootstrapErr  error
 )
 
+const bootstrapFilename = "<doro-bootstrap>"
+
 func compiledSlotBootstrap() (*goja.Program, error) {
 	slotBootstrapOnce.Do(func() {
-		slotBootstrapProg, slotBootstrapErr = goja.Compile("<doro-bootstrap>", slotBootstrapJS, false)
+		slotBootstrapProg, slotBootstrapErr = goja.Compile(bootstrapFilename, slotBootstrapJS, false)
 	})
 	return slotBootstrapProg, slotBootstrapErr
 }
@@ -291,6 +297,8 @@ const slotBootstrapJS = `(function(takePendingErr) {
   const hasOwn = uncurryThis(Object.prototype.hasOwnProperty);
   const propIsEnum = uncurryThis(Object.prototype.propertyIsEnumerable);
   const createObj = Object.create;
+  // Keep local require help as long as its function is reachable, even across reloads.
+  const requireDocs = new WeakMap();
 
   let underscoreVal = undefined;
   let underscoreUserOwned = false;
@@ -557,7 +565,13 @@ const slotBootstrapJS = `(function(takePendingErr) {
     recordError: recordError,
     listHistory: listHistory,
     safeGetOwnDesc: safeGetOwnDesc,
-    safeOwnNames: safeOwnNames
+    safeOwnNames: safeOwnNames,
+    getRequireDoc: requireDocs.get.bind(requireDocs),
+    setRequireDoc: requireDocs.set.bind(requireDocs),
+    // A native callback passed directly to Promise.then has no JS caller.
+    // Keep a JS frame until the loader commits or rolls back, so Goja cannot
+    // drain microtasks when an inner CommonJS wrapper returns or throws.
+    wrapReload: native => ({ reload(name) { return native(name); } }).reload
   };
 })`
 
@@ -742,9 +756,6 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			}
 		}
 
-		r.modLoader = newModuleLoader(r, opts.Modules, opts.ModuleLimits, precomputedAvailable)
-		_ = vm.Set("require", r.modLoader.makeRequireFunc(vm, nil))
-
 		bootProg, err := compiledSlotBootstrap()
 		if err != nil {
 			initErr <- err
@@ -816,6 +827,15 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 				r.safeOwnNamesFn = fn
 			}
 		}
+		r.wrapReload, _ = goja.AssertFunction(obj.Get("wrapReload"))
+		r.getRequireDoc, _ = goja.AssertFunction(obj.Get("getRequireDoc"))
+		r.setRequireDoc, _ = goja.AssertFunction(obj.Get("setRequireDoc"))
+		if r.wrapReload == nil || r.getRequireDoc == nil || r.setRequireDoc == nil {
+			initErr <- errors.New("missing require bootstrap helpers")
+			return
+		}
+		r.modLoader = newModuleLoader(r, opts.Modules, opts.ModuleLimits, precomputedAvailable)
+		_ = vm.Set("require", r.modLoader.makeRequireFunc(vm, nil))
 		r.installBuiltins(vm)
 		initErr <- nil
 	})
@@ -1575,6 +1595,18 @@ func (r *Runtime) recordSyntheticError(err error) {
 	})
 }
 
+// Keep internal JS helpers such as the reload wrapper out of user locations
+// for both synchronous exceptions and rejected promises.
+func (e *EvalError) setStack(frames []StackFrame) {
+	e.Stack = slices.DeleteFunc(frames, func(f StackFrame) bool { return f.Filename == bootstrapFilename })
+	for _, f := range e.Stack {
+		if f.Line > 0 {
+			e.Filename, e.Line, e.Column = f.Filename, f.Line, f.Column
+			break
+		}
+	}
+}
+
 func (r *Runtime) mapRuntimeError(defaultFile string, err error) *EvalError {
 	var intErr *goja.InterruptedError
 	if errors.As(err, &intErr) {
@@ -1592,7 +1624,6 @@ func (r *Runtime) mapRuntimeError(defaultFile string, err error) *EvalError {
 
 	var stackErr *goja.StackOverflowError
 	if errors.As(err, &stackErr) {
-		frames := r.mapStackFrames(stackErr.Stack())
 		msg := safeValueString(stackErr.Value())
 		if msg == "" || msg == "undefined" || msg == "[object Object]" {
 			msg = "RangeError: Maximum call stack size exceeded"
@@ -1603,17 +1634,9 @@ func (r *Runtime) mapRuntimeError(defaultFile string, err error) *EvalError {
 			Kind:     ErrKindRuntime,
 			Message:  msg,
 			Filename: defaultFile,
-			Stack:    frames,
 			Cause:    stackErr,
 		}
-		for _, f := range frames {
-			if f.Line > 0 {
-				ev.Filename = f.Filename
-				ev.Line = f.Line
-				ev.Column = f.Column
-				break
-			}
-		}
+		ev.setStack(r.mapStackFrames(stackErr.Stack()))
 		return ev
 	}
 
@@ -1635,22 +1658,13 @@ func (r *Runtime) mapRuntimeError(defaultFile string, err error) *EvalError {
 }
 
 func (r *Runtime) exceptionToEvalError(defaultFile string, ex *goja.Exception) *EvalError {
-	frames := r.mapStackFrames(ex.Stack())
 	ev := &EvalError{
 		Kind:     ErrKindRuntime,
 		Message:  safeValueString(ex.Value()),
 		Filename: defaultFile,
-		Stack:    frames,
 		Cause:    ex,
 	}
-	for _, f := range frames {
-		if f.Line > 0 {
-			ev.Filename = f.Filename
-			ev.Line = f.Line
-			ev.Column = f.Column
-			break
-		}
-	}
+	ev.setStack(r.mapStackFrames(ex.Stack()))
 	return ev
 }
 
@@ -1680,16 +1694,7 @@ func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *Eval
 			}
 		}
 		if stackVal, ok := safeGetProp(obj, "stack"); ok && stackVal != nil && !goja.IsUndefined(stackVal) && !goja.IsNull(stackVal) {
-			frames := r.parseJSStackString(safeValueString(stackVal))
-			ev.Stack = frames
-			for _, f := range frames {
-				if f.Line > 0 {
-					ev.Filename = f.Filename
-					ev.Line = f.Line
-					ev.Column = f.Column
-					break
-				}
-			}
+			ev.setStack(r.parseJSStackString(safeValueString(stackVal)))
 		}
 	}
 	r.enrichRuntimeError(ev)
