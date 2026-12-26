@@ -286,6 +286,34 @@ func TestDoctorCapabilitiesUseAllWorkspaces(t *testing.T) {
 	}
 }
 
+func TestDoctorAndMCPAgreeOnProtectedModules(t *testing.T) {
+	app, _, _ := doctorFixture(t)
+	flags := DefaultCommonFlagsForMode(ModeMCP)
+	flags.WorkDir = app.WorkDir
+	flags.ModulesDir = filepath.Join(app.WorkDir, "mods")
+	if err := os.Mkdir(flags.ModulesDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(flags.ModulesDir, "inventory.js"), []byte("throw Error('do not execute')"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, protected := range []bool{false, true} {
+		if protected {
+			flags.Guardrails.ProtectedPaths = []string{"inventory.js"}
+		}
+		build, err := app.buildModules(t.Context(), flags)
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := build.Registry.ListSourcePackages()
+		_ = build.Close()
+		c, problem := app.readDoctorCapabilities(flags)
+		if problem != "" || c.local != len(names) || (c.local == 0) != protected {
+			t.Fatalf("protected=%v, runtime=%v doctor=%+v problem=%q", protected, names, c, problem)
+		}
+	}
+}
+
 func TestDoctorSharedSummary(t *testing.T) {
 	app, _, _ := doctorFixture(t)
 	exe, err := os.Executable()
