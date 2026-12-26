@@ -104,6 +104,7 @@ type ExecResult struct {
 	SourceWarnings        []SourceWarning
 	SourceWarningsDropped int
 	TurnSeq               int64
+	ResultRef             string // successfully recorded live history binding, if any
 	HasResult             bool
 	Value                 any
 	Preview               bool
@@ -283,6 +284,7 @@ func compiledSlotBootstrap() (*goja.Program, error) {
 
 const slotBootstrapJS = `(function(takePendingErr) {
   const slots = Object.create(null);
+  const windowGlobal = globalThis;
   const defineProp = Object.defineProperty;
   const getOwnDesc = Object.getOwnPropertyDescriptor;
   const getOwnNames = Object.getOwnPropertyNames;
@@ -424,10 +426,14 @@ const slotBootstrapJS = `(function(takePendingErr) {
     def(name, value, !!isConst);
   }
   function recordResult(seq, val) {
+    // Return only a binding we actually installed. The script may own _
+    // or have protected a future _n from redefinition.
+    let ref = "";
     if (seq > 0) {
       const key = "_" + seq;
       try {
-        defineProp(globalThis, key, makeDataDesc(val, true, true, true));
+        defineProp(windowGlobal, key, makeDataDesc(val, true, true, true));
+        ref = key;
         historyRing[historyEnd] = key;
         historyEnd++;
         if (historyEnd - historyStart > 64) {
@@ -438,12 +444,13 @@ const slotBootstrapJS = `(function(takePendingErr) {
     }
     if (!underscoreUserOwned) {
       try {
-        const desc = getOwnDesc(globalThis, "_");
+        const desc = getOwnDesc(windowGlobal, "_");
         if (!desc) {
           underscoreUserOwned = true;
         } else if (hasOwn(desc, "get")) {
           if (desc.get === underscoreGet) {
             underscoreVal = val;
+            if (!ref) ref = "_";
           } else {
             underscoreUserOwned = true;
           }
@@ -456,6 +463,7 @@ const slotBootstrapJS = `(function(takePendingErr) {
         }
       } catch (_) {}
     }
+    return ref;
   }
   function recordError(errVal) {
     try {
@@ -477,8 +485,11 @@ const slotBootstrapJS = `(function(takePendingErr) {
     const out = createObj(null);
     let n = 0;
     for (let i = historyStart; i < historyEnd; i++) {
-      out[n] = historyRing[i];
-      n++;
+      const key = historyRing[i];
+      if (hasOwn(windowGlobal, key)) {
+        out[n] = key;
+        n++;
+      }
     }
     out.len = n;
     return out;
@@ -1226,7 +1237,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			intMu.Unlock()
 			// Record live untruncated JS value in _ and _<seq> only after committing completion.
 			if !opts.Internal && v != nil && (r.noResSym == nil || !v.SameAs(r.noResSym)) {
-				r.recordTurnResultOnLoop(vm, seq, v)
+				res.ResultRef = r.recordTurnResultOnLoop(vm, seq, v)
 			}
 			sendOutcome(outcome{res: res})
 		}
@@ -1516,11 +1527,14 @@ func (r *Runtime) clearInterruptSync(maxWait time.Duration) bool {
 	return false
 }
 
-func (r *Runtime) recordTurnResultOnLoop(vm *goja.Runtime, seq int64, v goja.Value) {
-	if r.recordResultFn == nil {
-		return
+func (r *Runtime) recordTurnResultOnLoop(vm *goja.Runtime, seq int64, v goja.Value) string {
+	if r.recordResultFn != nil {
+		ref, err := safeCallCallable(r.recordResultFn, goja.Undefined(), vm.ToValue(seq), v)
+		if err == nil && ref != nil && goja.IsString(ref) {
+			return ref.String()
+		}
 	}
-	_, _ = safeCallCallable(r.recordResultFn, goja.Undefined(), vm.ToValue(seq), v)
+	return ""
 }
 
 func (r *Runtime) recordTurnErrorOnLoop(vm *goja.Runtime, errVal goja.Value) {
