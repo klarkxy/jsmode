@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/dop251/goja"
 	"github.com/klarkxy/doro/mode/internal/modules"
@@ -549,25 +550,23 @@ func (r *Runtime) enrichRuntimeError(ev *EvalError) {
 
 // A diagnostic name alone need not identify a public export. Only link to a
 // catalog entry when it is the same callable, including calls via a facade.
-func (r *Runtime) argumentHint(fn *HostFunc, name string) string {
-	const fallback = " (hint: pass the called function to help() to inspect its arguments)"
+func (r *Runtime) argumentHint(fn *HostFunc, name string, native bool) string {
 	module, member, ok := strings.Cut(name, ".")
-	if !ok || name != fn.Name() || len(name) > 64 || r.modLoader.visibleFunction(module, member) != fn {
-		return fallback
+	visible, listed := false, false
+	if ok && name == fn.Name() && len(name) <= 64 && utf8.ValidString(name) &&
+		modules.ValidCatalogName(module) && !strings.Contains(module, ":") {
+		visible, listed = r.modLoader.argumentTarget(module, member, fn)
 	}
-	id := "function:" + module + ":" + member
-	quoted := jsStringLiteral(id)
-	if len(quoted) > 192 || (r.redact != nil && r.redact(quoted) != quoted) {
-		return fallback
-	}
-	// A callable export can be missing from a partial catalog. Use the same
-	// bounded view as help(id), including the budget spent by other modules.
-	for _, c := range r.modLoader.capabilities() {
-		if c.ID == id {
+	if listed {
+		quoted := jsStringLiteral("function:" + module + ":" + member)
+		if len(quoted) <= 192 && (r.redact == nil || r.redact(quoted) == quoted) {
 			return " (hint: check arguments with help(" + quoted + "))"
 		}
 	}
-	return fallback
+	if (!native || visible) && (fn.description != "" || fn.detail != "") {
+		return " (hint: pass the called function to help() to inspect its arguments)"
+	}
+	return " (hint: use help() to inspect available operations)"
 }
 
 // A window can expose session controls as globals without advertising a

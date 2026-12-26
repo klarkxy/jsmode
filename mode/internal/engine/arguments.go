@@ -73,24 +73,36 @@ func BoundArgumentDiagnostic(original, redacted string) string {
 	if len(redacted) <= maxArgumentBytes {
 		return redacted
 	}
-	for _, marker := range []string{" (hint: ", " help("} {
-		if i := strings.LastIndex(redacted, marker); i >= 0 && len(redacted)-i <= maxHintBytes {
-			return trimToUTF8Bytes(redacted[:i], maxArgumentBytes-len(redacted[i:])-len("…")) + "…" + redacted[i:]
+	const label = " (hint: "
+	body, hint := redacted, ""
+	if i := strings.LastIndex(redacted, label); i >= 0 {
+		body, hint = redacted[:i], redacted[i:]
+	}
+	if hint == "" || len(hint) > maxHintBytes {
+		// A replacement can consume the whole hint budget before the call.
+		hint = ""
+		if i := strings.LastIndex(redacted, " help("); i >= 0 {
+			call := redacted[i+1:]
+			if strings.HasPrefix(call, "help()") {
+				hint = " (help())"
+			} else if len(call) <= maxHintBytes {
+				hint = " (" + call
+			}
 		}
 	}
-	return strings.Clone(trimToUTF8Bytes(redacted, maxArgumentBytes))
+	return trimToUTF8Bytes(body, maxArgumentBytes-len(hint)-len("…")) + "…" + hint
 }
 
 // Reserve space for Goja's longer error prefix and the complete help call.
 // Redact unquoted fields first so escaping or clipping cannot split a secret.
-func (r *Runtime) argumentDiagnostic(fn *HostFunc, name, action string, err error) string {
+func (r *Runtime) argumentDiagnostic(fn *HostFunc, name, action string, err error, native bool) string {
 	const budget = maxArgumentBytes - len("TypeError: ")
 	body := argumentMessage(err)
 	if r.redact != nil {
 		name = r.redact(name)
 		body = r.redact(body)
 	}
-	hint := r.argumentHint(fn, name)
+	hint := r.argumentHint(fn, name, native)
 	name, _ = truncateUTF8(strings.ToValidUTF8(name, "\uFFFD"), 96)
 	quoted := strconv.Quote(name)
 	// Escape sequences can expand even a short name beyond its share.

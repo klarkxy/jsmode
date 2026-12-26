@@ -27,13 +27,39 @@ func jsStringLiteral(s string) string {
 	return string(raw)
 }
 
+const maxCatalogItems = 8192
+
+// Count every preceding export as a possible entry. Never call Discover on
+// an error path. An unknown or excessive cost rules out a link, not help(fn).
+func (m *moduleLoader) argumentTarget(module, member string, fn *HostFunc) (visible, listed bool) {
+	remaining := maxCatalogItems - len(defaultWindowBuiltins)
+	for _, info := range m.listAvailableInfos() {
+		remaining-- // module or package
+		if info.Kind != "native" || (remaining <= 0 && info.Name != module) {
+			continue
+		}
+		mod, ok := modules.ReadOnlyNative(m.reg, info.Name)
+		if !ok || mod == nil {
+			continue
+		}
+		remaining -= len(mod.Exports)
+		if info.Name == module {
+			visible = hostFunction(mod.Exports[member]) == fn
+			return visible, visible && remaining >= 0
+		}
+		if mod.Discover != nil {
+			remaining = 0
+		}
+	}
+	return false, false
+}
+
 func catalog(reg modules.Registry, visible []modules.ModuleInfo, scope *evalScope) []modules.Capability {
 	var out []modules.Capability
 	// A host may expose many adapters. Bound synchronous VM work and signal
 	// incomplete coverage explicitly rather than silently cutting the catalog.
-	const maxItems = 8192
 	partial := false
-	stop := func() bool { return len(out) >= maxItems || scope != nil && scope.aborted.Load() }
+	stop := func() bool { return len(out) >= maxCatalogItems || scope != nil && scope.aborted.Load() }
 	add := func(module string, op modules.Operation) {
 		if (op.Name == "" && op.Source != "function") || op.Source == "" || strings.Contains(op.Source, ":") {
 			return
@@ -86,7 +112,7 @@ func catalog(reg modules.Registry, visible []modules.ModuleInfo, scope *evalScop
 			continue
 		}
 		add(name, modules.Operation{Source: "module", Name: name, Summary: info.Description})
-		if len(mod.Exports) > maxItems || stop() {
+		if len(mod.Exports) > maxCatalogItems || stop() {
 			partial = true
 			continue
 		}
@@ -124,7 +150,7 @@ func catalog(reg modules.Registry, visible []modules.ModuleInfo, scope *evalScop
 			ops := mod.Discover()
 			// Reject an oversize provider atomically: an unstable enumeration
 			// order must not change which operations survive a page boundary.
-			if len(ops) > maxItems-len(out) {
+			if len(ops) > maxCatalogItems-len(out) {
 				partial = true
 				continue
 			}

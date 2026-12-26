@@ -52,7 +52,7 @@ func TestArgumentDiagnosticBudget(t *testing.T) {
 			msg := res.Error.Message
 			if len(msg) > 512 || !utf8.ValidString(msg) || strings.Contains(msg, "private") ||
 				!strings.Contains(msg, "op-***") || !strings.Contains(msg, "bad %s ***读") ||
-				!strings.HasSuffix(msg, "help() to inspect its arguments)") {
+				!strings.HasSuffix(msg, "help() to inspect available operations)") {
 				t.Errorf("unsafe or incomplete diagnostic (%d bytes): %q", len(msg), msg)
 			}
 			// Egress redaction cannot repair a secret already split inside the VM.
@@ -85,23 +85,28 @@ func TestSyncArgumentException(t *testing.T) {
 
 func TestArgumentBudgetAfterRedaction(t *testing.T) {
 	redact := strings.NewReplacer("private", "MASK", "MASK", strings.Repeat("界", 200),
-		"check arguments", strings.Repeat("查", 200)).Replace
+		"check arguments", strings.Repeat("查", 200), "available operations", strings.Repeat("项", 200)).Replace
 	reg := mode.NewStaticRegistry(nil)
-	fn := mode.NewHostFunc(mode.HostFuncOptions{Name: "tools.run", MinArgs: 1, Detail: "takes a count"},
-		func(context.Context, []any) (any, error) {
-			return nil, fmt.Errorf("%w: private", mode.ErrInvalidArgument)
-		})
+	fail := func(context.Context, []any) (any, error) {
+		return nil, fmt.Errorf("%w: private", mode.ErrInvalidArgument)
+	}
+	fn := mode.NewHostFunc(mode.HostFuncOptions{Name: "tools.run", MinArgs: 1, Detail: "takes a count"}, fail)
 	if err := reg.RegisterNative("tools", map[string]any{"run": fn}); err != nil {
 		t.Fatal(err)
 	}
-	for _, code := range []string{`await require("tools").run()`, `await require("tools").run(1)`} {
-		res, err := mode.Run(t.Context(), mode.Options{Modules: reg, Redact: redact}, mode.Request{Code: code})
+	for code, suffix := range map[string]string{
+		`await require("tools").run()`:  ` (help("function:tools:run"))`,
+		`await require("tools").run(1)`: ` (help("function:tools:run"))`,
+		`await inputs.fn(1)`:            " (help())",
+	} {
+		req := mode.Request{Code: code, Inputs: map[string]any{"fn": mode.NewFunc("op", fail)}}
+		res, err := mode.Run(t.Context(), mode.Options{Modules: reg, Redact: redact}, req)
 		if !errors.Is(err, mode.ErrRuntime) || res.Error == nil {
 			t.Fatal(err)
 		}
 		msg := res.Error.Message
 		if len(msg) > 512 || !utf8.ValidString(msg) || strings.Contains(msg, "private") ||
-			!strings.HasSuffix(msg, `help("function:tools:run"))`) {
+			!strings.HasSuffix(msg, suffix) {
 			t.Errorf("unsafe or incomplete diagnostic (%d bytes): %.100q", len(msg), msg)
 		}
 	}
@@ -112,12 +117,21 @@ func TestArgumentHintRequiresCatalogEntry(t *testing.T) {
 		Name: "tools.run", MinArgs: 1, Detail: "takes a count",
 	}, func(context.Context, []any) (any, error) { return nil, nil })
 	// The module can still load when its exports don't fit in the catalog.
-	for _, tc := range []string{"oversized module", "full catalog", "different function"} {
+	for _, tc := range []string{"oversized module", "full catalog", "different function", "earlier discovery"} {
 		t.Run(tc, func(t *testing.T) {
 			reg := mode.NewStaticRegistry(nil)
 			exports := map[string]any{"run": fn}
 			code := `await require("tools").run()`
-			if tc == "different function" {
+			discoveries := 0
+			if tc == "earlier discovery" {
+				if err := reg.RegisterModule(mode.NativeModule{Name: "earlier", Discover: func() []mode.Operation {
+					discoveries++
+					return nil
+				}}); err != nil {
+					t.Fatal(err)
+				}
+				code = `for (let i=0; i<10; i++) { try { await require("tools").run() } catch {} }` + code
+			} else if tc == "different function" {
 				exports["run"] = mode.NewFunc("tools.run", func(context.Context, []any) (any, error) { return nil, nil })
 				code = "await inputs.fn()"
 			} else {
@@ -141,6 +155,9 @@ func TestArgumentHintRequiresCatalogEntry(t *testing.T) {
 				strings.Contains(res.Error.Message, "function:tools:run") ||
 				!strings.Contains(res.Error.Message, "pass the called function to help()") {
 				t.Fatalf("expected function fallback: %v", err)
+			}
+			if discoveries != 0 {
+				t.Fatalf("argument errors ran discovery %d times", discoveries)
 			}
 			if tc != "different function" && catalogEval(t, s, `help(require("tools").run).includes("takes a count")`) != true {
 				t.Fatal("direct function help missing")

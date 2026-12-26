@@ -207,7 +207,7 @@ func (s *WindowState) EnvSet(key, val string) error {
 
 func (s *WindowState) envSet(ctx context.Context, key, val string) error {
 	if key == "" || strings.ContainsRune(key, '=') || strings.ContainsRune(key, '\x00') {
-		return fmt.Errorf("%w: invalid environment variable name", mode.ErrInvalidArgument)
+		return fmt.Errorf("%w: invalid environment variable name (use a nonempty name without '=' or NUL)", mode.ErrInvalidArgument)
 	}
 	if strings.ContainsRune(val, '\x00') {
 		return fmt.Errorf("%w: environment variable value contains NUL byte", mode.ErrInvalidArgument)
@@ -355,7 +355,7 @@ func (w *workspace) processHostExports() map[string]any {
 			}
 			return v, nil
 		}),
-		"envSet": mode.NewSyncFunc("process.envSet", func(ctx context.Context, args []any) (any, error) {
+		"envSet": mode.NewSyncFunc("process.env[key] = value", func(ctx context.Context, args []any) (any, error) {
 			if len(args) < 2 {
 				return nil, fmt.Errorf("%w: envSet requires key and value", mode.ErrInvalidArgument)
 			}

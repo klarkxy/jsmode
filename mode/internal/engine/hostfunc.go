@@ -344,7 +344,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 	name := hf.displayName(path)
 	hostError := func(err error) *goja.Object {
 		if errors.Is(err, ErrInvalidArgument) {
-			msg := r.argumentDiagnostic(hf, name, "failed", err)
+			msg := r.argumentDiagnostic(hf, name, "failed", err, isNative)
 			return vm.NewGoError(&argumentFailure{message: msg, cause: err})
 		}
 		return vm.NewGoError(fmt.Errorf("host function %q failed: %w", name, err))
@@ -362,7 +362,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		}
 
 		if valErr != nil {
-			jsErr := vm.NewTypeError("%s", r.argumentDiagnostic(hf, name, "invalid argument", valErr))
+			jsErr := vm.NewTypeError("%s", r.argumentDiagnostic(hf, name, "invalid argument", valErr, isNative))
 			if hf.sync {
 				panic(jsErr)
 			}

@@ -201,7 +201,7 @@ func (m *moduleLoader) listAvailableInfos() []modules.ModuleInfo {
 		}
 		for _, name := range sr.ListNative() {
 			desc := ""
-			if nm, ok := sr.LookupNative(name); ok && nm != nil {
+			if nm, ok := modules.ReadOnlyNative(sr, name); ok && nm != nil {
 				desc = nm.Description
 			}
 			seen[name] = modules.ModuleInfo{

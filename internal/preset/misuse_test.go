@@ -27,7 +27,8 @@ func TestProcessEnvArgumentDiagnostics(t *testing.T) {
 			t.Fatalf("%s: %v", tc.reason, err)
 		}
 		msg := res.Error.Message
-		if !strings.Contains(msg, tc.reason) || !strings.Contains(msg, "help(") || len(msg) > 512 ||
+		if !strings.Contains(msg, tc.reason) || !strings.Contains(msg, "process.env[key] = value") || len(msg) > 512 ||
+			strings.Contains(msg, "envSet") || strings.Contains(msg, "called function") ||
 			strings.Contains(msg, "private") || strings.Contains(msg, "DORO_API_KEY") || strings.Contains(msg, secret) {
 			t.Errorf("%s: unsafe diagnostic (%d bytes): %.180q", tc.reason, len(msg), msg)
 		}
