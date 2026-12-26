@@ -105,6 +105,7 @@ type ExecResult struct {
 	SourceWarningsDropped int
 	TurnSeq               int64
 	ResultRef             string // successfully recorded live history binding, if any
+	Coverage              PreviewCoverage
 	HasResult             bool
 	Value                 any
 	Preview               bool
@@ -165,6 +166,9 @@ type RuntimeOptions struct {
 	// MaxResultBytes bounds serialized JSON results and preview strings returned
 	// from Eval. Zero uses DefaultMaxResultBytes (64 KiB).
 	MaxResultBytes int
+
+	// SamplePreviews opts into head/tail samples and JS coverage metadata.
+	SamplePreviews bool
 
 	// MaxCallStackSize bounds maximum JS function call depth per runtime.
 	// Zero or negative values use DefaultMaxCallStackSize (1024).
@@ -256,6 +260,7 @@ type Runtime struct {
 
 	inputLimits     InputLimits
 	maxResultBytes  int
+	samplePreviews  bool
 	interruptGrace  time.Duration
 	baseCtx         context.Context
 	baseCancel      context.CancelFunc
@@ -610,6 +615,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		rejectionTracker:     make(map[*goja.Promise]PromiseRejectionEvent),
 		inputLimits:          opts.InputLimits.normalize(),
 		maxResultBytes:       normalizeMaxResultBytes(opts.MaxResultBytes),
+		samplePreviews:       opts.SamplePreviews,
 		interruptGrace:       grace,
 		baseCtx:              baseCtx,
 		baseCancel:           baseCancel,

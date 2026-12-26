@@ -183,6 +183,11 @@ type Options struct {
 	// from Submit. Zero uses DefaultMaxResultBytes (64 KiB).
 	MaxResultBytes int
 
+	// SamplePreviews opts into bounded head/tail samples with coverage.
+	// The default preserves the existing prefix format used by clients
+	// that inspect source envelopes. It never affects the live JS result.
+	SamplePreviews bool
+
 	// MaxCallStackSize bounds maximum JS function call depth per session.
 	// Zero or negative values use DefaultMaxCallStackSize (1024).
 	MaxCallStackSize int
@@ -273,8 +278,9 @@ type Result struct {
 	LastTurnSeq int64 `json:"-"`
 	// ResultRef is the live binding at commit time. Hosts must check the
 	// VM lifecycle before advertising it to a client.
-	ResultRef string `json:"-"`
-	Actor     string `json:"actor,omitempty"`
+	ResultRef string                 `json:"-"`
+	Coverage  engine.PreviewCoverage `json:"-"`
+	Actor     string                 `json:"actor,omitempty"`
 	// FloorDepth is the 0-based floor stack index at which this turn executed (0 for root
 	// turns, 1+ for nested BorrowFloor turns). Distinct from Session.FloorDepth(), which
 	// returns the current count of active frames on the stack.
@@ -376,6 +382,7 @@ func New(opts Options) (*Session, error) {
 		InputLimits:             opts.InputLimits,
 		ModuleLimits:            opts.ModuleLimits,
 		MaxResultBytes:          opts.MaxResultBytes,
+		SamplePreviews:          opts.SamplePreviews,
 		MaxCallStackSize:        opts.MaxCallStackSize,
 		InterruptGrace:          opts.InterruptGrace,
 		UnavailableCapabilities: opts.UnavailableCapabilities,
@@ -806,6 +813,7 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 			TurnSeq:                 effectiveSeq,
 			LastTurnSeq:             lastSeq(),
 			ResultRef:               execRes.ResultRef,
+			Coverage:                execRes.Coverage,
 			Actor:                   actor,
 			FloorDepth:              depth,
 			Status:                  StatusCompleted,

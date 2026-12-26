@@ -41,6 +41,10 @@ func normalizeMaxResultBytes(n int) int {
 // never corrupts the runtime.
 func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 	maxBytes := normalizeMaxResultBytes(r.maxResultBytes)
+	clip := truncateUTF8
+	if r.samplePreviews {
+		clip = fitPreview
+	}
 	defer func() {
 		if rec := recover(); rec != nil {
 			repanicInterrupt(rec)
@@ -48,7 +52,7 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 			if r.redact != nil {
 				raw = r.redact(raw)
 			}
-			msg, trunc := truncateUTF8(raw, maxBytes)
+			msg, trunc := clip(raw, maxBytes)
 			res = ExecResult{
 				HasResult: true,
 				Value:     msg,
@@ -72,7 +76,7 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 		if r.redact != nil {
 			raw = r.redact(raw)
 		}
-		preview, trunc := truncateUTF8(raw, maxBytes)
+		preview, trunc := clip(raw, maxBytes)
 		return ExecResult{
 			HasResult: true,
 			IsUndef:   true,
@@ -84,7 +88,8 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 
 	st := jsonResultState{
 		objectProto: r.objectProto, directStringType: r.importedStringType(vm), maxBytes: maxBytes,
-		visiting: make(map[*goja.Object]struct{}),
+		exactFloatBytes: r.samplePreviews,
+		visiting:        make(map[*goja.Object]struct{}),
 	}
 	val, ok := st.convert(v, 0)
 	if ok {
@@ -104,21 +109,24 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 					Value:     val,
 				}
 			}
-			preview, _ := truncateUTF8(string(encoded), maxBytes)
-			return ExecResult{
-				HasResult: true,
-				Value:     preview,
-				Preview:   true,
-				Truncated: true,
+			if !r.samplePreviews {
+				preview, _ := truncateUTF8(string(encoded), maxBytes)
+				return ExecResult{HasResult: true, Value: preview, Preview: true, Truncated: true}
 			}
+			st.oversized = true
 		}
 	}
 
+	if r.samplePreviews && st.oversized {
+		if js, ok := v.(goja.String); ok {
+			return r.textPreview(js, maxBytes)
+		}
+	}
 	preview, trunc := r.formatPreview(vm, v, maxBytes)
 	if st.oversized && !trunc {
-		// Structure exceeded byte budget even if preview representation happened to fit;
-		// ensure the caller always receives an explicit Truncated signal.
-		preview = forceTruncateUTF8(preview, maxBytes)
+		if !r.samplePreviews {
+			preview = forceTruncateUTF8(preview, maxBytes)
+		}
 		trunc = true
 	}
 	return ExecResult{
@@ -132,6 +140,7 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 type jsonResultState struct {
 	objectProto      *goja.Object
 	directStringType reflect.Type
+	exactFloatBytes  bool
 	maxBytes         int
 	usedBytes        int
 	oversized        bool
@@ -212,6 +221,13 @@ func (s *jsonResultState) convert(v goja.Value, depth int) (any, bool) {
 			s.needsMarshal = true
 			if math.IsNaN(num) || math.IsInf(num, 0) {
 				return nil, false
+			}
+			// Preflight must not reject an exact-fit JSON result before
+			// marshal. In the ranges where 'g' uses exponents, its width
+			// can differ in either direction from encoding/json's.
+			if a := math.Abs(num); s.exactFloatBytes && (a < 1e-4 || a >= 1e6) {
+				encoded, _ := json.Marshal(num) // finite by the check above
+				return num, s.addBytes(len(encoded))
 			}
 			if !s.addBytes(floatBytes(num)) {
 				return nil, false
@@ -354,10 +370,17 @@ func (r *Runtime) formatPreview(vm *goja.Runtime, v goja.Value, maxBytes int) (s
 	if r.redact != nil {
 		s = r.redact(s)
 	}
-	if f.truncated || len(s) > maxBytes {
-		return forceTruncateUTF8(s, maxBytes), true
+	if !r.samplePreviews {
+		if f.truncated {
+			return forceTruncateUTF8(s, maxBytes), true
+		}
+		return truncateUTF8(s, maxBytes)
 	}
-	return s, false
+	if f.truncated {
+		s += truncatedResultSuffix
+	}
+	s, clipped := fitPreview(s, maxBytes)
+	return s, f.truncated || clipped
 }
 
 // redactValue owns the detached tree produced by convert. Reuse its slices

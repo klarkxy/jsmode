@@ -44,7 +44,16 @@ func appendTruncationHint(notice string, sub host.SubmitResult) string {
 
 func resultHint(sub host.SubmitResult) string {
 	res := sub.Result
-	const prefix = "Result preview truncated. "
+	prefix := "Result preview truncated. "
+	c := res.Coverage
+	if c.Kind == "string" {
+		prefix += fmt.Sprintf("JS string: %d UTF-16 code units. ", c.Total)
+		if c.Redacted {
+			prefix += "Redacted sample, offsets unavailable. "
+		} else {
+			prefix += fmt.Sprintf("Samples [0,%d) and [%d,%d). ", c.Head, c.Total-c.Tail, c.Total)
+		}
+	}
 	switch {
 	case sub.Ephemeral:
 		return prefix + "The one-shot window has closed. Use a named session and return a summary when rerunning."
@@ -58,6 +67,9 @@ func resultHint(sub host.SubmitResult) string {
 		return prefix + "No automatic history binding could be saved. Use a named variable or rerun with an explicit binding if safe."
 	}
 	hint := fmt.Sprintf("The JS value is available in %s in this VM.", res.ResultRef)
+	if c.Kind == "string" {
+		hint += fmt.Sprintf(" Use %s.slice(start, end) at character boundaries.", res.ResultRef)
+	}
 	if res.ResultRef == "_" {
 		hint += " The numbered binding was unavailable. Save _ to a variable before returning another value."
 	}

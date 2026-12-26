@@ -372,6 +372,7 @@ func New(cfg Config) (*Server, error) {
 		ModuleLimits:          cfg.ModuleLimits,
 		InputLimits:           cfg.InputLimits,
 		MaxResultBytes:        maxResultBytes,
+		SamplePreviews:        true,
 		MaxLogBytes:           maxLogBytes,
 		MaxBackgroundLogBytes: maxLogBytes,
 		Redact:                redact,
@@ -1027,6 +1028,11 @@ func buildRunCodeOutput(sessionName, logicalSessionID string, vmGen int, res mod
 	sessionID := logicalSessionID
 	if sessionID == "" {
 		sessionID = res.SessionID
+	}
+	// A one-byte cap cannot carry even the two quotes of a JSON string.
+	// Omit an empty, cut sample, preserving the receipt and the live value.
+	if res.Preview && res.Truncated && res.Value == "" {
+		res.Value = nil
 	}
 	return RunCodeOutput{
 		Session:                 sessionName,
