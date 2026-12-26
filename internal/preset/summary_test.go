@@ -84,6 +84,37 @@ func TestSummaryBudgetEdges(t *testing.T) {
 	}
 }
 
+func TestSummaryExactEmptyBudget(t *testing.T) {
+	for _, tc := range []struct {
+		groups []*taskGroup
+		want   string
+	}{
+		{nil, "Task index: (partial). help.search(query)"},
+		{[]*taskGroup{{label: "large-source"}}, "Task index: (partial, 1 omitted). help.search(query)"},
+	} {
+		if got := renderSummary(tc.groups, len(tc.want), true); got != tc.want {
+			t.Fatalf("exact fit: %q want %q", got, tc.want)
+		}
+		if got := renderSummary(tc.groups, len(tc.want)-1, true); got != searchCall {
+			t.Fatalf("overflow: %q", got)
+		}
+	}
+}
+
+func TestSummaryReservesSmallerPriorityAfterOversizedOperation(t *testing.T) {
+	var groups []*taskGroup
+	for i := range 11 {
+		g := &taskGroup{label: fmt.Sprintf("mcp/%c", 'a'+i), priority: 11 - i, pinned: []string{strings.Repeat("x", 90)}}
+		groups = append(groups, g)
+	}
+	groups[0].words = []string{strings.Repeat("z", 60)}
+	groups[10].pinned = []string{"second"}
+	got := renderSummary(groups, SummaryBytes, false)
+	if !strings.Contains(got, "mcp/k [second]") || len(got) > SummaryBytes {
+		t.Fatalf("lost fitting operation: %q", got)
+	}
+}
+
 func TestSummaryMultiplePriorities(t *testing.T) {
 	first := strings.Repeat("查", 60)
 	items := []mode.Capability{

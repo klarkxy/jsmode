@@ -255,14 +255,23 @@ func renderSummary(ordered []*taskGroup, budget int, partial bool) string {
 	}
 	left := budget - reserve - len(guide)
 	if left < 0 {
+		empty := strings.TrimSpace(prefix) + note(len(ordered)) + ". " + searchCall
+		if len(empty) <= budget {
+			return empty
+		}
 		return searchCall
 	}
 	reserved := 0
-	for _, g := range ordered {
-		if g.priority <= 0 || reserved+g.minLineBytes() > left {
+	slots := make([]int, len(ordered))
+	for i, g := range ordered {
+		if g.priority <= 0 {
 			break
 		}
-		reserved += g.minLineBytes() + len("; ")
+		if reserved+g.minLineBytes() > left {
+			continue
+		}
+		slots[i] = g.minLineBytes() + len("; ")
+		reserved += slots[i]
 	}
 	var lines []string
 	add := func(line string) {
@@ -271,7 +280,8 @@ func renderSummary(ordered []*taskGroup, budget int, partial bool) string {
 	}
 	omitted := 0
 	overview := len(ordered) > 16
-	for _, g := range ordered {
+	for i, g := range ordered {
+		reserved -= slots[i]
 		// Broad catalogs get a cross-source overview after all host pins.
 		if overview && g.priority <= 0 && left > len("topics []") {
 			overview = false
@@ -281,13 +291,12 @@ func renderSummary(ordered []*taskGroup, budget int, partial bool) string {
 			}
 			partial = partial || cut
 		}
-		if len(g.label) > left {
+		if len(g.label) > left-reserved {
 			omitted++
 			continue
 		}
 		room := min(152, max(28, budget/len(ordered)-len(g.label)-8))
 		if g.priority > 0 {
-			reserved = max(0, reserved-g.minLineBytes()-len("; "))
 			room = max(160, g.minLineBytes()-len(g.label)-len(" []"))
 		}
 		line, cut := g.line(min(room, left-reserved-len(g.label)-len(" []")))
