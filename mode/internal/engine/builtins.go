@@ -48,6 +48,7 @@ type hostDoc struct {
 type moduleDoc struct {
 	Name        string
 	Description string
+	Global      bool
 }
 
 type exitInterrupt struct {
@@ -518,6 +519,9 @@ func (r *Runtime) listWindowSymbols(vm *goja.Runtime) []string {
 	seen := make(map[string]struct{}, len(defaultWindowBuiltins)+16)
 	for _, b := range defaultWindowBuiltins {
 		seen[b] = struct{}{}
+	}
+	for _, name := range r.helpGlobals(vm) {
+		seen[name] = struct{}{}
 	}
 	seen["_"] = struct{}{}
 	seen["_error"] = struct{}{}
