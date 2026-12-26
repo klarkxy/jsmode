@@ -22,7 +22,7 @@ Example: require("$").parse(["git ", ""], ["--version"])`
 		Summary: "Tagged template for local commands via exec.run (no shell). Supports .nothrow(), .quiet(), .timeout(), .stdin(), .text(), .lines(), .json(), .bytes() and $.parse.",
 		Detail: "Use const $ = require(\"$\") and await $`${cmd} ${args}`. Scalars stay in one argument. Unquoted, whitespace-separated arrays expand into arguments. Backslashes are literal. No glob or shell expansion.\n" +
 			fmt.Sprintf(`The first await, .then(), .catch(), .finally() or output helper starts a local subprocess with trusted coding access. It may modify host state. Chain options first: .quiet() suppresses live output, .stdin(text) supplies input, .timeout(ms) sets an extra deadline (default 0). Nonzero exits and timeouts reject with ProcessError unless .nothrow() is set. Launch errors still reject.
-Await yields {exitCode, stdout, stderr, stdoutTruncated, stderrTruncated, timedOut, durationMs}. Check both truncation flags (default %d bytes per stream). See help("exec") for custom limits.
+Await yields {exitCode, stdout, stderr, stdoutTruncated, stderrTruncated, timedOut, durationMs}. Check both truncation flags (default %d bytes per stream). See help("function:exec:run") for custom limits.
 On the wrapper, await .text(), .lines(), .json() or .bytes() for stdout as text, lines, parsed JSON or UTF-8 bytes. On the resolved result these helpers are synchronous.
 %s`, defaultExecMaxOutput, parseHelp) +
 			"\nExample: const $ = require(\"$\"); await $`git --version`.quiet().text()",
