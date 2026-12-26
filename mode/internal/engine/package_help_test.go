@@ -1,7 +1,10 @@
 package engine
 
 import (
+	"fmt"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
@@ -205,5 +208,85 @@ func TestPackageHelpAvoidsPrototypeDescriptorHooks(t *testing.T) {
 	if got := mustEval(t, r, `help("demo").includes("demo notes") &&
 		help(require("demo").read).includes("read notes") && hits === 0`, nil); got.Value != true {
 		t.Fatal("lost help for the package or its own data property")
+	}
+}
+
+type listedHelpRegistry struct {
+	modules.Registry
+	infos   []modules.ModuleInfo
+	lookups int
+}
+
+func (r *listedHelpRegistry) ListAvailable() []modules.ModuleInfo { return r.infos }
+
+func (r *listedHelpRegistry) LookupNative(name string) (*modules.NativeModule, bool) {
+	r.lookups++
+	return r.Registry.LookupNative(name)
+}
+
+func TestPackageHelpSnapshotAndPublicSummary(t *testing.T) {
+	h := &modules.PackageHelp{Summary: "findme", Detail: "initial notes", Members: map[string]string{"read": "initial member"}}
+	reg := &listedHelpRegistry{Registry: modules.NewStaticRegistry(nil), infos: []modules.ModuleInfo{
+		{Name: "demo", Kind: "package", Help: h},
+		{Name: "other", Kind: "package", Description: "public label", Help: h},
+	}}
+	r, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if reg.infos[0].Description != "" {
+		t.Fatal("snapshot modified the host's listing")
+	}
+	reg.infos[0].Name = "renamed"
+	h.Summary, h.Detail, h.Members["read"] = "changed", "changed", "changed"
+	if got := mustEval(t, r, `
+		const matches = help.search("findme").matches;
+		matches.length === 1 && matches[0].module === "demo" &&
+		help("demo").includes("findme") && help("demo").includes("initial notes") &&
+		help(matches[0].id).includes("initial notes") &&
+		help("other").includes("public label") && !help("other").includes("findme") &&
+		help().includes("findme") && require.available().includes("demo") &&
+		!require.available().includes("renamed") && require.list().length === 0
+	`, nil); got.Value != true {
+		t.Fatal("help and search must share the original public listing")
+	}
+	if r.modLoader.cachedPackages[0].Help.Members["read"] != "initial member" {
+		t.Fatal("snapshot shares the host's member map")
+	}
+}
+
+func TestPackageHelpBoundsSummariesAndStopsAtBudget(t *testing.T) {
+	base := modules.NewStaticRegistry(nil)
+	h := &modules.PackageHelp{Summary: strings.Repeat("界", 1<<16), Detail: "explicit notes"}
+	for i := range 32 {
+		if err := base.RegisterSourceWithHelp(fmt.Sprintf("/node_modules/mod%02d.js", i), nil, h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	infos := base.ListAvailable()
+	for _, info := range infos {
+		if s := info.Description; len(s) > 1024 || !utf8.ValidString(s) || !strings.HasSuffix(s, "…") {
+			t.Fatalf("invalid or unbounded listing for %s: %d bytes", info.Name, len(s))
+		}
+	}
+	// A late native lookup makes it observable if help builds the entire
+	// listing before truncating. Exercise the custom summary fallback too.
+	infos[0].Description = ""
+	reg := &listedHelpRegistry{Registry: base, infos: append(infos, modules.ModuleInfo{Name: "tail", Kind: "native"})}
+	r, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	before := reg.lookups
+	got := mustEval(t, r, "help()", nil).Value.(string)
+	if len(got) > maxHelpBytes || !utf8.ValidString(got) || strings.ContainsRune(got, '\uFFFD') ||
+		!strings.Contains(got, "…") || !strings.HasSuffix(got, "[help truncated]") || reg.lookups != before {
+		t.Fatalf("overview: %d bytes, %d late lookups", len(got), reg.lookups-before)
+	}
+	if got := mustEval(t, r, `help.search("mod00").partial && help("mod00").includes("explicit notes") &&
+		help("package:mod00:mod00").includes("explicit notes") && require.list().length === 0`, nil); got.Value != true {
+		t.Fatal("clipped summaries must signal partial search and preserve on-demand notes")
 	}
 }

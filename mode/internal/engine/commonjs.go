@@ -76,8 +76,11 @@ func snapshotAvailableModules(reg modules.Registry) []modules.ModuleInfo {
 	if reg == nil {
 		return nil
 	}
+	if sr, ok := reg.(*modules.StaticRegistry); ok {
+		return sr.ListAvailable() // Already detached, including help and member maps.
+	}
 	if al, ok := reg.(modules.AvailableLister); ok {
-		return al.ListAvailable()
+		return modules.SnapshotListing(al.ListAvailable())
 	}
 	native := reg.ListNative()
 	out := make([]modules.ModuleInfo, 0, len(native))

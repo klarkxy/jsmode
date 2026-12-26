@@ -10,9 +10,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 const (
+	// MaxSummaryBytes bounds the searchable portion of a catalog entry.
+	MaxSummaryBytes = 1024
+
 	// DefaultMaxModuleDepth is the default maximum nested require() call depth per session.
 	DefaultMaxModuleDepth = 64
 
@@ -143,6 +147,9 @@ type PackageHelp struct {
 	Detail  string
 	Members map[string]string
 
+	// Preserve the catalog's partial signal unless an overlay replaces the description.
+	clippedDescription string
+
 	// A snapshot should never label a different, nested or replaced export.
 	entryID string
 	source  []byte
@@ -162,6 +169,42 @@ func (h *PackageHelp) clone() *PackageHelp {
 		return nil
 	}
 	return &PackageHelp{Summary: h.Summary, Detail: h.Detail, Members: maps.Clone(h.Members)}
+}
+
+// SnapshotListing detaches a host-owned listing, retaining any verified
+// entry identity. Registration, in contrast, copies only public help fields.
+func SnapshotListing(in []ModuleInfo) []ModuleInfo {
+	out := slices.Clone(in)
+	for i := range out {
+		if h := out[i].Help; h != nil {
+			copied := *h
+			copied.Members = maps.Clone(h.Members)
+			out[i].Help = &copied
+			if out[i].Kind == "package" {
+				out[i].setPackageDescription()
+			}
+		}
+	}
+	return out
+}
+
+func (info *ModuleInfo) setPackageDescription() {
+	if info.Description == "" {
+		info.Description = info.Help.Summary
+	}
+	if len(info.Description) > MaxSummaryBytes {
+		n := MaxSummaryBytes - len("…")
+		for n > 0 && !utf8.RuneStart(info.Description[n]) {
+			n--
+		}
+		info.Description = info.Description[:n] + "…"
+		info.Help.clippedDescription = info.Description
+	}
+}
+
+// DescriptionClipped reports whether search sees only a summary prefix.
+func DescriptionClipped(info ModuleInfo) bool {
+	return info.Help != nil && info.Description != "" && info.Description == info.Help.clippedDescription
 }
 
 // Registry defines the controlled CommonJS module boundary consumed by the engine.
@@ -444,7 +487,7 @@ func (r *StaticRegistry) ListAvailable() []ModuleInfo {
 			info := ModuleInfo{Name: pkg, Kind: "package", Help: help}
 			if help != nil {
 				help.entryID, help.source = entry.ID, source.data
-				info.Description = help.Summary
+				info.setPackageDescription()
 			}
 			seen[pkg] = info
 		}
