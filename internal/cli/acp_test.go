@@ -402,7 +402,7 @@ func TestACPLocalModulesUseSessionRulesAndStartupMount(t *testing.T) {
 	}
 	checkDenied := func(t *testing.T, got string) {
 		t.Helper()
-		if !strings.Contains(got, "access denied") || !strings.Contains(got, `"listed":false`) || strings.Contains(got, "secret") {
+		if !strings.Contains(got, mode.ErrInvalidSpecifier.Error()) || !strings.Contains(got, `"listed":false`) || strings.Contains(got, "secret") {
 			t.Fatalf("expected protected source to be denied and unlisted: %s", got)
 		}
 	}
