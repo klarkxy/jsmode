@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -354,6 +355,132 @@ func startCLITestACP(t *testing.T, args []string, env func(string) string, workD
 		return <-exitCh, stderr.String()
 	}
 	return client, clientConn, stop
+}
+
+func TestACPLocalModulesUseSessionRulesAndStartupMount(t *testing.T) {
+	const probe = `
+		let value;
+		try { value = require("demo"); } catch (err) { value = err.message; }
+		({ value, listed: require.available().includes("demo") })
+	`
+	run := func(t *testing.T, wd, dir string, afterStart func(), args ...string) string {
+		t.Helper()
+		client, conn, stop := startCLITestACP(t, append([]string{"acp", "--modules-dir", dir}, args...), emptyEnv, t.TempDir(), runSingleTurnCodeClient(probe))
+		defer func() {
+			if code, stderr := stop(); code != ExitOK {
+				t.Errorf("ACP exit %d: %s", code, stderr)
+			}
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := conn.Initialize(ctx, acpsdk.InitializeRequest{ProtocolVersion: acpsdk.ProtocolVersionNumber}); err != nil {
+			t.Fatal(err)
+		}
+		if afterStart != nil {
+			afterStart()
+		}
+		sess, err := conn.NewSession(ctx, acpsdk.NewSessionRequest{Cwd: wd, McpServers: []acpsdk.McpServer{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Prompt(ctx, acpsdk.PromptRequest{
+			SessionId: sess.SessionId, Prompt: []acpsdk.ContentBlock{acpsdk.TextBlock("probe")},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return client.text()
+	}
+
+	writeDemo := func(t *testing.T, dir, value string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(dir, "demo"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "demo", "index.js"), []byte("module.exports = '"+value+"'"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkDenied := func(t *testing.T, got string) {
+		t.Helper()
+		if !strings.Contains(got, "access denied") || !strings.Contains(got, `"listed":false`) || strings.Contains(got, "secret") {
+			t.Fatalf("expected protected source to be denied and unlisted: %s", got)
+		}
+	}
+
+	t.Run("module-only session uses initial workspace", func(t *testing.T) {
+		wd := t.TempDir()
+		dir := filepath.Join(wd, "vendor")
+		writeDemo(t, dir, "secret")
+		if err := os.WriteFile(filepath.Join(wd, ".doro.json"), []byte(`{"guardrails":{"protected_paths":["vendor/demo"]}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		checkDenied(t, run(t, wd, dir, nil))
+	})
+	t.Run("retargeted mount link", func(t *testing.T) {
+		first, second := t.TempDir(), t.TempDir()
+		writeDemo(t, first, "original")
+		writeDemo(t, second, "secret")
+		link := filepath.Join(t.TempDir(), "modules")
+		if err := os.Symlink(first, link); err != nil {
+			t.Skipf("cannot create directory symlink: %v", err)
+		}
+		got := run(t, t.TempDir(), link, func() {
+			if err := os.Remove(link); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(second, link); err != nil {
+				t.Fatal(err)
+			}
+		}, "--preset", "coding")
+		if !strings.Contains(got, `"value":"original"`) || !strings.Contains(got, `"listed":true`) {
+			t.Fatalf("session followed retargeted mount: %s", got)
+		}
+	})
+	t.Run("replaced canonical mount", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "modules")
+		writeDemo(t, dir, "original")
+		got := run(t, t.TempDir(), dir, func() {
+			if err := os.Rename(dir, dir+"-old"); err != nil {
+				t.Fatal(err)
+			}
+			writeDemo(t, dir, "secret")
+		})
+		checkDenied(t, got)
+	})
+}
+
+func TestMountedModuleGuardUsesWorkspaceRelativeDirectoryRules(t *testing.T) {
+	wd := t.TempDir()
+	dir := filepath.Join(wd, "plugins")
+	for _, pkg := range []string{"archive", "shared"} {
+		if err := os.MkdirAll(filepath.Join(dir, pkg), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, pkg, "index.js"), []byte(pkg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	app, _, _ := newTestApp("", emptyEnv)
+	build, err := app.buildModules(t.Context(), CommonFlags{
+		WorkDir: wd, ModulesDir: dir, ConfineWorkDir: true,
+		Guardrails: preset.PathGuardConfig{
+			ProtectedPaths: append(protectedPathVariants(filepath.Join(dir, "archive"), wd), "shared"),
+			AllowedPaths:   []string{"plugins/shared"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer build.Close()
+	if _, err := build.Registry.LoadSource("/node_modules/archive/index.js"); !errors.Is(err, mode.ErrInvalidSpecifier) {
+		t.Fatalf("archive descendant was not denied: %v", err)
+	}
+	if src, err := build.Registry.LoadSource("/node_modules/shared/index.js"); err != nil || string(src) != "shared" {
+		t.Fatalf("allowed descendant: %q, %v", src, err)
+	}
+	if names := build.Registry.ListSourcePackages(); !reflect.DeepEqual(names, []string{"shared"}) {
+		t.Fatalf("unexpected module names: %v", names)
+	}
 }
 
 func TestACPConfineWorkDirDynamicSessionCWDBlocksOutsideReads(t *testing.T) {

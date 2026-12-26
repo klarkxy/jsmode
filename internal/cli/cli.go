@@ -890,7 +890,7 @@ func (a *App) runScript(args []string) int {
 	}
 
 	liveStream := !common.JSONOutput && a.RunHandler == nil
-	buildRes, err := a.buildModulesWithApplyHook(ctx, common, func(opts *preset.ApplyOptions) {
+	buildRes, _, err := a.buildModulesAndMount(ctx, common, func(opts *preset.ApplyOptions) {
 		opts.Argv = argv
 		opts.Stdin = scriptStdin
 		if a.RunHandler == nil {
@@ -1298,23 +1298,26 @@ func (a *App) runMCP(args []string) int {
 }
 
 func (a *App) buildModules(ctx context.Context, common CommonFlags, secretValues ...string) (*preset.BuildResult, error) {
-	return a.buildModulesWithApplyHook(ctx, common, nil, secretValues...)
+	res, _, err := a.buildModulesAndMount(ctx, common, nil, secretValues...)
+	return res, err
 }
 
-func (a *App) buildModulesWithApplyHook(ctx context.Context, common CommonFlags, hook func(*preset.ApplyOptions), secretValues ...string) (*preset.BuildResult, error) {
+// Return the startup mount separately so ACP can rebuild workspace rules
+// for each VM without resolving --modules-dir again.
+func (a *App) buildModulesAndMount(ctx context.Context, common CommonFlags, hook func(*preset.ApplyOptions), secretValues ...string) (*preset.BuildResult, *mcpserver.ModuleMount, error) {
 	mcpSpecs, err := preset.ParseMCPServerSpecs(common.MCPServers)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(mcpSpecs) > 0 && !common.TrustMode {
-		return nil, fmt.Errorf("%w: --mcp-server requires --trust-mode because downstream MCP tools run without isolation or approval (#17)", ErrTrustModeRequired)
+		return nil, nil, fmt.Errorf("%w: --mcp-server requires --trust-mode because downstream MCP tools run without isolation or approval (#17)", ErrTrustModeRequired)
 	}
 
-	var loader mode.SourceLoader
+	var mount *mcpserver.ModuleMount
 	if strings.TrimSpace(common.ModulesDir) != "" {
-		loader, err = mcpserver.NewGuardedDirSourceLoader(common.ModulesDir, common.Guardrails)
+		mount, err = mcpserver.NewModuleMount(common.ModulesDir)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
@@ -1322,9 +1325,13 @@ func (a *App) buildModulesWithApplyHook(ctx context.Context, common CommonFlags,
 	if hook != nil {
 		hook(&applyOpts)
 	}
+	loader, err := mount.Loader(applyOpts.WorkDirs, applyOpts.PathGuard)
+	if err != nil {
+		return nil, nil, err
+	}
 	res, err := a.presetRegistry().Build(ctx, common.Presets, applyOpts, loader)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if len(mcpSpecs) > 0 {
@@ -1335,19 +1342,19 @@ func (a *App) buildModulesWithApplyHook(ctx context.Context, common CommonFlags,
 		})
 		if err != nil {
 			_ = res.Close()
-			return nil, err
+			return nil, nil, err
 		}
 		reg := res.EnsureRegistry(loader)
 		if err := bridge.Register(reg); err != nil {
 			_ = bridge.Close()
 			_ = res.Close()
-			return nil, err
+			return nil, nil, err
 		}
 		res.AddCleanup(bridge.Close)
 		res.RefreshModules()
 	}
 
-	return res, nil
+	return res, mount, nil
 }
 
 func forwardInterrupts(override <-chan struct{}, bufSize int) (<-chan struct{}, func()) {

@@ -71,7 +71,11 @@ func (l *dirSourceLoader) listPackages(root *os.Root) []string {
 		if len(names) >= maxScannedModuleNames {
 			break
 		}
-		for _, entry := range readDir(container) {
+		entries := readDir(container)
+		if container == "." && len(entries) == 0 {
+			return nil
+		}
+		for _, entry := range entries {
 			if len(names) >= maxScannedModuleNames {
 				break
 			}
@@ -114,10 +118,16 @@ func (l *dirSourceLoader) listPackages(root *os.Root) []string {
 	return names
 }
 
-type dirSourceLoader struct {
+// ModuleMount pins the canonical directory and its identity across VM builds.
+// Each read or scan owns its own short-lived handle to that directory.
+type ModuleMount struct {
 	realRoot string
 	rootInfo os.FileInfo
-	guard    *preset.PathGuard
+}
+
+type dirSourceLoader struct {
+	*ModuleMount
+	guard *preset.PathGuard
 }
 
 func (l *dirSourceLoader) Load(virtualPath string) ([]byte, error) {
@@ -136,6 +146,15 @@ func NewDirSourceLoader(dir string) (mode.SourceLoader, error) {
 // NewGuardedDirSourceLoader treats the explicitly mounted directory as its
 // own read boundary, independently of the current window's mutable cwd.
 func NewGuardedDirSourceLoader(dir string, cfg preset.PathGuardConfig) (mode.SourceLoader, error) {
+	mount, err := NewModuleMount(dir)
+	if err != nil {
+		return nil, err
+	}
+	return mount.Loader(nil, cfg)
+}
+
+// NewModuleMount resolves the host-supplied directory once at startup.
+func NewModuleMount(dir string) (*ModuleMount, error) {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
 		return nil, fmt.Errorf("modules-dir path is empty")
@@ -145,23 +164,38 @@ func NewGuardedDirSourceLoader(dir string, cfg preset.PathGuardConfig) (mode.Sou
 	if err != nil {
 		return nil, fmt.Errorf("resolve modules-dir: %w", err)
 	}
-	info, err := os.Stat(absDir)
+	// On Windows os.Stat may defer the file ID lookup until SameFile.
+	// Capture it from the open directory before a deployment can replace it.
+	root, err := openModuleRoot(absDir)
+	if err != nil {
+		return nil, fmt.Errorf("open modules-dir: %w", err)
+	}
+	defer root.Close()
+	info, err := root.Stat(".")
 	if err != nil {
 		return nil, fmt.Errorf("stat modules-dir: %w", err)
-	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("modules-dir is not a directory")
 	}
 	realRoot, err := filepath.EvalSymlinks(absDir)
 	if err != nil {
 		return nil, fmt.Errorf("evaluate modules-dir symlinks: %w", err)
 	}
 
-	guard, err := preset.NewPathGuard([]string{realRoot}, true, cfg)
+	return &ModuleMount{realRoot: realRoot, rootInfo: info}, nil
+}
+
+// Loader applies workspace rules to a pinned mount. A nil mount means no
+// local modules. The root handle enforces confinement independently of the
+// rule matcher. For mounts outside all workspaces, match relative to the mount.
+func (m *ModuleMount) Loader(workDirs []string, cfg preset.PathGuardConfig) (mode.SourceLoader, error) {
+	if m == nil {
+		return nil, nil
+	}
+	roots := append(slices.Clone(workDirs), m.realRoot)
+	guard, err := preset.NewPathGuard(roots, false, cfg)
 	if err != nil {
 		return nil, err
 	}
-	return &dirSourceLoader{realRoot: realRoot, rootInfo: info, guard: guard}, nil
+	return &dirSourceLoader{ModuleMount: m, guard: guard}, nil
 }
 
 // NewDirModuleRegistry mounts a host local directory as a read-only virtual
@@ -188,8 +222,21 @@ func (l *dirSourceLoader) LoadSourceWithOrigin(virtualPath string) ([]byte, stri
 	return l.load(root, virtualPath, false)
 }
 
+// OpenRoot may block opening a non-directory such as a POSIX FIFO. Check
+// the type first, but always take the identity from the open handle.
+func openModuleRoot(dir string) (*os.Root, error) {
+	st, err := os.Stat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !st.IsDir() {
+		return nil, fmt.Errorf("modules-dir is not a directory")
+	}
+	return os.OpenRoot(dir)
+}
+
 func (l *dirSourceLoader) openRoot() (*os.Root, error) {
-	root, err := os.OpenRoot(l.realRoot)
+	root, err := openModuleRoot(l.realRoot)
 	if err != nil {
 		return nil, err
 	}

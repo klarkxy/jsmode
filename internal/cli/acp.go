@@ -17,7 +17,6 @@ import (
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/mcpserver"
 	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
@@ -266,7 +265,6 @@ func (a *App) runACP(args []string) int {
 	defaultArchiveDir, _ := host.DefaultArchiveDir()
 
 	baseGuardrails := clonePathGuardConfig(common.Guardrails)
-	dynamicSessionWD := len(common.WorkDirs) == 0 && strings.TrimSpace(common.WorkDir) == "" && len(common.Presets) > 0
 
 	workDirs := common.EffectiveWorkDirs(a.workDir())
 	var protectedInternal []string
@@ -287,7 +285,7 @@ func (a *App) runACP(args []string) int {
 
 	// Build unified module registry once for validation / shared MCP bridge, and
 	// materialize per-session CWD into preset registries when --workdir/workdirs are not pinned.
-	buildRes, err := a.buildModules(ctx, common, secretValues...)
+	buildRes, mount, err := a.buildModulesAndMount(ctx, common, nil, secretValues...)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
 		return 1
@@ -296,6 +294,7 @@ func (a *App) runACP(args []string) int {
 
 	eff := a.assembleEffectiveConfig(ModeAgent, common, resolvedPresets, buildRes.Modules)
 	eff.Mode = modeACP
+	dynamicSessionWD := common.PrimaryWorkDir("") == "" && (len(common.Presets) > 0 || mount != nil)
 	if dynamicSessionWD {
 		// Each ACP session/new chooses its own cwd; keep WorkDir unset in prompt
 		// so the system prompt describes per-session scoping instead of the process startup dir.
@@ -362,13 +361,9 @@ func (a *App) runACP(args []string) int {
 				sessCommon.Guardrails.ProtectedPaths = appendUniqueStrings(sessCommon.Guardrails.ProtectedPaths, sessProtected...)
 			}
 
-			var loader mode.SourceLoader
-			if strings.TrimSpace(sessCommon.ModulesDir) != "" {
-				var err error
-				loader, err = mcpserver.NewGuardedDirSourceLoader(sessCommon.ModulesDir, sessCommon.Guardrails)
-				if err != nil {
-					return mode.Options{}, nil, err
-				}
+			loader, err := mount.Loader(sessCommon.WorkDirs, sessCommon.Guardrails)
+			if err != nil {
+				return mode.Options{}, nil, err
 			}
 
 			perSessRes, buildErr := a.presetRegistry().Build(buildCtx, pinnedPresets, a.applyOptionsForFlags(sessCommon, baseSecrets), loader)
