@@ -8,7 +8,9 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/dop251/goja"
 	"github.com/klarkxy/doro/mode"
+	"github.com/klarkxy/doro/mode/internal/engine"
 )
 
 func TestArgumentDiagnosticBudget(t *testing.T) {
@@ -59,6 +61,49 @@ func TestArgumentDiagnosticBudget(t *testing.T) {
 				t.Error("live error was not scrubbed before clipping")
 			}
 		})
+	}
+}
+
+func TestSyncArgumentException(t *testing.T) {
+	cause := &engine.InputError{Category: mode.ErrInvalidArgument, Path: "arg[0].private", Message: "bad input"}
+	fn := mode.NewSyncFunc("check", func(context.Context, []any) (any, error) { return nil, cause })
+	s := catalogSession(t, nil)
+	res, err := s.Submit(t.Context(), mode.Request{Code: `
+		const original = Promise.prototype.then
+		Promise.prototype.then = function() { Promise.prototype.then = original; inputs.fn() }
+		1`, Inputs: map[string]any{"fn": fn}})
+	var ex *goja.Exception
+	var detail *engine.InputError
+	if !errors.Is(err, mode.ErrRuntime) || !errors.Is(err, mode.ErrInvalidArgument) ||
+		!errors.As(err, &detail) || detail != cause || !errors.As(err, &ex) || res.Error == nil || len(res.Error.Stack) == 0 {
+		t.Fatalf("lost exception, stack or host cause: %+v, %v", res.Error, err)
+	}
+	if catalogEval(t, s, `String(_error).includes("private") || typeof _error.value.Unwrap === "function"`) != false {
+		t.Fatal("host cause exposed to JS")
+	}
+}
+
+func TestArgumentBudgetAfterRedaction(t *testing.T) {
+	redact := strings.NewReplacer("private", "MASK", "MASK", strings.Repeat("界", 200),
+		"check arguments", strings.Repeat("查", 200)).Replace
+	reg := mode.NewStaticRegistry(nil)
+	fn := mode.NewHostFunc(mode.HostFuncOptions{Name: "tools.run", MinArgs: 1, Detail: "takes a count"},
+		func(context.Context, []any) (any, error) {
+			return nil, fmt.Errorf("%w: private", mode.ErrInvalidArgument)
+		})
+	if err := reg.RegisterNative("tools", map[string]any{"run": fn}); err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []string{`await require("tools").run()`, `await require("tools").run(1)`} {
+		res, err := mode.Run(t.Context(), mode.Options{Modules: reg, Redact: redact}, mode.Request{Code: code})
+		if !errors.Is(err, mode.ErrRuntime) || res.Error == nil {
+			t.Fatal(err)
+		}
+		msg := res.Error.Message
+		if len(msg) > 512 || !utf8.ValidString(msg) || strings.Contains(msg, "private") ||
+			!strings.HasSuffix(msg, `help("function:tools:run"))`) {
+			t.Errorf("unsafe or incomplete diagnostic (%d bytes): %.100q", len(msg), msg)
+		}
 	}
 }
 

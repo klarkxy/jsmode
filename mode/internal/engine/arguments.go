@@ -40,7 +40,7 @@ func argumentMessage(err error) string {
 }
 
 // Goja makes the GoError's value and its exported methods callable from JS.
-// Keep the cause private until mapRejectedReason returns it to the host.
+// Only restore the cause on the Go side, never via a JS-visible Unwrap.
 type argumentFailure struct {
 	message string
 	cause   error
@@ -48,10 +48,43 @@ type argumentFailure struct {
 
 func (e *argumentFailure) Error() string { return e.message }
 
+func hostArgumentCause(err error) error {
+	switch e := err.(type) {
+	case *argumentFailure:
+		return e.cause
+	case *goja.Exception:
+		if failure, ok := e.Unwrap().(*argumentFailure); ok {
+			return errors.Join(e, failure.cause)
+		}
+	}
+	return err
+}
+
+const maxArgumentBytes = 512
+
+// BoundArgumentDiagnostic applies the budget after whole-message redaction.
+// Never splice unredacted text back in, even when the hint itself expanded.
+func BoundArgumentDiagnostic(original, redacted string) string {
+	if !(strings.HasPrefix(original, "TypeError: host function ") || strings.HasPrefix(original, "GoError: host function ")) ||
+		!strings.Contains(original, " (hint: ") {
+		return redacted
+	}
+	redacted = strings.ToValidUTF8(redacted, "\uFFFD")
+	if len(redacted) <= maxArgumentBytes {
+		return redacted
+	}
+	for _, marker := range []string{" (hint: ", " help("} {
+		if i := strings.LastIndex(redacted, marker); i >= 0 && len(redacted)-i <= maxHintBytes {
+			return trimToUTF8Bytes(redacted[:i], maxArgumentBytes-len(redacted[i:])-len("…")) + "…" + redacted[i:]
+		}
+	}
+	return strings.Clone(trimToUTF8Bytes(redacted, maxArgumentBytes))
+}
+
 // Reserve space for Goja's longer error prefix and the complete help call.
 // Redact unquoted fields first so escaping or clipping cannot split a secret.
 func (r *Runtime) argumentDiagnostic(fn *HostFunc, name, action string, err error) string {
-	const budget = 512 - len("TypeError: ")
+	const budget = maxArgumentBytes - len("TypeError: ")
 	body := argumentMessage(err)
 	if r.redact != nil {
 		name = r.redact(name)

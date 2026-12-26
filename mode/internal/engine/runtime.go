@@ -1641,7 +1641,7 @@ func (r *Runtime) exceptionToEvalError(defaultFile string, ex *goja.Exception) *
 		Message:  safeValueString(ex.Value()),
 		Filename: defaultFile,
 		Stack:    frames,
-		Cause:    ex,
+		Cause:    hostArgumentCause(ex),
 	}
 	for _, f := range frames {
 		if f.Line > 0 {
@@ -1692,9 +1692,7 @@ func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *Eval
 			}
 		}
 	}
-	if failure, ok := ev.Cause.(*argumentFailure); ok {
-		ev.Cause = failure.cause
-	}
+	ev.Cause = hostArgumentCause(ev.Cause)
 	r.enrichRuntimeError(ev)
 	return ev
 }

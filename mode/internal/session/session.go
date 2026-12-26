@@ -461,7 +461,7 @@ func (s *Session) redactError(se *Error) {
 	if s.redact == nil || se == nil {
 		return
 	}
-	se.Message = s.redactString(se.Message)
+	se.Message = engine.BoundArgumentDiagnostic(se.Message, s.redactString(se.Message))
 	se.Filename = s.redactString(se.Filename)
 	if len(se.Stack) > 0 {
 		cloned := make([]StackFrame, len(se.Stack))
