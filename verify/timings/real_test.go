@@ -116,4 +116,29 @@ func TestRealStdio(t *testing.T) {
 			}
 		}
 	}
+
+	r, err := Run(t.Context(), bin, 1, 3, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Samples) != 24 || len(r.Summary) != 24 {
+		t.Fatal("incomplete matrix")
+	}
+	wake := r.Summary["stdio/true/four_calls/wake"]
+	if wake["rpc_calls"].P50 != 5 || wake["executions"].P50 != 4 || wake["module_calls"].P50 != 4 ||
+		wake["sent_bytes"].P50 <= r.Summary["stdio/true/batch/wake"]["sent_bytes"].P50 {
+		t.Fatalf("wrong wake metrics: %v", wake)
+	}
+	if _, ok := r.Summary["stdio/false/noop/reuse"]["handler_ms"]; ok {
+		t.Error("invented missing measurement")
+	}
+}
+
+func TestNearestRank(t *testing.T) {
+	if d := summarize([]int64{10, 3, 9, 8, 7, 6, 5, 4, 2, 1}); d != (distribution{10, 5, 9}) {
+		t.Fatal(d)
+	}
+	if d := summarize([]int64{9, 7, 5}); d != (distribution{3, 7, 9}) {
+		t.Fatal(d)
+	}
 }
