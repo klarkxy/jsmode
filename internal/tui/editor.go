@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/nyaosorg/go-readline-ny"
+	"github.com/nyaosorg/go-readline-ny/keys"
 	"github.com/nyaosorg/go-readline-ny/simplehistory"
 	"github.com/nyaosorg/go-ttyadapter"
 )
@@ -51,10 +52,11 @@ var readlineHighlightMu sync.Mutex
 // providing CJK/IME width handling, Emacs editing keys, command history, and
 // optional live JS syntax highlighting.
 type ReadlineEditor struct {
-	mu      sync.Mutex
-	editor  *readline.Editor
-	history *simplehistory.Container
-	colored bool
+	mu        sync.Mutex
+	editor    *readline.Editor
+	history   *simplehistory.Container
+	aiHistory *simplehistory.Container
+	colored   bool
 }
 
 // DefaultJSHighlights returns regex-based JS syntax highlight rules for go-readline-ny.
@@ -90,14 +92,19 @@ func NewReadlineEditor(cfg ReadlineConfig) *ReadlineEditor {
 		ed.DefaultColor = ""
 	}
 	return &ReadlineEditor{
-		editor:  ed,
-		history: hist,
-		colored: cfg.Color,
+		editor:    ed,
+		history:   hist,
+		aiHistory: simplehistory.New(),
+		colored:   cfg.Color,
 	}
 }
 
 // ReadLine displays prompt and reads a line using go-readline-ny.
 func (e *ReadlineEditor) ReadLine(ctx context.Context, prompt string) (string, error) {
+	return e.readLine(ctx, prompt, "", false)
+}
+
+func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode inputMode, first bool) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -109,11 +116,35 @@ func (e *ReadlineEditor) ReadLine(ctx context.Context, prompt string) (string, e
 		defer readlineHighlightMu.Unlock()
 	}
 
+	if mode == aiInput {
+		// Never recall a raw question as executable JS (or as a nested answer).
+		highlight := e.editor.Highlight
+		e.editor.History, e.editor.Highlight = e.aiHistory, nil
+		defer func() {
+			e.editor.History, e.editor.Highlight = e.history, highlight
+		}()
+	}
+	toggle := false
+	if mode != "" {
+		// Ctrl+/ is commonly delivered as Ctrl+_ (0x1f), normally Undo.
+		// Consume it without editing when any part of the input is nonempty.
+		e.editor.BindKey(keys.CtrlUnderbar, readline.AnonymousCommand(func(_ context.Context, b *readline.Buffer) readline.Result {
+			if !first || len(b.Buffer) != 0 {
+				return readline.CONTINUE
+			}
+			toggle = true
+			return readline.ENTER
+		}))
+		defer e.editor.BindKey(keys.CtrlUnderbar, nil)
+	}
+
 	e.editor.PromptWriter = func(w io.Writer) (int, error) {
 		return io.WriteString(w, prompt)
 	}
-	// Reset cached bufio.Writer if needed while keeping Writer intact.
 	line, err := e.editor.ReadLine(ctx)
+	if toggle && err == nil {
+		return ".mode toggle", nil
+	}
 	if errors.Is(err, readline.CtrlC) {
 		return "", ErrInterrupted
 	}
@@ -122,15 +153,19 @@ func (e *ReadlineEditor) ReadLine(ctx context.Context, prompt string) (string, e
 
 // AddHistory appends entry to the interactive history list.
 func (e *ReadlineEditor) AddHistory(entry string) {
+	e.addHistory(entry, e.history)
+}
+
+func (e *ReadlineEditor) addHistory(entry string, history *simplehistory.Container) {
 	if strings.TrimSpace(entry) == "" {
 		return
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.history.Add(entry)
+	history.Add(entry)
 }
 
-// History returns a copy of recorded history entries.
+// History returns the JS history. AI recall is isolated from executable input.
 func (e *ReadlineEditor) History() []string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -302,42 +337,6 @@ func (re *ReaderEditor) Close() error {
 // submit immediately for `doro.ask` sugar.
 // Pressing Ctrl+C mid-multiline clears the buffered input and returns ErrInterrupted.
 func ReadMultiline(ctx context.Context, ed LineEditor, primaryPrompt, contPrompt string) (string, error) {
-	var lines []string
-	for {
-		prompt := primaryPrompt
-		if len(lines) > 0 {
-			prompt = contPrompt
-		}
-		rawLine, err := ed.ReadLine(ctx, prompt)
-		if err != nil {
-			if errors.Is(err, io.EOF) && len(lines) > 0 {
-				combined := strings.Join(lines, "\n")
-				if strings.TrimSpace(combined) != "" {
-					ed.AddHistory(combined)
-					return combined, nil
-				}
-				return "", io.EOF
-			}
-			// On ErrInterrupted or ctx cancellation, discard any buffered lines cleanly.
-			return "", err
-		}
-
-		// Empty line at top level returns empty string immediately without entering continuation.
-		if len(lines) == 0 && strings.TrimSpace(rawLine) == "" {
-			return "", nil
-		}
-
-		stripped, explicitCont := StripTrailingLineContinuation(rawLine)
-		lines = append(lines, stripped)
-		combined := strings.Join(lines, "\n")
-
-		if explicitCont || IsIncompleteJS(combined) {
-			continue
-		}
-
-		if strings.TrimSpace(combined) != "" {
-			ed.AddHistory(combined)
-		}
-		return combined, nil
-	}
+	text, _, err := inputMode("").readInput(ctx, ed, primaryPrompt, contPrompt)
+	return text, err
 }
