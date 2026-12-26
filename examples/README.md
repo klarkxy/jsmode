@@ -34,6 +34,65 @@ go run . run --preset readonly --modules-dir examples/basic/modules --inputs '@e
 [latency.js](basic/modules/latency.js)，输出 `{"medianMs":26.5}`。
 这里只挂载只读预设与指定模块目录，无需 npm。去掉 `--modules-dir` 后无法加载模块。
 
+## 统计目录与 JSONL
+
+用 `coding` 在新的临时目录生成合成请求，再用 `readonly` 递归统计。
+脚本路径从仓库根目录解析，`--workdir` 和 `--confine-workdir` 把文件操作限制在临时目录中。
+
+PowerShell 7.3+
+
+```powershell
+$dir = [System.IO.Directory]::CreateTempSubdirectory("doro-data-").FullName
+go run . run --preset coding --workdir $dir --confine-workdir examples/analysis/generate.js
+go run . run --preset readonly --workdir $dir --confine-workdir examples/analysis/summarize.js
+```
+
+Bash
+
+```sh
+dir="$(mktemp -d)"
+go run . run --preset coding --workdir "$dir" --confine-workdir examples/analysis/generate.js
+go run . run --preset readonly --workdir "$dir" --confine-workdir examples/analysis/summarize.js
+```
+
+[生成器](analysis/generate.js) 返回 `{"generated":2}`。若已有 `logs` 就停止。
+[汇总程序](analysis/summarize.js) 返回以下结果。说明文件也计入文件数，只有
+`.jsonl` 的非空行计入请求数，5xx 计入失败数。
+
+```json
+{"directories":2,"files":3,"jsonl":2,"requests":5,"failures":2}
+```
+
+本例适合小数据。超过 100 个可见条目、单文件读取截断（8 KiB）、坏行或状态码错误
+都会停止统计。用完后删除本次新建的临时目录及其中的 `logs`。
+
+## 并行运行三条命令
+
+[batch.js](automation/batch.js) 用 `coding` 预设的 `$` 和 `Promise.all` 并行运行
+三次 [slow.js](basic/slow.js)。最后一个参数指定可信的本地 doro 二进制。
+若已在 PATH 中安装，可直接执行以下命令。
+
+```sh
+doro run --preset coding --workdir . --confine-workdir --inputs '@examples/basic/timings.json' examples/automation/batch.js doro
+```
+
+若从源码开始，先按上一步的第一行创建临时目录并设置 `$dir`，再运行以下两行（Bash 和 PowerShell 7.3+）。
+
+```sh
+go build -o "$dir/doro.exe" .
+go run . run --preset coding --workdir . --confine-workdir --inputs '@examples/basic/timings.json' examples/automation/batch.js "$dir/doro.exe"
+```
+
+参数插值不会经过 shell。`--confine-workdir`
+只约束受控工作目录，无法隔离子进程。第二条故意传错阈值，`.quiet().nothrow()`
+让父程序收集退出码，其余结果仍按输入顺序返回。
+
+```json
+[{"limit":15,"count":3},{"limit":"typo","exit":1},{"limit":30,"count":2}]
+```
+
+命令本身不写文件。自行构建的临时二进制用完即可随临时目录删除。
+
 ## 离线回归
 
 ```sh
