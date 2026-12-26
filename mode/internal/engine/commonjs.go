@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -424,6 +425,15 @@ func (m *moduleLoader) wrapResolveError(vm *goja.Runtime, spec string, err error
 }
 
 func (m *moduleLoader) loadNative(vm *goja.Runtime, resolved *modules.ResolvedModule) goja.Value {
+	// A custom registry may reuse both the returned struct and its export
+	// map on the very next lookup. Bind and retain the same snapshot. Keep
+	// Discover itself live, without snapshotting its operation list.
+	// StaticRegistry.LookupNative already returns an owned copy.
+	if _, static := m.reg.(*modules.StaticRegistry); !static {
+		owned := *resolved.Native
+		owned.Exports = maps.Clone(owned.Exports)
+		resolved.Native = &owned
+	}
 	expObj, err := m.rt.BindNativeExports(vm, resolved.Native.Name, resolved.Native.Exports)
 	if err != nil {
 		panic(vm.NewGoError(fmt.Errorf("failed to bind registered module %q: %w", resolved.Native.Name, err)))
