@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/nyaosorg/go-readline-ny"
+	"github.com/nyaosorg/go-readline-ny/keys"
 	"github.com/nyaosorg/go-readline-ny/moji"
 	"github.com/nyaosorg/go-ttyadapter"
 )
@@ -166,6 +167,15 @@ func (t *promptTTY) GetKey() (string, error) {
 	t.mu.Lock()
 	t.waiting = false
 	t.mu.Unlock()
+
+	// ForwardChar drops at most two cells when scrolling, and SwapChar
+	// drops just one. Bring the entire next cell into view before either
+	// command writes directly to the terminal.
+	b := t.buffer
+	if b != nil && (key == keys.Right || key == keys.CtrlF || key == keys.CtrlT) &&
+		b.Cursor < len(b.Buffer) && b.GetWidthBetween(b.ViewStart, b.Cursor+1) > b.ViewWidth() {
+		b.RepaintAfterPrompt()
+	}
 	t.inCommand = true
 	return key, err
 }
@@ -181,12 +191,18 @@ func (clippedMoji) PrintTo(w io.Writer)    { io.WriteString(w, "?") }
 // past it. Only clip cells that cannot fit even with the label on its own row.
 func (t *promptTTY) fitCells() (int, bool) {
 	need, changed := minEditWidth, false
+	column := 0
 	for i := range t.buffer.Buffer {
 		cell := &t.buffer.Buffer[i]
 		m := cell.Moji
 		clipped, wasClipped := m.(clippedMoji)
 		if wasClipped {
 			m = clipped.Moji
+		}
+		// readline repositions tabs at repaint time. Use the same display
+		// prefix (including placeholders) before it resets ViewStart.
+		if tab, ok := m.(*moji.Tab); ok {
+			tab.SetPosition(int16(column))
 		}
 		width := int(m.Width())
 		clip := t.width > 0 && width > max(1, t.width-1)
@@ -197,7 +213,10 @@ func (t *promptTTY) fitCells() (int, bool) {
 				cell.Moji = clippedMoji{m}
 			}
 		}
-		if !clip {
+		if clip {
+			column++
+		} else {
+			column += width
 			need = max(need, width+int(readline.ScrollMargin))
 		}
 	}
@@ -217,7 +236,9 @@ func (t *promptTTY) redraw() {
 	}
 	need, changed := t.fitCells()
 	if !resized {
-		if !changed && need == t.minWidth {
+		// Edits such as transposing a tab can change the visible span
+		// without changing either the widest cell or its clipping.
+		if !changed && need == t.minWidth && b.GetWidthBetween(b.ViewStart, b.Cursor) <= b.ViewWidth() {
 			return
 		}
 		t.clearPrompt(t.width)

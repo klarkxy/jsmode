@@ -308,3 +308,97 @@ func TestReadlineResizeCallbackBelongsToOneRead(t *testing.T) {
 		}
 	}
 }
+
+func TestReadlineResizeBeforeTab(t *testing.T) {
+	// <200B> occupies six columns. After clipping it to '?', the tab at
+	// the cursor grows from two columns to three in a two-column view.
+	const input = "\u200b\t!"
+	var out bytes.Buffer
+	p := &resizePilot{}
+	p.Width, p.Text = 80, []string{input, keys.Left, keys.Left, "x", keys.Enter}
+	p.OnGetKey = func(pilot *auto.Pilot) error {
+		switch pilot.Text[0] {
+		case "x":
+			out.Reset()
+			p.resize(3, 24)
+			if !strings.Contains(StripANSI(out.String()), "?") {
+				t.Errorf("missing clipped tab: %q", out.String())
+			}
+		case keys.Enter:
+			out.Reset()
+			p.resize(80, 24)
+			if !strings.Contains(StripANSI(out.String()), "<200B>x !") {
+				t.Errorf("wrong tab stop after widening: %q", out.String())
+			}
+		}
+		return nil
+	}
+	ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+	defer ed.Close()
+	if got, err := ed.ReadLine(t.Context(), "user > "); err != nil || got != "\u200bx\t!" {
+		t.Fatalf("got %q, err=%v", got, err)
+	}
+}
+
+func TestReadlineResizeEditedClippedTab(t *testing.T) {
+	var out bytes.Buffer
+	p := &resizePilot{}
+	p.Width, p.Text = 2, []string{"\t", keys.Home, "ab", keys.Enter}
+	p.OnGetKey = func(pilot *auto.Pilot) error {
+		if pilot.Text[0] == keys.Enter {
+			out.Reset()
+			// The tab used to need four columns. Now it fits in two.
+			p.resize(3, 24)
+			if got := StripANSI(out.String()); strings.Contains(got, "?") || !strings.Contains(got, "  ") {
+				t.Errorf("tab still clipped: %q", out.String())
+			}
+		}
+		return nil
+	}
+	ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+	defer ed.Close()
+	if got, err := ed.ReadLine(t.Context(), "user > "); err != nil || got != "ab\t" {
+		t.Fatalf("got %q, err=%v", got, err)
+	}
+}
+
+func TestReadlineScrollByDisplayWidth(t *testing.T) {
+	for _, tc := range []struct {
+		name, forward, cell string
+		width               int
+	}{
+		{"right over tab", keys.Right, "\t", 5},
+		{"ctrl-f over escaped rune", keys.CtrlF, "\u200b", 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			p := &resizePilot{}
+			p.Width, p.Text = tc.width, []string{
+				"abcd" + tc.cell, keys.Home, keys.Right, keys.Right, keys.Right, keys.Right,
+				tc.forward, keys.CtrlL, "x", keys.Enter,
+			}
+			ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+			defer ed.Close()
+			ed.editor.AfterCommand = func(b *readline.Buffer) {
+				if b.ViewStart > b.Cursor || b.GetWidthBetween(b.ViewStart, b.Cursor) > b.ViewWidth() {
+					t.Fatalf("cursor outside view [%d:%d] of width %d: %q", b.ViewStart, b.Cursor, b.ViewWidth(), out.String())
+				}
+			}
+			if got, err := ed.ReadLine(t.Context(), "user > "); err != nil || got != "abcd"+tc.cell+"x" {
+				t.Fatalf("got %q, err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestReadlineScrollAfterTransposingTab(t *testing.T) {
+	// Swapping c and the tab grows the visible prefix from four to five
+	// columns. The next repaint must not slice beyond the four-column view.
+	p := &resizePilot{}
+	p.Width, p.Text = 5, []string{"abc\t", keys.CtrlT, keys.CtrlL, "!", keys.Enter}
+	ed := NewReadlineEditor(ReadlineConfig{Writer: &bytes.Buffer{}, Tty: p})
+	defer ed.Close()
+	if got, err := ed.ReadLine(t.Context(), "user > "); err != nil || got != "ab\tc!" {
+		t.Fatalf("got %q, err=%v", got, err)
+	}
+}
