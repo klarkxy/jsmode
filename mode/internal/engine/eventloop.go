@@ -419,6 +419,13 @@ func (l *EventLoop) CancelScopeTimers(scope int64) int {
 	return canceled
 }
 
+// Called on the loop while the async tracker holds the reaction's scope.
+func (l *EventLoop) currentScopeCanceled() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.isScopeCanceledLocked(l.CurrentExecScope())
+}
+
 func (l *EventLoop) isScopeCanceledLocked(scope int64) bool {
 	if scope <= 0 {
 		return false

@@ -19,14 +19,16 @@ import (
 const DefaultInterruptGrace = 150 * time.Millisecond
 
 type evalScope struct {
-	scopeID int64
-	ctx     context.Context
-	hostCtx context.Context
-	aborted atomic.Bool
+	scopeID  int64
+	ctx      context.Context
+	hostCtx  context.Context
+	frameCtx context.Context
+	aborted  atomic.Bool
 
-	exitRequested atomic.Bool
-	exitCode      atomic.Int64
-	onExitFunc    func(code int)
+	exitRequested  atomic.Bool
+	exitCode       atomic.Int64
+	onExitFunc     func(code int)
+	beginInterrupt func(error) uint64
 
 	hostMu      sync.Mutex
 	nextHostID  uint64
@@ -135,12 +137,13 @@ type EvalOptions struct {
 	// positive EventLoop scope ID used to tag ConsoleEntry.Scope for this call.
 	OnLogScopeStart func(scopeID int64)
 
-	// HostBaseCtx optionally overrides the parent context used for async HostFunc calls
-	// launched during this turn (defaulting to the eval ctx). When set to a context that
-	// outlives a turn's cancel handle on normal completion, background async HostFunc calls
-	// launched by a no-timeout turn survive normal completion while still being canceled
-	// immediately if this turn is interrupted, timed out, or closed.
+	// HostBaseCtx optionally supplies a parent independent of request cleanup.
+	// Host calls retain the eval deadline and are canceled on interrupt or close,
+	// even when their parent outlives successful foreground completion.
 	HostBaseCtx context.Context
+
+	// HostFrameCtx bounds saved host calls to their optional borrowed frame.
+	HostFrameCtx context.Context
 }
 
 // RuntimeOptions configures an engine Runtime.
@@ -281,7 +284,7 @@ func compiledSlotBootstrap() (*goja.Program, error) {
 	return slotBootstrapProg, slotBootstrapErr
 }
 
-const slotBootstrapJS = `(function(takePendingErr) {
+const slotBootstrapJS = `(function(takePendingErr, interruptedReaction) {
   const slots = Object.create(null);
   const windowGlobal = globalThis;
   const defineProp = Object.defineProperty;
@@ -291,6 +294,23 @@ const slotBootstrapJS = `(function(takePendingErr) {
   const hasOwn = uncurryThis(Object.prototype.hasOwnProperty);
   const propIsEnum = uncurryThis(Object.prototype.propertyIsEnumerable);
   const createObj = Object.create;
+
+  // goja restores the registering scope for each reaction. Interrupting the
+  // VM here would also discard sibling reactions in the same microtask batch.
+  const PromiseCtor = Promise;
+  const then = uncurryThis(PromiseCtor.prototype.then);
+  function guardReaction(handler) {
+    if (typeof handler !== "function") return handler;
+    return value => {
+      if (interruptedReaction()) return new PromiseCtor(() => {});
+      return handler(value);
+    };
+  }
+  PromiseCtor.prototype.then = {
+    then(onFulfilled, onRejected) {
+      return then(this, guardReaction(onFulfilled), guardReaction(onRejected));
+    }
+  }.then;
 
   let underscoreVal = undefined;
   let underscoreUserOwned = false;
@@ -767,7 +787,10 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			}
 			return vm.NewGoError(*ptr)
 		})
-		val, err := bootFactory(goja.Undefined(), takePendingErr)
+		interruptedReaction := vm.ToValue(func(goja.FunctionCall) goja.Value {
+			return vm.ToValue(r.loop.currentScopeCanceled())
+		})
+		val, err := bootFactory(goja.Undefined(), takePendingErr, interruptedReaction)
 		if err != nil {
 			initErr <- err
 			return
@@ -974,9 +997,10 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 	}
 
 	scope := &evalScope{
-		scopeID: scopeID,
-		ctx:     ctx,
-		hostCtx: hostCtx,
+		scopeID:  scopeID,
+		ctx:      ctx,
+		hostCtx:  hostCtx,
+		frameCtx: opts.HostFrameCtx,
 	}
 	r.registerScope(scope)
 	r.loop.EnterScope(scopeID)
@@ -1015,6 +1039,11 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		if !scope.outcomeSent.CompareAndSwap(false, true) {
 			return
 		}
+		// A failed foreground turn cannot leave host operations running.
+		// Unlike a soft interrupt, it can still deliver their rejections.
+		if out.err != nil {
+			scope.cancelHostCalls()
+		}
 		select {
 		case doneCh <- out:
 		default:
@@ -1040,7 +1069,10 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		})
 		intMu.Unlock()
 	}
-	beginInterrupt := func(cause error) uint64 {
+	// Either the context watcher or the event loop can observe expiry first.
+	// Wake Eval on the committed interrupt even if ctx.Done is still pending.
+	interruptCh := make(chan error, 1)
+	scope.beginInterrupt = func(cause error) uint64 {
 		intMu.Lock()
 		if completed {
 			intMu.Unlock()
@@ -1059,6 +1091,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		intMu.Unlock()
 		if cancelHosts {
 			scope.cancelHostCalls()
+			interruptCh <- cause
 		}
 		return tok
 	}
@@ -1075,7 +1108,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		defer close(watchDone)
 		select {
 		case <-ctx.Done():
-			beginInterrupt(ctx.Err())
+			scope.beginInterrupt(ctx.Err())
 		case <-stopWatch:
 		}
 	}()
@@ -1320,7 +1353,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			}
 		}
 		if out.err != nil && ctx.Err() != nil && errors.Is(out.err, ctx.Err()) {
-			tok := beginInterrupt(ctx.Err())
+			tok := scope.beginInterrupt(ctx.Err())
 			stuck := false
 			if !r.closed.Load() {
 				if tok != 0 {
@@ -1355,57 +1388,30 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		<-watchDone
 		return finalizeOutcome(out)
 
-	case <-ctx.Done():
+	case cause := <-interruptCh:
 		close(stopWatch)
 		<-watchDone
-		// Prefer an already-completed outcome if doneCh committed before beginInterrupt.
-		// Keep any drained error outcome so we never block on <-doneCh a second time
-		// below when beginInterrupt observes completed == true and returns tok == 0.
-		var (
-			drainedOut    outcome
-			hasDrainedOut bool
-		)
+		// The token is already committed. A pre-start abort or exit may also
+		// have published an outcome while the watcher was stopping.
+		tok := getInterruptTok()
 		select {
 		case out := <-doneCh:
-			if out.err == nil {
-				return finalizeOutcome(out)
-			}
-			drainedOut = out
-			hasDrainedOut = true
+			return finalizeOutcome(out)
 		default:
 		}
 		if r.closed.Load() {
-			if tok := getInterruptTok(); tok != 0 {
-				r.loop.EndInterrupt(tok, 0)
-			}
+			r.loop.EndInterrupt(tok, 0)
 			return ExecResult{TurnSeq: seq}, ErrRuntimeClosed
-		}
-		tok := beginInterrupt(ctx.Err())
-		if tok == 0 {
-			// completed was already committed (e.g. concurrent exit(), normal completion,
-			// or error outcome drained above); prefer the committed outcome over
-			// synthesizing an interrupt error.
-			if hasDrainedOut {
-				return finalizeOutcome(drainedOut)
-			}
-			select {
-			case out := <-doneCh:
-				return finalizeOutcome(out)
-			case <-r.baseCtx.Done():
-				return ExecResult{TurnSeq: seq}, ErrRuntimeClosed
-			case <-r.loop.doneCh:
-				return ExecResult{TurnSeq: seq}, ErrRuntimeClosed
-			}
 		}
 		responsive := r.loop.EndInterrupt(tok, r.interruptGrace)
 		ev := &EvalError{
 			Kind:     ErrKindInterrupted,
 			TurnSeq:  seq,
-			Message:  ctx.Err().Error(),
+			Message:  cause.Error(),
 			Filename: filename,
 			Started:  started.Load(),
 			Stuck:    !responsive,
-			Cause:    ctx.Err(),
+			Cause:    cause,
 		}
 		if responsive && !r.closed.Load() {
 			recordSynErr(ev)
