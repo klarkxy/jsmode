@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -102,6 +103,13 @@ func TestLocalMCPJoin(t *testing.T) {
 	t.Cleanup(func() { check(t, bridge.Close()) })
 	reg := mode.NewStaticRegistry(nil)
 	check(t, bridge.Register(reg))
+	full := preset.CapabilitySummary(reg, nil)
+	small := preset.CapabilitySummaryWithBudget(reg, nil, 64)
+	t.Logf("stock + price: default=%d bytes, budget=64 emitted=%d bytes", len(full), len(small))
+	if !strings.Contains(full, "mcp/stock") || !strings.Contains(full, "mcp/price") ||
+		len(small) > 64 || !strings.Contains(small, "help.search(query)") {
+		t.Fatalf("unexpected discovery summaries: %q / %q", full, small)
+	}
 	s := newWindow(t, reg)
 	window := turn(t, s, `
 		const fetch = async name => {

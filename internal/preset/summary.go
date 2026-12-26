@@ -14,7 +14,21 @@ import (
 
 // SummaryBytes bounds the public task index, independently of result and
 // log budgets. This fits a typical small project plus the search fallback.
-const SummaryBytes = 1024
+const (
+	SummaryBytes    = 1024
+	MinSummaryBytes = 64
+	MaxSummaryBytes = 16 << 10
+)
+
+// ValidateSummaryBytes checks explicit host limits. Even the smallest
+// configured index can include the full search call and a partial marker.
+func ValidateSummaryBytes(n int) error {
+	if n < MinSummaryBytes || n > MaxSummaryBytes {
+		return fmt.Errorf("must be between %d and %d bytes (got %d)", MinSummaryBytes, MaxSummaryBytes, n)
+	}
+	return nil
+}
+
 const searchCall = "help.search(query)"
 const searchGuide = "Find operations by task with " + searchCall + ", then help(match.id)."
 
