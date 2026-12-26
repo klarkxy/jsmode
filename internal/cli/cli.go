@@ -1327,6 +1327,12 @@ func (a *App) buildModulesWithApplyHook(ctx context.Context, common CommonFlags,
 		return nil, err
 	}
 
+	if len(common.CLI) > 0 {
+		if err := addCLIMetadata(res.Registry, common, preset.NewSecretScrubberFromEnv(os.Environ(), secretValues...)); err != nil {
+			_ = res.Close()
+			return nil, err
+		}
+	}
 	if len(mcpSpecs) > 0 {
 		scrubber := preset.NewSecretScrubberFromEnv(os.Environ(), secretValues...)
 		bridge, err := preset.ConnectMCPBridgeWithOptions(ctx, mcpSpecs, preset.MCPBridgeOptions{
