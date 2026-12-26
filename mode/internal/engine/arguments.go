@@ -68,7 +68,7 @@ func (s *jsExtractState) checkDepth(depth int, path valuePath) error {
 	return nil
 }
 
-func extractJSArgs(vm *goja.Runtime, objectProto *goja.Object, rawArgs []goja.Value, limits InputLimits) ([]any, error) {
+func extractJSArgs(vm *goja.Runtime, objectProto *goja.Object, rawArgs []goja.Value, limits InputLimits) (out []any, err error) {
 	if len(rawArgs) == 0 {
 		return []any{}, nil
 	}
@@ -78,11 +78,22 @@ func extractJSArgs(vm *goja.Runtime, objectProto *goja.Object, rawArgs []goja.Va
 		visiting:    make(map[*goja.Object]struct{}),
 	}
 	root := rootValuePath("arg")
-	out := make([]any, len(rawArgs))
+	out = make([]any, len(rawArgs))
 	// Let goja unwind a throwing getter or Proxy trap before constructing
 	// the TypeError. A bare Go recover can leave the VM in the getter's frame.
 	var path valuePath
-	var err error
+	// Try restores the caller's frame but re-panics on stack overflow. If
+	// this escapes an await continuation, the turn can lose its settlement.
+	// Leave interrupts and other panics to the normal runtime handling.
+	defer func() {
+		if rec := recover(); rec != nil {
+			if _, ok := rec.(*goja.StackOverflowError); !ok {
+				panic(rec)
+			}
+			out = nil
+			err = st.fail(ErrUnsupportedType, path, "stack overflow reading argument property; pass plain JSON data")
+		}
+	}()
 	if ex := vm.Try(func() {
 		for i, arg := range rawArgs {
 			path = root.index(i)
