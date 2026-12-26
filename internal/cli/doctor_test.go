@@ -96,7 +96,7 @@ func TestDoctorConfiguredModelAndRestrictedMCP(t *testing.T) {
 	if code := app.Run([]string{"doctor", "--mcp-config", config}); code != 0 || stderr.Len() != 0 || strings.Contains(out.String(), "private") {
 		t.Fatal("configured doctor failed or exposed private values")
 	}
-	requireDoctorOutput(t, out.String(), "PASS  model  Configured locally", "PASS  trust  Disabled", "SKIP  storage")
+	requireDoctorOutput(t, out.String(), "PASS  model  Configured locally", "PASS  trust  Disabled. doro mcp will refuse to start", "SKIP  storage")
 }
 
 func TestDoctorFlagsAndHelp(t *testing.T) {

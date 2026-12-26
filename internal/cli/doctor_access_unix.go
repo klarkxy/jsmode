@@ -4,10 +4,11 @@ package cli
 
 import "golang.org/x/sys/unix"
 
-func doctorDirectoryAccess(path string, create bool) bool {
-	access := uint32(unix.R_OK | unix.X_OK)
-	if create {
-		access |= unix.W_OK
+func doctorDirectoryAccess(path string, want doctorAccess) bool {
+	if want == doctorListWorkspace {
+		return unix.Access(path, unix.R_OK|unix.X_OK) == nil
 	}
-	return unix.Access(path, access) == nil
+	// Creating either a file or a subdirectory needs write and search
+	// permission. Listing the parent directory is unnecessary.
+	return unix.Access(path, unix.W_OK|unix.X_OK) == nil
 }
