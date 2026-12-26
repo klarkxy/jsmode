@@ -341,8 +341,17 @@ func extractPackageNameFromPath(id, pkgRoot string) string {
 	return ""
 }
 
+// A successful cyclic read pins the caller even before the target finishes.
+// A later change to the package entry must not redirect a read or reload.
+func (c *moduleCache) boundModule(key resolveKey) *cjsModule {
+	if entry := c.cache[c.resolvedIDs[key]]; entry != nil {
+		return entry
+	}
+	return c.cache[c.pendingIDs[key]]
+}
+
 func (m *moduleLoader) requireFrom(vm *goja.Runtime, key resolveKey) goja.Value {
-	if cached := m.cache[m.resolvedIDs[key]]; cached != nil {
+	if cached := m.boundModule(key); cached != nil {
 		return m.cachedExports(cached)
 	}
 	resolved, err := modules.Resolve(m.reg, key.fromID, key.fromPkgRoot, key.spec)
@@ -400,11 +409,11 @@ func (m *moduleLoader) loadResolved(vm *goja.Runtime, key resolveKey, resolved *
 	succeeded := false
 	defer func() {
 		if !succeeded {
-			delete(m.cache, resolved.ID)
+			// Constructing a GoError can reenter require before we publish
+			// anything. Only the reservation is unconditionally ours.
 			m.loadedCount--
 			m.totalBytes -= sourceBytes
 		}
-		m.finishCycleBindings(resolved.ID, succeeded)
 	}()
 
 	var exports goja.Value
@@ -430,15 +439,23 @@ func (m *moduleLoader) loadResolved(vm *goja.Runtime, key resolveKey, resolved *
 	return exports
 }
 
-// An initializing parent can be shared with a reload attempt. Keeping
-// pending bindings in each cache view isolates reads by failed candidates.
-func (c *moduleCache) finishCycleBindings(id string, succeeded bool) {
+// Only JS publishes a partial module. A nested reload may have replaced
+// the cache maps while sharing this initializing entry.
+func (c *moduleCache) finishJS(entry *cjsModule) {
+	if c.cache[entry.id] != entry {
+		return
+	}
+	if !entry.loaded {
+		delete(c.cache, entry.id)
+	}
 	for key, target := range c.pendingIDs {
-		if target != id {
+		if target != entry.id {
 			continue
 		}
-		if succeeded {
-			c.resolvedIDs[key] = id
+		// An exports getter may have committed a binding before the
+		// original cyclic read returned and recorded its pending ID.
+		if entry.loaded && c.resolvedIDs[key] == "" {
+			c.resolvedIDs[key] = entry.id
 		}
 		delete(c.pendingIDs, key)
 	}
@@ -543,10 +560,13 @@ func (m *moduleLoader) loadJS(vm *goja.Runtime, resolved *modules.ResolvedModule
 	modObj := entry.moduleObj
 	localRequire := m.makeRequireFunc(vm, entry)
 
-	// Publish partial exports for cycles. loadResolved evicts on failure.
+	// Publish partial exports for cycles and clean up only this instance.
 	m.cache[resolved.ID] = entry
 	m.loading = append(m.loading, resolved.ID)
-	defer func() { m.loading = m.loading[:len(m.loading)-1] }()
+	defer func() {
+		m.loading = m.loading[:len(m.loading)-1]
+		m.finishJS(entry)
+	}()
 
 	dir := path.Dir(resolved.ID)
 	_, err = fn(

@@ -1,12 +1,120 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
 
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
+
+func TestReloadFailedLoadPreservesReentrantModule(t *testing.T) {
+	for _, tc := range []struct{ name, broken, fixed string }{
+		{"a.js", "const =", "exports.n = 1"},
+		{"a.json", "{", `{"n":1}`},
+		{"native", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			extra := strings.Repeat(" ", len(tc.broken)+1)
+			reg := modules.NewStaticRegistry(reloadFiles{"extra.js": extra})
+			set := func(source string, n any) error {
+				if tc.name == "native" {
+					return reg.RegisterNative(tc.name, map[string]any{"n": n})
+				}
+				return reg.RegisterSource("/node_modules/"+tc.name, []byte(source))
+			}
+			if err := set(tc.broken, func() {}); err != nil {
+				t.Fatal(err)
+			}
+			r := reloadRuntime(t, reg, modules.Limits{MaxModules: 2, MaxTotalBytes: len(tc.fixed) + len(extra)})
+			repair := NewSyncFunc("repair", func(context.Context, []any) (any, error) {
+				return nil, set(tc.fixed, 1)
+			})
+			// goja assigns GoError.value before the failing require unwinds.
+			got := mustEval(t, r, `
+				let inner, failed = false
+				Object.defineProperty(Error.prototype, "value", {configurable: true, set() {
+					delete Error.prototype.value
+					inputs.repair()
+					inner = require(inputs.name)
+				}})
+				try { require(inputs.name) } catch { failed = true }
+				failed && inner?.n === 1 && require.list().length === 1 && require(inputs.name) === inner
+			`, map[string]any{"name": tc.name, "repair": repair})
+			m := r.modLoader
+			if got.Value != true || len(m.cache) != 1 || m.loadedCount != 1 || m.totalBytes != len(tc.fixed) {
+				t.Fatalf("reentrant identity=%v cache=%d count=%d bytes=%d", got.Value, len(m.cache), m.loadedCount, m.totalBytes)
+			}
+			// Both the last slot and every remaining byte must still be usable.
+			mustEval(t, r, `require("extra")`, nil)
+		})
+	}
+}
+
+func changePackageEntry(files reloadFiles) *HostFunc {
+	return NewSyncFunc("changeEntry", func(context.Context, []any) (any, error) {
+		files["pkg/package.json"] = `{"main":"next.js"}`
+		return nil, nil
+	})
+}
+
+func TestReloadCyclePinsCallerDuringInitialization(t *testing.T) {
+	files := reloadFiles{
+		"pkg/index.js": `
+			const caller = require("caller")
+			changeEntry()
+			try { caller.refresh() } catch (e) { exports.error = e.message }
+			exports.same = caller.read() === exports
+		`,
+		"pkg/next.js": `exports.version = 2`,
+		"caller.js": `
+			exports.seen = require("pkg")
+			exports.read = () => require("pkg")
+			exports.refresh = () => require.reload("pkg")
+		`,
+	}
+	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})
+	got := mustEval(t, r, `
+		globalThis.changeEntry = inputs.change
+		const next = require("pkg/next")
+		const first = require("pkg")
+		const caller = require("caller")
+		first.same && first.error.includes("still initializing") && caller.seen === first &&
+			caller.read() === first && require("pkg/next") === next
+	`, map[string]any{"change": changePackageEntry(files)})
+	if got.Value != true || len(r.modLoader.pendingIDs) != 0 {
+		t.Fatal("cyclic caller changed targets or reloaded the new package entry during initialization")
+	}
+}
+
+func TestReloadCyclePreservesBindingCommittedByGetter(t *testing.T) {
+	files := reloadFiles{
+		"caller.js":   `exports.read = () => require("pkg")`,
+		"pkg/next.js": `exports.version = 2`,
+		"pkg/index.js": `
+			const caller = require("caller")
+			Object.defineProperty(module, "exports", {get() {
+				if (!exports.next) {
+					changeEntry()
+					exports.next = caller.read()
+				}
+				return exports
+			}})
+			caller.read()
+		`,
+	}
+	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})
+	// The getter completes a second read before the first read returns.
+	got := mustEval(t, r, `
+		globalThis.changeEntry = inputs.change
+		const first = require("pkg")
+		first.next.version === 2 && require("caller").read() === first.next
+	`, map[string]any{"change": changePackageEntry(files)})
+	if got.Value != true {
+		t.Fatal("cycle completion overwrote the binding committed by the getter")
+	}
+}
 
 func TestReloadCyclePinsCallerAfterInitialization(t *testing.T) {
 	for _, tc := range []struct {

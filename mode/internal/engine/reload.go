@@ -23,7 +23,7 @@ func (m *moduleLoader) reloadFrom(vm *goja.Runtime, key resolveKey) goja.Value {
 	if m.reload != nil {
 		panic(vm.NewTypeError("require.reload() cannot be nested during reload"))
 	}
-	old := m.cache[m.resolvedIDs[key]]
+	old := m.boundModule(key)
 	if old != nil {
 		checkReloadable(vm, key.spec, old)
 	}
