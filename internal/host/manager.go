@@ -343,6 +343,8 @@ func (m *Manager) Acquire(ctx context.Context, key SessionKey, opts AcquireOptio
 // If the session is already busy with another foreground turn, Submit returns ErrSessionBusy.
 // If all MaxHotVMs slots are simultaneously busy executing foreground turns and a new VM
 // is required, Submit returns a retryable *PoolBusyError wrapping ErrPoolBusy.
+// If CloseSession or Close cancels a running turn, the returned error matches
+// ErrSessionClosed or ErrHostClosed respectively, mode.ErrClosed, and the VM error.
 func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, opts SubmitOptions) (SubmitResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -501,6 +503,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 
 	var (
 		postArchive  *archiveWork
+		closedBy     error
 		turnNum      int
 		finalState   SessionState
 		finalVMID    = vm.id
@@ -551,10 +554,9 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 			busyReleased = true
 			finalState = s.state
 			if submitErr != nil && ctx.Err() == nil {
+				closedBy = ErrSessionClosed
 				if m.closed {
-					submitErr = errors.Join(ErrHostClosed, submitErr)
-				} else {
-					submitErr = errors.Join(ErrSessionClosed, submitErr)
+					closedBy = ErrHostClosed
 				}
 			}
 			return
@@ -611,6 +613,17 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 		}
 		finalState = s.state
 	})
+
+	if closedBy != nil {
+		// Cancellation can reach Submit before VM.Close. Keep the VM's original
+		// interruption and classify the close in either order, outside m.mu.
+		canceled := errors.Is(submitErr, context.Canceled) || errors.Is(submitErr, mode.ErrCanceled)
+		if canceled && !errors.Is(submitErr, mode.ErrClosed) {
+			submitErr = errors.Join(closedBy, mode.ErrClosed, submitErr)
+		} else {
+			submitErr = errors.Join(closedBy, submitErr)
+		}
+	}
 
 	switch scheduledAct {
 	case postTurnClose:
