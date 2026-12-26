@@ -141,21 +141,24 @@ func (r *Runtime) describeCapability(id string) (string, bool) {
 		switch c.Source {
 		case "builtin":
 			detail = "Window global: " + c.Name
+		case "function":
+			// The ID passed the visible catalog check. Fetch the longer notes
+			// only for the selected export, without binding or loading it.
+			if mod, ok := r.modLoader.reg.LookupNative(c.Module); ok && mod != nil {
+				if fn := hostFunction(mod.Exports[c.Name]); fn != nil && fn.detail != "" {
+					detail += "\n" + trimToUTF8Bytes(fn.detail, maxHelpBytes)
+				}
+			}
 		case "package":
 			detail = "VM startup snapshot. Confirm with require(" + jsStringLiteral(c.Module) + "); use a new VM to rescan packages."
 		case "module":
 			detail = "require(" + jsStringLiteral(c.Module) + ")"
 		}
 		line := fmt.Sprintf("%s (%s) [%s] · %s", c.Name, c.Source, c.Status, c.Module)
-		for _, s := range []string{c.Summary, trimToUTF8Bytes(detail, maxHelpBytes)} {
-			if s != "" {
-				line += "\n" + s
-			}
+		if c.Summary != "" {
+			line += "\n" + c.Summary
 		}
-		if result, cut := truncateUTF8(line, maxHelpBytes-48); cut {
-			return result + "\n[help truncated]", true
-		}
-		return line, true
+		return joinHelp(line, detail), true
 	}
 	return "", false
 }

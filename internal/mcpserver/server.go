@@ -442,6 +442,15 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	toolDesc, serverInstructions := describeMCPCapabilities(reg, hasLocalModules, virtualModules, cfg.Presets, cfg.MCPServerNames)
+	if cfg.ModuleFactory != nil {
+		// The factory replaces the startup registry. It may vary by session.
+		toolDesc, serverInstructions = describeMCPCapabilities(nil, false, nil, nil, nil)
+		toolDesc = "Capabilities vary by window. Use help.search(query). " + toolDesc
+	} else if summary := preset.CapabilitySummary(reg, redact); summary != "" {
+		toolDesc = summary + " " + toolDesc
+		serverInstructions = summary + " " + serverInstructions
+	}
+	toolDesc, serverInstructions = redact(toolDesc), redact(serverInstructions)
 
 	s.mcpServer = mcp.NewServer(&mcp.Implementation{
 		Name:    "doro",
@@ -532,6 +541,9 @@ func describeMCPCapabilities(reg mode.ModuleRegistry, hasModulesDir bool, virtua
 
 	if len(mountParts) > 0 {
 		mounted := strings.Join(mountParts, ", ")
+		if len(mounted) > 512 {
+			mounted = "registered modules (see help.search(query))"
+		}
 		toolDesc = fmt.Sprintf(
 			"Execute JavaScript in a powerful, open-ended doro window with require() access to %s. "+
 				"%s Call help() or require.available() inside the window to inspect available capabilities. "+
