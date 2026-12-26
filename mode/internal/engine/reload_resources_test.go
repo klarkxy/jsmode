@@ -176,6 +176,15 @@ func TestReloadInterruptKeepsOldModule(t *testing.T) {
 	}
 }
 
+func TestReloadKeepsExternalRejectionLocation(t *testing.T) {
+	r := reloadRuntime(t, modules.NewStaticRegistry(nil), modules.Limits{})
+	_, err := r.Eval(t.Context(), `await Promise.reject({stack: "Error: remote\n    at run (/srv/app.js:42:7)"})`, nil)
+	var ev *EvalError
+	if !errors.As(err, &ev) || ev.Filename != "/srv/app.js" || ev.Line != 42 || ev.Column != 7 {
+		t.Fatalf("unwrapped external frame: %+v", ev)
+	}
+}
+
 func TestReloadStackLocationsAcrossVersions(t *testing.T) {
 	files := reloadFiles{"demo.js": "exports.fail = () => {\n\n\nthrow Error('old')\n}"}
 	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})

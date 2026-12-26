@@ -1784,7 +1784,12 @@ func (r *Runtime) parseJSStackString(stackStr string) []StackFrame {
 			continue
 		}
 		fname := strings.Join(parts[:len(parts)-2], ":")
-		ln = r.sourceLine(fname, ln)
+		// Textual stacks can come from outside the VM. An absolute path
+		// alone is not evidence of the CommonJS wrapper. Only compensate
+		// the package namespace or a turn whose wrapper the runtime owns.
+		if !strings.HasPrefix(fname, "/") || strings.HasPrefix(fname, "/node_modules/") {
+			ln = r.sourceLine(fname, ln)
+		}
 		frames = append(frames, StackFrame{
 			FuncName: funcName,
 			Filename: fname,
