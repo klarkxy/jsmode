@@ -293,3 +293,144 @@ func TestDoctorSharedSummary(t *testing.T) {
 		}
 	}
 }
+
+type doctorDeclaredPreset struct {
+	preset.FuncPreset
+	owned, conflicts []string
+}
+
+func (p doctorDeclaredPreset) OwnedModules() []string                    { return p.owned }
+func (p doctorDeclaredPreset) PromptSection(preset.PromptContext) string { return "" }
+func (p doctorDeclaredPreset) ConflictingPresets() []string              { return p.conflicts }
+
+func registerDoctorPreset(t *testing.T, app *App, name string, owned, conflicts []string) {
+	t.Helper()
+	p := doctorDeclaredPreset{
+		FuncPreset: preset.FuncPreset{
+			PresetName: name,
+			ApplyFunc: func(context.Context, preset.ApplyOptions, *mode.StaticRegistry) error {
+				t.Fatal("doctor applied a custom preset")
+				return nil
+			},
+		},
+		owned: owned, conflicts: conflicts,
+	}
+	if err := app.Presets.Register(p); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDoctorDeclaredModuleNames(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		owned []string
+		want  string
+	}{
+		{"reserved", []string{"\u2003session\t"}, "Preset name conflict"},
+		{"builtin", []string{" fs "}, "Preset name conflict"},
+		{"same preset", []string{"private-x", " private-x "}, "Preset name conflict"},
+		{"other preset", []string{" private-other "}, "Preset name conflict"},
+		{"downstream root", []string{" mcp "}, "downstream MCP namespace"},
+		{"downstream module", []string{" mcp/private-svc "}, "downstream MCP module names conflict"},
+		{"local", []string{" private-local "}, "Local module name conflict"},
+		{"blank", []string{" \t "}, "Invalid preset module name"},
+		{"invalid segment", []string{" private/../bad "}, "Invalid preset module name"},
+		{"valid subpath", []string{" private/nested "}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, _, _ := doctorFixture(t)
+			registerDoctorPreset(t, app, "private-a", tc.owned, nil)
+			registerDoctorPreset(t, app, "private-b", []string{"private-other"}, nil)
+			flags := DefaultCommonFlagsForMode(ModeMCP)
+			flags.Presets = []string{"private-a", "readonly", "private-b"}
+			flags.MCPServers = []string{"private-svc=stdio:private"}
+			flags.ModulesDir = t.TempDir()
+			if err := os.WriteFile(filepath.Join(flags.ModulesDir, "private-local.js"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			for _, trusted := range []bool{true, false} {
+				flags.TrustMode = trusted
+				_, problem := app.readDoctorCapabilities(flags)
+				if (tc.want == "") != (problem == "") || !strings.Contains(problem, tc.want) || strings.Contains(problem, "private") {
+					t.Errorf("trust=%t: unexpected or sensitive diagnostic %q, want %q", trusted, problem, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestDoctorMutuallyExclusivePresets(t *testing.T) {
+	for _, tc := range []struct {
+		first, second string
+		builtin       bool
+	}{
+		{"private-a", "private-b", false},
+		{"coding", "readonly", false}, // Host replacements can reuse built-in names.
+		{"readonly", "coding", true},
+	} {
+		app, _, _ := doctorFixture(t)
+		if !tc.builtin {
+			app.Presets = preset.NewRegistry()
+			registerDoctorPreset(t, app, tc.first, nil, []string{tc.second})
+			registerDoctorPreset(t, app, tc.second, nil, nil)
+		}
+		flags := DefaultCommonFlagsForMode(ModeMCP)
+		flags.Presets = []string{tc.first, tc.second}
+		_, problem := app.readDoctorCapabilities(flags)
+		if !strings.Contains(problem, "Conflicting presets") || strings.Contains(problem, "private") ||
+			strings.Contains(problem, "filesystem") != tc.builtin || (!tc.builtin && !strings.Contains(problem, "mutually exclusive")) {
+			t.Errorf("builtin=%t: unexpected remedy %q", tc.builtin, problem)
+		}
+	}
+}
+
+func TestDoctorTrustOnlyRestrictsCatalogNames(t *testing.T) {
+	app, out, _ := doctorFixture(t)
+	registerDoctorPreset(t, app, "private-custom", []string{" private-name "}, nil)
+	flags := DefaultCommonFlagsForMode(ModeMCP)
+	flags.Presets = []string{"coding", "private-custom"}
+	flags.MCPServers = []string{"private-svc=stdio:private"}
+	flags.ModulesDir = t.TempDir()
+	// The shared ID budget includes the source and two copies of the name.
+	// Both filenames fit on disk, but only the 188-byte name fits the catalog.
+	short := strings.Repeat("界", 62) + "ab"
+	for _, name := range []string{short, short + "c"} {
+		if err := os.WriteFile(filepath.Join(flags.ModulesDir, name+".js"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	trusted, problem := app.readDoctorCapabilities(flags)
+	if problem != "" || trusted.local != 2 || trusted.visible != 6 || trusted.filtered != 1 || trusted.unverifiedNames != 3 {
+		t.Fatalf("trusted snapshot: %+v, problem %q", trusted, problem)
+	}
+	flags.TrustMode = false
+	restricted, problem := app.readDoctorCapabilities(flags)
+	if problem != "" || restricted.restricted != trusted.visible || restricted.visible != 0 || restricted.summaryBytes != 0 {
+		t.Fatalf("restricted snapshot: %+v, problem %q", restricted, problem)
+	}
+	report := doctorReport{out: out}
+	report.capabilities(restricted, problem)
+	requireDoctorOutput(t, out.String(), "0 visible, 6 restricted", "1 filtered", "3 unverified")
+	if strings.Contains(out.String(), "private") || strings.Contains(out.String(), short) {
+		t.Fatal("private name in report")
+	}
+
+	// Filtering must not hide a real collision.
+	registerDoctorPreset(t, app, "private-shadow", []string{short + "c"}, nil)
+	flags.Presets = append(flags.Presets, "private-shadow")
+	if _, problem := app.readDoctorCapabilities(flags); !strings.Contains(problem, "Local module name conflict") {
+		t.Fatalf("missed filtered name conflict: %q", problem)
+	}
+}
+
+func TestDoctorRestrictedCatalogEncoding(t *testing.T) {
+	// Windows filenames cannot preserve malformed UTF-8. Pass the frozen
+	// package list directly so this boundary is exercised on every platform.
+	c := doctorCapabilities{trustRestricted: true}
+	if problem := c.inspectRestricted(nil, doctorPackages{"valid", "invalid-\xff"}); problem != "" {
+		t.Fatal(problem)
+	}
+	if c.restricted != 1 || c.filtered != 1 || c.visible != 0 {
+		t.Fatalf("unexpected counts: %+v", c)
+	}
+}

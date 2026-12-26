@@ -15,11 +15,12 @@ import (
 // Only counts leave discovery. Names, descriptions, summaries, loader errors
 // and the paths returned by PATH lookup can all contain private data.
 type doctorCapabilities struct {
-	presets, downstream, local   int
-	visible, restricted, unknown int
-	cli, onPath, missing         int
-	summaryBytes                 int
-	trustRestricted              bool
+	presets, downstream, local     int
+	visible, restricted, filtered  int
+	customPresets, unverifiedNames int
+	cli, onPath, missing           int
+	summaryBytes                   int
+	trustRestricted                bool
 }
 
 // Freeze the name scan for both catalog consumers. Even CommonJS resolution
@@ -29,10 +30,30 @@ type doctorPackages []string
 func (p doctorPackages) ListPackages() []string    { return p }
 func (doctorPackages) Load(string) ([]byte, error) { return nil, mode.ErrModuleNotFound }
 
+// A host can replace either built-in with a preset of the same name.
+func doctorBuiltinName(p preset.Preset) string {
+	switch p.(type) {
+	case preset.CodingPreset, *preset.CodingPreset:
+		return preset.CodingPresetName
+	case preset.ReadOnlyPreset, *preset.ReadOnlyPreset:
+		return preset.ReadOnlyPresetName
+	}
+	return ""
+}
+
 func (a *App) readDoctorCapabilities(flags CommonFlags) (doctorCapabilities, string) {
 	var c doctorCapabilities
-	presets, err := a.presetRegistry().Resolve(flags.Presets)
+	registry := a.presetRegistry()
+	presets, err := registry.Resolve(flags.Presets)
 	if errors.Is(err, preset.ErrPresetConflict) {
+		// Resolve does not identify the conflicting pair structurally. Only
+		// specialize the remedy when all selections are known built-ins.
+		for _, name := range flags.Presets {
+			p, _ := registry.Get(name)
+			if doctorBuiltinName(p) == "" {
+				return c, "Conflicting presets. Check the selection and remove mutually exclusive presets."
+			}
+		}
 		return c, "Conflicting presets. Choose one filesystem preset."
 	}
 	if err != nil {
@@ -45,36 +66,48 @@ func (a *App) readDoctorCapabilities(flags CommonFlags) (doctorCapabilities, str
 	c.presets, c.downstream, c.cli = len(presets), len(servers), len(flags.CLI)
 	c.trustRestricted = CheckTrustMode(ModeMCP, flags.TrustMode, presets) != nil
 
-	// Reserve names for conflict checks even when a source is restricted or
-	// unverified. A declaration alone does not put a tool in the task index.
-	names := map[string]bool{"session": true}
-	var builtins []string
+	// Register names without exports to use the same normalization and
+	// validation as Apply. RegisterNative replaces duplicates, so compare
+	// the resulting set with the number of declarations.
+	declared := mode.NewStaticRegistry(nil)
+	var declaredCount int
+	var builtins, builtinNative, builtinPackages []string
 	for _, p := range presets {
 		var owned []string
 		if provider, ok := p.(preset.PromptProvider); ok {
 			owned = provider.OwnedModules()
 		}
-		switch p.(type) {
-		case preset.CodingPreset, *preset.CodingPreset:
-			builtins = append(builtins, preset.CodingPresetName)
-			owned = append(owned, "$", "process") // OwnedModules lists native modules only.
-		case preset.ReadOnlyPreset, *preset.ReadOnlyPreset:
-			builtins = append(builtins, preset.ReadOnlyPresetName)
-		default:
-			c.unknown++
+		if name := doctorBuiltinName(p); name != "" {
+			builtins = append(builtins, name)
+			builtinNative = append(builtinNative, owned...)
+			if name == preset.CodingPresetName {
+				builtinPackages = []string{"$", "process"} // OwnedModules lists only native modules.
+			}
+		} else {
+			c.customPresets++
+			c.unverifiedNames += len(owned)
 		}
 		for _, name := range owned {
-			if names[name] {
-				return c, "Preset name conflict. Remove overlapping module declarations."
+			if err := declared.RegisterNative(name, nil); err != nil {
+				return c, "Invalid preset module name. Check the preset's module declarations."
 			}
-			names[name] = true
+			declaredCount++
 		}
+	}
+	modules := declared.ListNative()
+	names := map[string]bool{"session": true}
+	for _, name := range append(modules, builtinPackages...) {
+		names[name] = true
+	}
+	if len(names) != 1+declaredCount+len(builtinPackages) {
+		return c, "Preset name conflict. Remove overlapping module declarations."
 	}
 	if len(servers) > 0 {
 		if names["mcp"] {
 			return c, "Preset conflicts with the downstream MCP namespace."
 		}
 		names["mcp"] = true
+		c.unverifiedNames += 1 + len(servers) // bridge root and one module per server
 		for _, server := range servers {
 			if names["mcp/"+server.Name] {
 				return c, "Preset and downstream MCP module names conflict."
@@ -98,15 +131,29 @@ func (a *App) readDoctorCapabilities(flags CommonFlags) (doctorCapabilities, str
 		c.local = len(packages)
 	}
 	if c.trustRestricted {
-		c.restricted = len(names) - 1 // exclude the named window's session module
-		return c, ""
+		problem := c.inspectRestricted(builtinNative, append(packages, builtinPackages...))
+		return c, problem
 	}
-
 	if len(builtins) == 0 && len(packages) == 0 {
 		return c, ""
 	}
 	problem := c.inspectCatalog(flags, builtins, packages, a)
+	c.filtered = len(builtinNative) + len(builtinPackages) + len(packages) - c.visible
 	return c, problem
+}
+
+// Check catalog eligibility without applying a preset or looking up commands.
+// Only built-in declarations and the frozen package names can be verified.
+func (c *doctorCapabilities) inspectRestricted(native []string, packages doctorPackages) string {
+	reg := mode.NewStaticRegistry(packages)
+	for _, name := range native {
+		if err := reg.RegisterNative(name, nil); err != nil {
+			return "Invalid built-in module name. Check this build."
+		}
+	}
+	c.restricted = c.countCatalog(reg)
+	c.filtered = len(native) + len(packages) - c.restricted
+	return ""
 }
 
 func (c *doctorCapabilities) inspectCatalog(flags CommonFlags, builtins []string, packages doctorPackages, a *App) string {
@@ -124,10 +171,17 @@ func (c *doctorCapabilities) inspectCatalog(flags CommonFlags, builtins []string
 	if err := addCLIMetadata(snapshot.Registry, flags, scrubber); err != nil {
 		return "Check CLI commands, descriptions and duplicate aliases."
 	}
-	for _, item := range mode.Capabilities(snapshot.Registry) {
+	c.visible = c.countCatalog(snapshot.Registry)
+	c.summaryBytes = len(preset.CapabilitySummary(snapshot.Registry, scrubber.Redact))
+	return ""
+}
+
+func (c *doctorCapabilities) countCatalog(reg *mode.StaticRegistry) int {
+	var modules int
+	for _, item := range mode.Capabilities(reg) {
 		switch item.Source {
 		case "module", "package":
-			c.visible++
+			modules++
 		case "cli":
 			switch item.Status {
 			case "on_path":
@@ -137,8 +191,7 @@ func (c *doctorCapabilities) inspectCatalog(flags CommonFlags, builtins []string
 			}
 		}
 	}
-	c.summaryBytes = len(preset.CapabilitySummary(snapshot.Registry, scrubber.Redact))
-	return ""
+	return modules
 }
 
 func (r *doctorReport) capabilities(c doctorCapabilities, problem string) {
@@ -154,8 +207,8 @@ func (r *doctorReport) capabilities(c doctorCapabilities, problem string) {
 	}
 	r.pass("capabilities", fmt.Sprintf("Registered locally (presets=%d, downstream=%d, local modules=%d, CLI=%d). No conflicts among inspected names.",
 		c.presets, c.downstream, c.local, c.cli))
-	if c.unknown != 0 {
-		r.skip("preset names", fmt.Sprintf("%d custom presets unverified. Only declared names checked for conflicts.", c.unknown))
+	if c.customPresets != 0 {
+		r.skip("preset names", fmt.Sprintf("%d custom presets unverified. Only declared names checked for conflicts.", c.customPresets))
 	}
 	if c.downstream != 0 {
 		r.skip("downstream", "Unverified. Server names checked for conflicts only. No tools queried.")
@@ -164,6 +217,9 @@ func (r *doctorReport) capabilities(c doctorCapabilities, problem string) {
 		r.skip("visibility", fmt.Sprintf("0 visible, %d restricted by MCP trust policy.", c.restricted))
 	} else {
 		r.pass("visibility", fmt.Sprintf("%d module names visible in the offline catalog.", c.visible))
+	}
+	if c.filtered+c.unverifiedNames > 0 {
+		r.skip("module names", fmt.Sprintf("%d filtered by the catalog, %d unverified.", c.filtered, c.unverifiedNames))
 	}
 	if c.onPath > 0 {
 		r.pass("CLI discovery", fmt.Sprintf("on_path=%d at startup. Execution unverified.", c.onPath))
