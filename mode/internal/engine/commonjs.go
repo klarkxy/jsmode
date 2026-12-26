@@ -24,6 +24,7 @@ type cjsModule struct {
 	id          string
 	packageRoot string
 	moduleObj   *goja.Object
+	native      *modules.NativeModule // registration bound to this instance
 	loaded      bool
 }
 
@@ -76,7 +77,7 @@ func snapshotAvailableModules(reg modules.Registry) []modules.ModuleInfo {
 		return nil
 	}
 	if al, ok := reg.(modules.AvailableLister); ok {
-		return al.ListAvailable()
+		return sortedModuleInfos(slices.Clone(al.ListAvailable()))
 	}
 	native := reg.ListNative()
 	out := make([]modules.ModuleInfo, 0, len(native))
@@ -91,7 +92,7 @@ func snapshotAvailableModules(reg modules.Registry) []modules.ModuleInfo {
 			Description: desc,
 		})
 	}
-	return out
+	return sortedModuleInfos(out)
 }
 
 func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja.Value {
@@ -191,38 +192,42 @@ func (m *moduleLoader) isAvailableLoaded(info modules.ModuleInfo) bool {
 }
 
 func (m *moduleLoader) listAvailableInfos() []modules.ModuleInfo {
-	// For in-memory *modules.StaticRegistry, combine live in-memory native registrations
-	// (no external I/O) with the off-loop precomputed virtual package list so post-New
-	// RegisterNative* calls stay consistent across require(), help(), and require.available().
+	return m.availableInfos(nil)
+}
+
+func (m *moduleLoader) availableInfos(scope *evalScope) []modules.ModuleInfo {
+	if scope.catalogCanceled() {
+		return nil
+	}
+	// Only a direct StaticRegistry advertises live native registrations.
+	// Package visibility remains the off-loop startup snapshot.
 	if sr, ok := m.reg.(*modules.StaticRegistry); ok && sr != nil {
-		seen := make(map[string]modules.ModuleInfo, len(m.cachedPackages)+8)
+		seen := modules.NativeCatalogInfo(sr, scope.catalogCanceled)
 		for _, pkg := range m.cachedPackages {
-			seen[pkg.Name] = pkg
-		}
-		for _, name := range sr.ListNative() {
-			desc := ""
-			if nm, ok := sr.LookupNative(name); ok && nm != nil {
-				desc = nm.Description
+			if scope.catalogCanceled() {
+				return nil
 			}
-			seen[name] = modules.ModuleInfo{
-				Name:        name,
-				Kind:        "native",
-				Description: desc,
+			if _, native := seen[pkg.Name]; !native || m.resolvedPackage(pkg.Name) {
+				seen[pkg.Name] = pkg
 			}
 		}
 		out := make([]modules.ModuleInfo, 0, len(seen))
 		for _, info := range seen {
+			if scope.catalogCanceled() {
+				return nil
+			}
+			if entry := m.cache["native:"+info.Name]; info.Kind == "native" && entry != nil && entry.native != nil {
+				info.Description = entry.native.Description
+			}
 			out = append(out, info)
 		}
-		slices.SortFunc(out, func(a, b modules.ModuleInfo) int {
-			return strings.Compare(a.Name, b.Name)
-		})
-		return out
+		if scope.catalogCanceled() {
+			return nil
+		}
+		return sortedModuleInfos(out)
 	}
 	if m.hasCachedAvailable {
-		out := make([]modules.ModuleInfo, len(m.cachedAvailable))
-		copy(out, m.cachedAvailable)
-		return out
+		return m.cachedAvailable
 	}
 	return snapshotAvailableModules(m.reg)
 }
@@ -436,6 +441,7 @@ func (m *moduleLoader) loadNative(vm *goja.Runtime, resolved *modules.ResolvedMo
 
 	m.cache[resolved.ID] = &cjsModule{
 		id:        resolved.ID,
+		native:    resolved.Native,
 		moduleObj: modObj,
 		loaded:    true,
 	}

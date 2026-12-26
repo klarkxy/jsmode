@@ -33,7 +33,7 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 				line += ": " + info.Description
 			}
 			if info.Kind == "native" && r.modLoader.reg != nil {
-				if nm, ok := r.modLoader.reg.LookupNative(info.Name); ok && nm != nil && len(nm.Exports) > 0 {
+				if nm, ok := r.modLoader.catalogNative(info.Name); ok && nm != nil && len(nm.Exports) > 0 {
 					keys := make([]string, 0, len(nm.Exports))
 					for k := range nm.Exports {
 						keys = append(keys, k)
@@ -112,7 +112,7 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 			return fmt.Sprintf("%s: unavailable — %s", name, reason)
 		}
 		if r.modLoader != nil && r.modLoader.reg != nil {
-			if nm, ok := r.modLoader.reg.LookupNative(name); ok && nm != nil {
+			if nm, ok := r.modLoader.catalogNative(name); ok && nm != nil {
 				return r.formatNativeModuleSpecHelp(nm)
 			}
 			if mod, ok := r.modLoader.lookupLoadedPackage(name); ok && mod.moduleObj != nil {

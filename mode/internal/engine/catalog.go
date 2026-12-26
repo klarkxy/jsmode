@@ -14,12 +14,52 @@ import (
 // Capabilities builds a host-side catalog. Inside a VM, use the same logic
 // with listAvailableInfos to avoid probing the filesystem on the event loop.
 func Capabilities(reg modules.Registry) []modules.Capability {
-	return catalog(reg, snapshotAvailableModules(reg), nil)
+	return catalog(func(name string) (*modules.NativeModule, bool) {
+		return modules.LookupCatalogNative(reg, name)
+	}, snapshotAvailableModules(reg), nil)
 }
 
 func (m *moduleLoader) capabilities() []modules.Capability {
 	scope := m.rt.getScope(m.rt.loop.CurrentExecScope())
-	return catalog(m.reg, m.listAvailableInfos(), scope)
+	return catalog(m.catalogNative, m.availableInfos(scope), scope)
+}
+
+func (s *evalScope) catalogCanceled() bool {
+	return s != nil && s.aborted.Load()
+}
+
+// Sort an owned slice before spending the VM budget. For repeated names,
+// prefer native over package, then the lexically first public description.
+func sortedModuleInfos(infos []modules.ModuleInfo) []modules.ModuleInfo {
+	slices.SortFunc(infos, func(a, b modules.ModuleInfo) int {
+		if a.Name != b.Name {
+			return strings.Compare(a.Name, b.Name)
+		}
+		if a.Kind != b.Kind {
+			return strings.Compare(a.Kind, b.Kind)
+		}
+		return strings.Compare(a.Description, b.Description)
+	})
+	return slices.CompactFunc(infos, func(a, b modules.ModuleInfo) bool { return a.Name == b.Name })
+}
+
+// A top-level require(name) may already resolve to a package even after a
+// native registration. Loading a subpath or a nested dependency is different.
+func (m *moduleLoader) resolvedPackage(name string) bool {
+	entry := m.cache[m.resolvedIDs[resolveKey{spec: name}]]
+	return entry != nil && entry.loaded && entry.native == nil
+}
+
+func (m *moduleLoader) catalogNative(name string) (*modules.NativeModule, bool) {
+	if m.resolvedPackage(name) {
+		return nil, false
+	}
+	if entry := m.cache["native:"+name]; entry != nil && entry.native != nil {
+		// Reuse the registration that created this instance, including its
+		// live Discover callback. Do not inspect mutable JavaScript exports.
+		return entry.native, true
+	}
+	return modules.LookupCatalogNative(m.reg, name)
 }
 
 func jsStringLiteral(s string) string {
@@ -27,13 +67,13 @@ func jsStringLiteral(s string) string {
 	return string(raw)
 }
 
-func catalog(reg modules.Registry, visible []modules.ModuleInfo, scope *evalScope) []modules.Capability {
+func catalog(lookup func(string) (*modules.NativeModule, bool), visible []modules.ModuleInfo, scope *evalScope) []modules.Capability {
 	var out []modules.Capability
 	// A host may expose many adapters. Bound synchronous VM work and signal
 	// incomplete coverage explicitly rather than silently cutting the catalog.
 	const maxItems = 8192
 	partial := false
-	stop := func() bool { return len(out) >= maxItems || scope != nil && scope.aborted.Load() }
+	stop := func() bool { return len(out) >= maxItems || scope.catalogCanceled() }
 	add := func(module string, op modules.Operation) {
 		if (op.Name == "" && op.Source != "function") || op.Source == "" || strings.Contains(op.Source, ":") {
 			return
@@ -77,11 +117,16 @@ func catalog(reg modules.Registry, visible []modules.ModuleInfo, scope *evalScop
 			partial = true
 			continue
 		}
+		mod, ok := lookup(name)
 		if info.Kind != "native" {
+			// A wrapper can expose a startup package, then privately shadow it
+			// with a native module. Neither source may be advertised as that package.
+			if ok {
+				continue
+			}
 			add(name, modules.Operation{Source: "package", Name: name, Summary: info.Description, Status: "snapshot"})
 			continue
 		}
-		mod, ok := reg.LookupNative(name)
 		if !ok || mod == nil {
 			continue
 		}
