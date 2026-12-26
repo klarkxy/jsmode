@@ -1,6 +1,7 @@
 package timings
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strings"
+	"unicode"
 
 	"github.com/klarkxy/doro/internal/mcpserver"
 )
@@ -96,13 +99,92 @@ func (h hostCall) matches(m *Call) bool {
 		(h.Result != nil && m.expected != nil && *h.Result == *m.expected))
 }
 
+func (h hostCall) validDurations() bool {
+	if h.Elapsed == nil || *h.Elapsed < 0 || (h.Wait != nil && (*h.Wait < 0 || *h.Wait > *h.Elapsed)) {
+		return false
+	}
+	// Two non-negative int64 values fit in uint64. Truncate only after
+	// adding the disjoint phases, just as the handler clock does.
+	var totalUS uint64
+	for _, us := range []*int64{h.Lookup, h.Active} {
+		if us != nil {
+			if *us < 0 {
+				return false
+			}
+			totalUS += uint64(*us)
+		}
+	}
+	return h.Handler == nil || (*h.Handler >= 0 && totalUS/1000 <= uint64(*h.Handler))
+}
+
+// Match encoding/json's case-insensitive field lookup, including Unicode
+// aliases such as the long s. Use the smallest rune in each simple fold set.
+func foldHostLetter(r rune) rune {
+	for {
+		next := unicode.SimpleFold(r)
+		if next <= r {
+			return next
+		}
+		r = next
+	}
+}
+
+// Check keys before decoding into structs, where later values can replace
+// earlier ones. The only containers in a report are the root, calls and each call.
+func uniqueHostFields(d *json.Decoder, depth int) bool {
+	token, err := d.Token()
+	if err != nil {
+		return false
+	}
+	delim, container := token.(json.Delim)
+	if !container {
+		return true
+	}
+	if depth >= 3 {
+		return false
+	}
+	seen := map[string]bool{}
+	for d.More() {
+		if delim == '{' {
+			token, err := d.Token()
+			key, ok := token.(string)
+			if err != nil || !ok {
+				return false
+			}
+			key = strings.Map(foldHostLetter, key)
+			if seen[key] {
+				return false
+			}
+			seen[key] = true
+		}
+		if !uniqueHostFields(d, depth+1) {
+			return false
+		}
+	}
+	_, err = d.Token()
+	return err == nil
+}
+
+func decodeHost(src io.Reader, run *hostRun) bool {
+	var raw bytes.Buffer
+	tokens := json.NewDecoder(io.TeeReader(src, &raw))
+	tokens.UseNumber()
+	if !uniqueHostFields(tokens, 0) {
+		return false
+	}
+	if _, err := tokens.Token(); err != io.EOF {
+		return false
+	}
+	d := json.NewDecoder(&raw)
+	d.DisallowUnknownFields()
+	return d.Decode(run) == nil
+}
+
 // CompareHost accepts whole tasks only. The paired stdio subset always uses
 // the recorder-off variant. Host measurements never fill missing stdio data.
 func (r *Report) CompareHost(src io.Reader) error {
 	var run hostRun
-	d := json.NewDecoder(src)
-	d.DisallowUnknownFields()
-	if err := d.Decode(&run); err != nil || d.Decode(new(any)) != io.EOF {
+	if !decodeHost(src, &run) {
 		return errors.New("invalid host report; check fields against the timing README")
 	}
 	label := regexp.MustCompile(`^[A-Za-z0-9._+-]{1,80}$`)
@@ -117,9 +199,7 @@ func (r *Report) CompareHost(src io.Reader) error {
 	byID := map[string]*hostCall{}
 	for i := range run.Calls {
 		h := &run.Calls[i]
-		if byID[h.ID] != nil || h.Elapsed == nil || *h.Elapsed < 0 ||
-			(h.Wait != nil && (*h.Wait < 0 || *h.Wait > *h.Elapsed)) ||
-			(h.Handler != nil && ((h.Active != nil && *h.Active/1000 > *h.Handler) || (h.Lookup != nil && *h.Lookup/1000 > *h.Handler))) {
+		if byID[h.ID] != nil || !h.validDurations() {
 			return errors.New("duplicate host ID or invalid duration/bytes")
 		}
 		byID[h.ID] = h
