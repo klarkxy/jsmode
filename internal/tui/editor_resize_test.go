@@ -533,3 +533,34 @@ func TestReadlineUndoTransposedTab(t *testing.T) {
 		}
 	}
 }
+
+func TestReadlineFitTabAfterQuoteOrUndo(t *testing.T) {
+	for _, key := range []string{keys.CtrlV, keys.CtrlQ, keys.CtrlZ, keys.CtrlUnderbar} {
+		var out bytes.Buffer
+		p := &resizePilot{}
+		p.Width, p.Text = 3, []string{"abc\t", keys.CtrlT, key, keys.Enter}
+		if key == keys.CtrlV || key == keys.CtrlQ {
+			p.Width, p.Text = 80, []string{"abc", key, "\t", keys.Enter}
+		}
+		p.OnGetKey = func(pilot *auto.Pilot) error {
+			switch pilot.Text[0] {
+			case "\t":
+				p.resize(3, 24) // Still waiting for the quoted key.
+				fallthrough
+			case keys.CtrlZ, keys.CtrlUnderbar:
+				out.Reset()
+			case keys.Enter:
+				if !strings.Contains(StripANSI(out.String()), "c ") {
+					t.Errorf("key %q: missing two-column suffix before Enter: %q", key, out.String())
+				}
+			}
+			return nil
+		}
+		ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+		got, err := ed.ReadLine(t.Context(), "user > ")
+		ed.Close()
+		if err != nil || got != "abc\t" {
+			t.Fatalf("key %q: got %q, err=%v", key, got, err)
+		}
+	}
+}

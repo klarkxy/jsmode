@@ -190,14 +190,14 @@ func (t *promptTTY) GetKey() (string, error) {
 	t.mu.Unlock()
 
 	if b := t.buffer; b != nil && err == nil {
-		switch key {
-		case keys.Right, keys.CtrlF:
+		switch b.LookupCommand(key) {
+		case readline.CmdForwardChar, readline.CmdForwardCharOrAcceptPredict:
 			// ForwardChar drops at most two cells. Bring the entire next
 			// cell into view before the command writes directly.
 			if b.Cursor < len(b.Buffer) && b.GetWidthBetween(b.ViewStart, b.Cursor+1) > b.ViewWidth() {
 				b.RepaintAfterPrompt()
 			}
-		case keys.CtrlT:
+		case readline.CmdSwapChar:
 			// In readline v1.16.2 the end-of-line swap records the undo
 			// range starting past the pair. Swapping from the last cell
 			// transposes the same pair and records its actual start.
@@ -206,10 +206,10 @@ func (t *promptTTY) GetKey() (string, error) {
 				b.ViewStart = min(b.ViewStart, b.Cursor)
 			}
 			fallthrough
-		case keys.Up, keys.Down, keys.CtrlP, keys.CtrlN:
-			// History always prints at least the last cell. Transposing can
-			// also expand a tab past the edge. Run the edit off-screen and
-			// let redraw fit its result before the first visible paint.
+		case readline.CmdPreviousHistory, readline.CmdNextHistory, readline.CmdQuotedInsert, readline.CmdUndo:
+			// History can force a wide cell on screen. A tab inserted,
+			// restored or moved may scroll the view before its position
+			// is known. Fit the result before the first visible paint.
 			t.repaint = true
 			b.Out = bufio.NewWriter(io.Discard)
 		}
