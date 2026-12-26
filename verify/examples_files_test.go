@@ -113,7 +113,39 @@ func TestExamplesAnalysis(t *testing.T) {
 func TestExamplesBatch(t *testing.T) {
 	ws := newExampleWorkspace(t, "basic", "automation")
 	const script = "examples/automation/batch.js"
-	args := []string{"--preset", "coding", "--workdir", ".", "--confine-workdir", "--inputs", "@examples/basic/timings.json", script}
-	ws.reject(t, 1, "pass the path to doro", args...)
-	ws.check(t, `[{"limit":15,"count":3},{"limit":"typo","exit":1},{"limit":30,"count":2}]`, append(args, ws.bin)...)
+	const timings = "@examples/basic/timings.json"
+	args := func(input string) []string {
+		return []string{"--preset", "coding", "--workdir", ".", "--confine-workdir", "--inputs", input, script}
+	}
+	ws.reject(t, 1, "pass the path to doro", args(timings)...)
+	ws.check(t, `[{"limit":15,"count":3},{"limit":"typo","exit":1},{"limit":30,"count":2}]`, append(args(timings), ws.bin)...)
+
+	// The isolated PATH must not resolve an installed doro.
+	ws.check(t, `[{"limit":15,"error":"command failed"},{"limit":"typo","error":"command failed"},{"limit":30,"error":"command failed"}]`,
+		append(args(timings), "doro")...)
+	ws.check(t, `[{"limit":15,"count":0},{"limit":"typo","exit":1},{"limit":30,"count":0}]`,
+		append(args(`{"ms":[]}`), ws.bin)...)
+
+	// The first filtered array alone would exceed the CLI's 64 KiB result
+	// budget and the input would not fit on a Windows command line.
+	large := `{"ms":[` + strings.Repeat("18.123456789012345,", 4000) + `9,35,41]}`
+	if err := os.WriteFile(filepath.Join(ws.dir, "large.json"), []byte(large), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ws.check(t, `[{"limit":15,"count":4002},{"limit":"typo","exit":1},{"limit":30,"count":2}]`,
+		append(args("@large.json"), ws.bin)...)
+
+	// Force a real preview on a later chunk in the copied child script.
+	// Its earlier counts must be discarded without losing the other outcomes.
+	child := filepath.Join(ws.dir, "examples", "basic", "slow.js")
+	source, err := os.ReadFile(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := `if (inputs.limit === 15 && inputs.ms.includes(41)) return Array(40000).fill(41);` + "\n"
+	if err := os.WriteFile(child, append([]byte(prefix), source...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ws.check(t, `[{"limit":15,"error":"incomplete result"},{"limit":"typo","exit":1},{"limit":30,"count":2}]`,
+		append(args("@large.json"), ws.bin)...)
 }

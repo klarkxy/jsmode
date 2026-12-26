@@ -75,11 +75,14 @@ dir="$(mktemp -d)" &&
 
 [batch.js](automation/batch.js) 用 `coding` 预设的 `$` 和 `Promise.all` 并行运行
 三次 [slow.js](basic/slow.js)。最后一个参数指定可信的本地 doro 二进制。
-若已在 PATH 中安装，可直接执行以下命令。
+若二进制所在的**绝对目录**已加入 `PATH`，可直接执行以下命令。
 
 ```sh
 doro run --preset coding --workdir . --confine-workdir --inputs '@examples/basic/timings.json' examples/automation/batch.js doro
 ```
+
+`$` 查找裸命令名时跳过 `PATH` 中的相对目录。若只配置了相对目录，请把上面命令开头
+和末尾的 `doro` 都换成可信的显式路径，例如 `./bin/doro` 或 `./bin/doro.exe`。
 
 若从源码开始，先在 Bash 中执行 `dir="$(mktemp -d)"`，或在 PowerShell 7.3+ 中执行上一步
 创建临时目录的第一行。确认目录已创建，再运行以下两行。
@@ -89,13 +92,16 @@ go build -o "$dir/doro.exe" .
 go run . run --preset coding --workdir . --confine-workdir --inputs '@examples/basic/timings.json' examples/automation/batch.js "$dir/doro.exe"
 ```
 
-参数插值不会经过 shell。`--confine-workdir`
-只约束受控工作目录，无法隔离子进程。第二条故意传错阈值，`.quiet().nothrow()`
-让父程序收集退出码，其余结果仍按输入顺序返回。
+参数插值不会经过 shell。`--confine-workdir` 只约束受控工作目录，无法隔离子进程。
+第二条故意传错阈值，`.quiet().nothrow()` 让父程序收集退出码，其余结果仍按输入顺序返回。
 
 ```json
 [{"limit":15,"count":3},{"limit":"typo","exit":1},{"limit":30,"count":2}]
 ```
+
+换用大数组时，每个阈值按每批最多 1000 个耗时依次执行，避免超出系统命令行长度。
+父程序检查子进程的 `--json` 结果，只有各批都返回完整数组才给出计数。启动失败、输出截断、
+预览或解析失败时，该阈值返回 `error`。非零退出时返回 `exit`。其他阈值继续运行。
 
 命令本身不写文件。自行构建的临时二进制用完即可随临时目录删除。
 
@@ -106,5 +112,5 @@ go test -count=1 -v ./verify -run '^TestExamples'
 ```
 
 回归入口会构建本地二进制，把示例复制到空的临时工作区，隔离用户目录与 doro 环境变量，
-检查实际输出和失败分支。测试结束自动清理。要强制 Go 离线解析依赖，可在当前进程设置
-`GOPROXY=off`。
+并让示例进程的 `PATH` 只指向空目录，检查实际输出和失败分支。测试结束自动清理。
+要强制 Go 离线解析依赖，可在当前进程设置 `GOPROXY=off`。

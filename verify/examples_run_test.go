@@ -29,13 +29,16 @@ func newExampleWorkspace(t *testing.T, scenes ...string) exampleWorkspace {
 			t.Fatal(err)
 		}
 	}
+	// Only the build needs the host PATH. Children must use the supplied binary.
+	bin := buildSharedDoroBinary(t)
+	emptyPath := t.TempDir()
 	// The shared helper redirects HOME, USERPROFILE and XDG_CONFIG_HOME.
 	// Windows also uses APPDATA for os.UserConfigDir.
 	config := t.TempDir()
 	return exampleWorkspace{
-		bin: buildSharedDoroBinary(t),
+		bin: bin,
 		dir: dir,
-		env: isolatedEnv(t, "APPDATA="+config, "LOCALAPPDATA="+config),
+		env: isolatedEnv(t, "APPDATA="+config, "LOCALAPPDATA="+config, "PATH="+emptyPath),
 	}
 }
 
