@@ -94,7 +94,7 @@ func (p *entryPage) result(source string) mode.HostResult {
 	case "lookaheadLimit":
 		w.Hint = fmt.Sprintf("Narrow the search or increase maxEntries (up to %d) and verify complete.", hardListMaxEntries)
 	default:
-		w.Hint = "Check access to the tree and retry the affected directories."
+		w.Hint = "Check access to the tree, restart the original query at offset 0 and follow nextOffset on a stable tree."
 	}
 	if p.unknown == "ioError" && p.exhausted != "" {
 		// Repairing the unreadable subtree may change every later offset.

@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/klarkxy/doro/mode"
 )
@@ -87,7 +88,7 @@ func (w *workspace) fsGlob(ctx context.Context, args []any) (any, error) {
 			break
 		}
 	}
-	if clipped {
+	if clipped && page.exhausted == "" {
 		page.exhausted = "maxPatterns"
 	}
 	// Preserve glob's existing sorted page. Offsets follow discovery order
@@ -97,7 +98,11 @@ func (w *workspace) fsGlob(ctx context.Context, args []any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return page.result("fs.glob"), nil
+	result := page.result("fs.glob")
+	if clipped && page.exhausted != "maxPatterns" && result.SourceWarning != nil {
+		result.SourceWarning.Hint += " Also split the clipped brace alternatives and deduplicate the results."
+	}
+	return result, nil
 }
 
 type globPage struct {
@@ -178,7 +183,7 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 
 	info, statErr := os.Stat(walkRoot)
 	if statErr != nil {
-		if !os.IsNotExist(statErr) {
+		if !os.IsNotExist(statErr) && !errors.Is(statErr, syscall.ENOTDIR) {
 			page.unknown = "ioError"
 		}
 		return nil
@@ -196,8 +201,7 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 	}
 
 	fold := runtime.GOOS == "windows" || runtime.GOOS == "darwin" || isWindowsStylePath(slashed)
-	hasDoubleStar := slices.Contains(patSegs, "**")
-	maxDepth := len(patSegs)
+	patSegs = collapseDoubleStars(patSegs)
 
 	return filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, walkErr error) error {
 		if err := ctx.Err(); err != nil {
@@ -218,13 +222,6 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 		if d.IsDir() && (strings.EqualFold(name, ".git") || strings.EqualFold(name, "node_modules")) {
 			return filepath.SkipDir
 		}
-		if !page.allowed(w, path, d) {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-
 		rel, relErr := filepath.Rel(walkRoot, path)
 		if relErr != nil {
 			page.unknown = "ioError"
@@ -232,23 +229,29 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 		}
 		relSegs := splitSlashSegments(filepath.ToSlash(rel))
 
-		// Prune hidden directories unless includeHidden is true or the pattern can
-		// explicitly match a dot-prefixed segment at this depth.
-		if d.IsDir() && !includeHidden && strings.HasPrefix(name, ".") {
-			if !globPatternCanMatchHiddenDir(patSegs, relSegs, fold) {
+		match, descend, err := globMatch(ctx, patSegs, relSegs, includeHidden, fold)
+		if err != nil {
+			return err
+		}
+		if !match && (!d.IsDir() || !descend) {
+			if d.IsDir() {
 				return filepath.SkipDir
 			}
+			return nil
 		}
-
-		if matchGlobSegmentsWithHidden(patSegs, relSegs, includeHidden, fold) {
+		if !page.allowed(w, path, d) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if match {
 			page.add(w.guard.displayPath(path, activeCWD))
 			if page.stopped() {
 				return filepath.SkipAll
 			}
 		}
-
-		// Prune recursion beyond maxDepth when pattern has no "**".
-		if d.IsDir() && !hasDoubleStar && len(relSegs) >= maxDepth {
+		if d.IsDir() && !descend {
 			return filepath.SkipDir
 		}
 		return nil
@@ -383,64 +386,38 @@ func pathHasSkippedDir(p string) bool {
 	return false
 }
 
-// globPatternCanMatchHiddenDir checks whether a hidden directory at relSegs
-// could match a prefix of patSegs (only when an explicit dot-prefixed pattern
-// segment corresponds to the dot-prefixed directory).
-func globPatternCanMatchHiddenDir(patSegs, relSegs []string, fold bool) bool {
-	return matchGlobPrefixHidden(patSegs, relSegs, fold)
-}
-
-func matchGlobPrefixHidden(pat, rel []string, fold bool) bool {
-	if len(rel) == 0 {
-		return true
-	}
-	if len(pat) == 0 {
-		return false
-	}
-	if pat[0] == "**" {
-		// "**" skips 0 segments or consumes a non-hidden segment only.
-		if matchGlobPrefixHidden(pat[1:], rel, fold) {
-			return true
+// globMatch reports both an exact match and whether a descendant can
+// match. Keep one row of reachable path prefixes, so repeated ** segments
+// never branch recursively. Unlike gitignore a trailing ** can match zero
+// segments, and implicit wildcards need explicit permission for dotfiles.
+func globMatch(ctx context.Context, pat, path []string, includeHidden, fold bool) (match, descend bool, err error) {
+	reachable := make([]bool, len(path)+1)
+	reachable[0] = true
+	for i, pattern := range pat {
+		if err := ctx.Err(); err != nil {
+			return false, false, err
 		}
-		if !strings.HasPrefix(rel[0], ".") {
-			return matchGlobPrefixHidden(pat, rel[1:], fold)
+		if pattern == "**" {
+			for j, name := range path {
+				if reachable[j] && (includeHidden || !strings.HasPrefix(name, ".")) {
+					reachable[j+1] = true
+				}
+			}
+		} else {
+			// Traverse backwards to read the previous row before overwriting it.
+			for j := len(path) - 1; j >= 0; j-- {
+				name := path[j]
+				reachable[j+1] = reachable[j] &&
+					(includeHidden || !strings.HasPrefix(name, ".") || strings.HasPrefix(pattern, ".")) &&
+					wildcardMatchRunes(pattern, name, fold)
+			}
+			reachable[0] = false
 		}
-		return false
-	}
-	if strings.HasPrefix(rel[0], ".") && !strings.HasPrefix(pat[0], ".") {
-		return false
-	}
-	if !wildcardMatchRunes(pat[0], rel[0], fold) {
-		return false
-	}
-	return matchGlobPrefixHidden(pat[1:], rel[1:], fold)
-}
-
-// matchGlobSegmentsWithHidden matches full path segments against patSegs,
-// enforcing per-segment hidden dot-file rules and rune-aware `*`/`?` matching.
-func matchGlobSegmentsWithHidden(pat, path []string, includeHidden, fold bool) bool {
-	if len(pat) == 0 {
-		return len(path) == 0
-	}
-	if pat[0] == "**" {
-		if matchGlobSegmentsWithHidden(pat[1:], path, includeHidden, fold) {
-			return true
+		if reachable[len(path)] && (i+1 < len(pat) || pattern == "**") {
+			descend = true
 		}
-		if len(path) > 0 && (includeHidden || !strings.HasPrefix(path[0], ".")) {
-			return matchGlobSegmentsWithHidden(pat, path[1:], includeHidden, fold)
-		}
-		return false
 	}
-	if len(path) == 0 {
-		return false
-	}
-	if !includeHidden && strings.HasPrefix(path[0], ".") && !strings.HasPrefix(pat[0], ".") {
-		return false
-	}
-	if !wildcardMatchRunes(pat[0], path[0], fold) {
-		return false
-	}
-	return matchGlobSegmentsWithHidden(pat[1:], path[1:], includeHidden, fold)
+	return reachable[len(path)], descend, nil
 }
 
 // wildcardMatchRunes matches single-segment glob patterns with '*' (0+ runes)
