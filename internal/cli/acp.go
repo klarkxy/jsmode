@@ -381,7 +381,7 @@ func (a *App) runACP(args []string) int {
 				return mode.Options{}, nil, buildErr
 			}
 			if len(sessCommon.CLI) > 0 {
-				if err := addCLIMetadata(perSessRes.Registry, sessCommon, preset.NewSecretScrubberFromEnv(os.Environ(), baseSecrets...)); err != nil {
+				if err := addCLIMetadata(perSessRes.Registry, sessCommon, a.buildSecretScrubber(baseSecrets...)); err != nil {
 					_ = perSessRes.Close()
 					return mode.Options{}, nil, err
 				}

@@ -434,3 +434,61 @@ func TestDoctorRestrictedCatalogEncoding(t *testing.T) {
 		t.Fatalf("unexpected counts: %+v", c)
 	}
 }
+
+func TestDoctorCLIInjectedCredentials(t *testing.T) {
+	app, _, _ := doctorFixture(t)
+	t.Setenv("DORO_API_KEY", "process-token")
+	app.Getenv = mapEnv(map[string]string{
+		"DORO_API_KEY":   "injected-token",
+		"OPENAI_API_KEY": "demo", // Short placeholders must not hide public names.
+	})
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	t.Setenv("PATHEXT", ".EXE")
+	for _, name := range []string{"demo.exe", "run-injected-token.exe"} {
+		if err := os.WriteFile(filepath.Join(bin, name), nil, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	flags := DefaultCommonFlagsForMode(ModeMCP)
+	flags.Presets = []string{"coding"}
+	flags.CLI = []CLIDeclaration{
+		{Command: "demo.exe", Description: "List injected-token", Aliases: []string{"alias-process-token"}, Keywords: []string{"tag-injected-token"}},
+		{Command: "missing-public", Description: "Not installed"},
+		{Command: "run-injected-token.exe", Description: "Hidden on PATH"},
+		{Command: "missing-process-token", Description: "Hidden off PATH"},
+	}
+	// A package name is outside CLI metadata. It independently exercises
+	// redaction when the shared task summary is rendered.
+	flags.ModulesDir = t.TempDir()
+	if err := os.WriteFile(filepath.Join(flags.ModulesDir, "pkg-injected-token.js"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := app.buildModules(t.Context(), flags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Close()
+	ops := make(map[string]mode.Operation)
+	for _, item := range mode.Capabilities(res.Registry) {
+		if item.Source == "cli" {
+			ops[item.Name] = item.Operation
+		}
+	}
+	if len(ops) != 2 || ops["demo.exe"].Status != "on_path" || ops["missing-public"].Status != "not_found" {
+		t.Fatalf("expected one public CLI on PATH and one missing, got %d entries", len(ops))
+	}
+	public := ops["demo.exe"]
+	if public.Summary != "List ***" || strings.Join(public.Keywords, ",") != "alias-***,tag-***" {
+		t.Fatal("registered CLI metadata was not scrubbed")
+	}
+	summary := preset.CapabilitySummary(res.Registry, app.buildSecretScrubber().Redact)
+	if strings.Contains(summary, "injected-token") || strings.Contains(summary, "process-token") || !strings.Contains(summary, "demo.exe") {
+		t.Fatal("unexpected shared summary")
+	}
+	c, problem := app.readDoctorCapabilities(flags)
+	if problem != "" || c.cli != 4 || c.onPath != 1 || c.missing != 1 || c.summaryBytes != len(summary) {
+		t.Fatalf("doctor disagrees with MCP registration: %+v, problem %q, summary bytes %d", c, problem, len(summary))
+	}
+}

@@ -1334,7 +1334,7 @@ func (a *App) buildModulesWithApplyHook(ctx context.Context, common CommonFlags,
 	}
 
 	if len(common.CLI) > 0 {
-		if err := addCLIMetadata(res.Registry, common, preset.NewSecretScrubberFromEnv(os.Environ(), secretValues...)); err != nil {
+		if err := addCLIMetadata(res.Registry, common, a.buildSecretScrubber(secretValues...)); err != nil {
 			_ = res.Close()
 			return nil, err
 		}
