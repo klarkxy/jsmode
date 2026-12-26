@@ -24,13 +24,13 @@ Example: const page = await require("fs").list(".", {recursive: true, maxEntries
 Example: const page = await require("fs").glob("**/*.go"); ({files: page.slice(0, 5), complete: page.complete ?? null, nextOffset: page.nextOffset ?? null})`
 	case "fs.read":
 		return fmt.Sprintf(`Read text from a permitted file. Use .content for the string, .bytes for returned bytes after redaction. startLine and endLine are inclusive, 1-based (default first through last). numbered defaults to false.
-maxBytes is positive (default %d, clamped to %d). Ranges and numbered reads scan at most %d input bytes from the beginning. If .truncated, the requested text is incomplete. Raise maxBytes or retry smaller line ranges and verify each range before combining.
+maxBytes is positive (default %d, clamped to %d). Ranges and numbered reads scan at most %d input bytes from the beginning. If .truncated, completeness is not guaranteed. Raise maxBytes or retry smaller line ranges for a byte limit. The scan ceiling still applies from the start even when startLine is later.
 %s
 Example: const file = await require("fs").read("README.md", {endLine: 10}); ({text: file.content, partial: file.truncated})`, defaultReadMaxBytes, hardReadMaxBytes, maxLineScanFileBytes, resultBudgetHelp)
 	case "fs.grep":
 		return fmt.Sprintf(`Search lines under path (default ".", file or directory). Nonempty literal by default. regex (Go syntax), caseInsensitive and noIgnore default to false. glob optionally filters relative paths (up to %d expansions). noIgnore bypasses .gitignore and node_modules filtering. .git and path guards still apply during traversal.
 mode defaults to "content" with {path, line, text} matches. context defaults to 0 (max %d). Positive context merges hunks into {path, startLine, endLine, matchLines, lines: [{line, text, match}]}. "files" returns paths and "count" returns {path, count} per matching file.
-offset skips result items (default 0). maxMatches is positive (default %d, clamped to %d). Check .truncated and .truncatedReason. For maxMatches or maxOutput advance by matches.length, except maxOutput with context may cut a hunk. Retry that page with less context first. Narrow path/glob on maxFiles or no progress.
+offset skips result items (default 0). maxMatches is positive (default %d, clamped to %d). Check .truncated and .truncatedReason. For maxMatches or maxOutput advance by matches.length, except maxOutput with context may cut a hunk. For a partial hunk, discard the page and retry the same offset with smaller maxMatches and unchanged context. If changing context, restart at offset 0 and replace earlier pages. Narrow path/glob on maxFiles or no progress.
 Budgets: %d files, %d bytes/file, %d output bytes, %d lines/hunk and %d context lines. Binary, oversized or unreadable files may be skipped. Text over %d bytes is clipped even if pagination ends. Check .textTruncated when present. Read full lines with fs.read.
 %s
 Example: const hits = await require("fs").grep("TODO", {glob: "**/*.go"}); ({sample: hits.matches.slice(0, 3), partial: hits.truncated})`,
