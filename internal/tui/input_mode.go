@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 )
@@ -77,6 +78,9 @@ func (m inputMode) collect(ctx context.Context, ed LineEditor, primary, cont str
 	interactive, _ := ed.(modeEditor)
 	var buf strings.Builder
 	for first := true; ; first = false {
+		if err := ctx.Err(); err != nil {
+			return "", "", err
+		}
 		prompt := primary
 		if !first {
 			prompt = cont
@@ -127,46 +131,77 @@ func (m inputMode) remember(ed LineEditor, text string) {
 	ed.AddHistory(text)
 }
 
-// readSubmission is shared by the top-level prompt and user.ask replies.
-// Confirmation and secret prompts deliberately bypass the mode controls.
-func (t *TUI) readSubmission(ctx context.Context, depth int) (string, InputClassification, error) {
+// Supersession cancels one read, not the window's root context.
+var errPromptSuperseded = fmt.Errorf("tui: prompt superseded: %w", context.Canceled)
+
+type inputPrompt struct {
+	generation uint64
+	mode       inputMode
+	turn       <-chan struct{}
+}
+
+func (t *TUI) beginPrompt(ctx context.Context) (inputPrompt, error) {
 	t.inputMu.Lock()
+	defer t.inputMu.Unlock()
+	// BorrowFloor can detach a callback before it reaches the editor.
+	if err := ctx.Err(); err != nil {
+		return inputPrompt{}, err
+	}
 	t.promptGeneration++
-	gen, mode := t.promptGeneration, t.inputMode
-	t.inputMu.Unlock()
-	for {
-		if err := ctx.Err(); err != nil {
-			return "", InputClassification{}, err
+	return inputPrompt{generation: t.promptGeneration, mode: t.inputMode, turn: t.interrupts.currentTurn()}, nil
+}
+
+// Called under inputMu before applying a read to history, mode or the turn.
+// An expired tool can still own the terminal while its Agent turn is live.
+func (t *TUI) promptErrorLocked(ctx context.Context, p inputPrompt, err error) error {
+	if p.generation != t.promptGeneration {
+		return errPromptSuperseded
+	}
+	if errors.Is(err, ErrInterrupted) && p.turn != nil {
+		if t.interrupts.softInterruptTurn(p.turn) != InterruptSoft {
+			return errPromptSuperseded
 		}
+		// The window also needs ErrInterrupted to unwind the borrowed stack.
+		return err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
+// readSubmission is shared by the top-level prompt and user.ask replies.
+func (t *TUI) readSubmission(ctx context.Context, depth int) (string, InputClassification, error) {
+	p, err := t.beginPrompt(ctx)
+	if err != nil {
+		return "", InputClassification{}, err
+	}
+	for {
 		label := t.actor
-		if mode != "" {
-			label += " [" + string(mode) + "]"
+		if p.mode != "" {
+			label += " [" + string(p.mode) + "]"
 		}
 		theme, _, _, _, _, _, _ := t.renderer.snapshot()
 		primary := FormatPromptForRole(label, depth, true, theme)
 		cont := FormatContPrompt(label, depth, theme)
-		text, next, err := mode.collect(ctx, t.editor, primary, cont)
-		if ctx.Err() != nil {
-			return "", InputClassification{}, ctx.Err()
-		}
-		if err != nil {
+		text, next, err := p.mode.collect(ctx, t.editor, primary, cont)
+		code, cls := p.mode.prepare(text)
+
+		t.inputMu.Lock()
+		if err := t.promptErrorLocked(ctx, p, err); err != nil {
+			t.inputMu.Unlock()
 			return "", InputClassification{}, err
 		}
-		if next == "" {
-			code, cls := mode.prepare(text)
-			if mode == aiInput && cls.Kind == InputEmpty {
+		switch {
+		case next == "":
+			p.mode.remember(t.editor, text)
+			t.inputMu.Unlock()
+			if p.mode == aiInput && cls.Kind == InputEmpty {
 				continue
 			}
-			t.inputMu.Lock()
-			if t.promptGeneration != gen || ctx.Err() != nil {
-				t.inputMu.Unlock()
-				return "", InputClassification{}, context.Canceled
-			}
-			mode.remember(t.editor, text)
-			t.inputMu.Unlock()
 			return code, cls, nil
-		}
-		if next == aiInput && !t.cfg.HasModel {
+		case next == aiInput && !t.cfg.HasModel:
+			t.inputMu.Unlock()
 			if err := t.consumer.Consume(WindowEvent{
 				Type:       EventSystemNotice,
 				FloorDepth: depth,
@@ -174,14 +209,9 @@ func (t *TUI) readSubmission(ctx context.Context, depth int) (string, InputClass
 			}); err != nil {
 				return "", InputClassification{}, err
 			}
-			continue
-		}
-		t.inputMu.Lock()
-		if t.promptGeneration != gen || ctx.Err() != nil {
+		default:
+			t.inputMode, p.mode = next, next
 			t.inputMu.Unlock()
-			return "", InputClassification{}, context.Canceled
 		}
-		t.inputMode, mode = next, next
-		t.inputMu.Unlock()
 	}
 }

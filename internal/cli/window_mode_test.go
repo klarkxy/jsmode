@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nyaosorg/go-readline-ny/keys"
@@ -112,6 +113,47 @@ func TestWindowInputModes(t *testing.T) {
 		!strings.Contains(prompts, "          · ") || strings.LastIndex(prompts, "[JS]") < strings.LastIndex(prompts, "[AI]") {
 		t.Errorf("unexpected prompt sequence: %q", prompts)
 	}
+}
+
+// Advance virtual time past run_code's deadline while the nested readline
+// still owns the terminal. The outer Agent must not request another step.
+func TestWindowInputModesNestedInterruptAfterToolTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		app, stdout, stderr := newTestApp("", emptyEnv)
+		app.WorkDir = t.TempDir()
+		client := llm.NewMockClient(func(_ context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			call := llm.ToolCall{ID: "timeout", Name: "run_code", Arguments: json.RawMessage(`{"code":"await user.ask('continue?')"}`)}
+			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &call})
+			return llm.Response{Model: req.Model, ToolCalls: []llm.ToolCall{call}, StopReason: llm.StopReasonToolUse}, nil
+		})
+		app.LLMClient = client
+		pilot := &auto.Pilot{Text: []string{
+			"const keep = 40", keys.Enter,
+			"// ask me", keys.Enter,
+			"partial", keys.CtrlC,
+			"exit(keep + 2)", keys.Enter,
+		}}
+		pilot.OnGetKey = func(p *auto.Pilot) error {
+			if p.Text[0] == keys.CtrlC {
+				time.Sleep(time.Second + time.Millisecond)
+			}
+			return nil
+		}
+		var terminal bytes.Buffer
+		ed := tui.NewReadlineEditor(tui.ReadlineConfig{Writer: &terminal, Tty: pilot})
+		defer ed.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		code := app.runInteractiveWindow(ctx, interactiveWindowOptions{
+			Mode: ModeAgent, Common: DefaultCommonFlagsForMode(ModeAgent),
+			Effective: EffectiveConfig{WorkDir: app.WorkDir}, HasModel: true,
+			ToolTimeout: time.Second, Editor: ed,
+		})
+		if code != 42 || len(client.Requests()) != 1 || !strings.Contains(stdout.String(), "continue?") ||
+			!strings.Contains(stdout.String(), "interrupted (Ctrl+C): window and variables preserved") {
+			t.Fatalf("exit=%d requests=%d stdout=%s stderr=%s terminal=%q", code, len(client.Requests()), stdout, stderr, terminal.String())
+		}
+	})
 }
 
 func TestWindowInputModesNoModel(t *testing.T) {

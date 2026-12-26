@@ -294,6 +294,9 @@ func (t *TUI) Run(ctx context.Context) error {
 
 		code, classification, err := t.readSubmission(ctx, 0)
 		if err != nil {
+			if errors.Is(err, errPromptSuperseded) {
+				continue
+			}
 			if errors.Is(err, ErrInterrupted) {
 				// Idle Ctrl+C clears current input buffer and returns prompt inline.
 				_ = t.interrupts.HandleCtrlC()
@@ -412,6 +415,9 @@ func (t *TUI) PromptAskFrom(ctx context.Context, fromActor string, floorDepth in
 
 // PromptAnswer keeps the original human text alongside its replay-safe JS.
 func (t *TUI) PromptAnswer(ctx context.Context, fromActor string, floorDepth int, question string, secret bool) (string, InputClassification, error) {
+	if err := ctx.Err(); err != nil {
+		return "", InputClassification{}, err
+	}
 	floorDepth = max(1, floorDepth)
 	if err := t.announceAsk(fromActor, floorDepth, question, secret); err != nil {
 		return "", InputClassification{}, err
@@ -420,17 +426,26 @@ func (t *TUI) PromptAnswer(ctx context.Context, fromActor string, floorDepth int
 		raw, err := t.PromptAskInput(ctx, floorDepth, true)
 		return raw, InputClassification{}, err
 	}
-	raw, cls, err := t.readSubmission(ctx, floorDepth)
-	return raw, cls, t.nestedInputError(err)
+	return t.readSubmission(ctx, floorDepth)
 }
 
 // PromptConfirmation reads the CLI's y/n decision literally in either mode.
 func (t *TUI) PromptConfirmation(ctx context.Context, question string) (string, error) {
+	p, err := t.beginPrompt(ctx)
+	if err != nil {
+		return "", err
+	}
 	if err := t.announceAsk("doro", 1, question, false); err != nil {
 		return "", err
 	}
-	raw, err := ReadMultiline(ctx, t.editor, t.renderer.FormatPrompt(t.actor, 1), t.renderer.FormatContPrompt(t.actor, 1))
-	return raw, t.nestedInputError(err)
+	raw, _, err := inputMode("").collect(ctx, t.editor, t.renderer.FormatPrompt(t.actor, 1), t.renderer.FormatContPrompt(t.actor, 1))
+	t.inputMu.Lock()
+	defer t.inputMu.Unlock()
+	if err := t.promptErrorLocked(ctx, p, err); err != nil {
+		return "", err
+	}
+	inputMode("").remember(t.editor, raw)
+	return raw, nil
 }
 
 func (t *TUI) announceAsk(fromActor string, floorDepth int, question string, secret bool) error {
@@ -459,20 +474,20 @@ func (t *TUI) PromptAskInput(ctx context.Context, floorDepth int, secret bool) (
 		floorDepth = 1
 	}
 	if secret {
+		p, err := t.beginPrompt(ctx)
+		if err != nil {
+			return "", err
+		}
 		raw, err := t.readSecretLine(ctx, t.renderer.FormatPrompt(t.actor, floorDepth))
-		return raw, t.nestedInputError(err)
+		t.inputMu.Lock()
+		defer t.inputMu.Unlock()
+		if err := t.promptErrorLocked(ctx, p, err); err != nil {
+			return "", err
+		}
+		return raw, nil
 	}
 	raw, _, err := t.readSubmission(ctx, floorDepth)
-	return raw, t.nestedInputError(err)
-}
-
-func (t *TUI) nestedInputError(err error) error {
-	if errors.Is(err, ErrInterrupted) && t.interrupts != nil {
-		// Route nested Ctrl+C into the active turn's InterruptController without
-		// arming the 150ms hard-destroy timer so floor unwind never destroys vars.
-		_ = t.interrupts.SoftInterruptNoTimer()
-	}
-	return err
+	return raw, err
 }
 
 func (t *TUI) readSecretLine(ctx context.Context, prompt string) (string, error) {

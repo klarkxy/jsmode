@@ -116,6 +116,10 @@ func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode input
 		defer readlineHighlightMu.Unlock()
 	}
 
+	// A detached prompt may have been waiting for the previous editor read.
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if mode == aiInput {
 		// Keep raw questions out of executable JS history.
 		highlight := e.editor.Highlight
